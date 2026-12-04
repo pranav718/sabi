@@ -1,0 +1,31 @@
+# Binaries and build outputs
+/sabi
+/bin/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Go test and coverage artifacts
+*.test
+*.out
+coverage.txt
+coverage.html
+
+# Local runtime data
+/.sabi/
+/data/
+*.wal
+
+# Web frontend build artifacts
+web/node_modules/
+web/.next/
+web/out/
+
+# Editor and OS files
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
