@@ -3,6 +3,7 @@ module github.com/pranav718/sabi
 go 1.27.4
 
 require (
+	github.com/klauspost/compress v1.20.5
 	github.com/spf13/cobra v1.10.2
 	go.opentelemetry.io/proto/otlp v1.11.1
 	google.golang.org/grpc v1.85.0
