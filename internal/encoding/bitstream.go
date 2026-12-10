@@ -1,0 +1,134 @@
+package encoding
+
+import "errors"
+
+const (
+	MaxEncodedCount = 1 << 20
+	MaxStringLen    = 1 << 20
+)
+
+var (
+	ErrTruncated       = errors.New("encoding: truncated data")
+	ErrCorrupt         = errors.New("encoding: corrupt data")
+	ErrLimitExceeded   = errors.New("encoding: limit exceeded")
+	ErrInvalidBitCount = errors.New("encoding: invalid bit count")
+)
+
+type BitWriter struct {
+	buf   []byte
+	curr  byte
+	count uint8
+}
+
+func NewBitWriter(dst []byte) *BitWriter {
+	return &BitWriter{buf: dst}
+}
+
+func (w *BitWriter) Reset(dst []byte) {
+	w.buf = dst
+	w.curr = 0
+	w.count = 0
+}
+
+func (w *BitWriter) WriteBit(bit bool) {
+	if bit {
+		w.curr |= 1 << (7 - w.count)
+	}
+	w.count++
+	if w.count == 8 {
+		w.buf = append(w.buf, w.curr)
+		w.curr = 0
+		w.count = 0
+	}
+}
+
+func (w *BitWriter) WriteBits(v uint64, nbits uint8) {
+	if nbits == 0 {
+		return
+	}
+	if nbits > 64 {
+		nbits = 64
+	}
+	for nbits > 0 {
+		avail := 8 - w.count
+		take := min(nbits, avail)
+		shift := nbits - take
+		mask := (uint64(1) << take) - 1
+		chunk := byte((v >> shift) & mask)
+		w.curr |= chunk << (avail - take)
+		w.count += take
+		nbits -= take
+		if w.count == 8 {
+			w.buf = append(w.buf, w.curr)
+			w.curr = 0
+			w.count = 0
+		}
+	}
+}
+
+func (w *BitWriter) Finish() []byte {
+	if w.count > 0 {
+		w.buf = append(w.buf, w.curr)
+		w.curr = 0
+		w.count = 0
+	}
+	return w.buf
+}
+
+type BitReader struct {
+	buf     []byte
+	bytePos int
+	bitPos  uint8
+}
+
+func NewBitReader(data []byte) *BitReader {
+	return &BitReader{buf: data}
+}
+
+func (r *BitReader) RemainingBits() int {
+	if r.bytePos >= len(r.buf) {
+		return 0
+	}
+	return (len(r.buf)-r.bytePos)*8 - int(r.bitPos)
+}
+
+func (r *BitReader) ReadBit() (bool, error) {
+	if r.bytePos >= len(r.buf) {
+		return false, ErrTruncated
+	}
+	b := (r.buf[r.bytePos] >> (7 - r.bitPos)) & 1
+	r.bitPos++
+	if r.bitPos == 8 {
+		r.bitPos = 0
+		r.bytePos++
+	}
+	return b == 1, nil
+}
+
+func (r *BitReader) ReadBits(nbits uint8) (uint64, error) {
+	if nbits == 0 {
+		return 0, nil
+	}
+	if nbits > 64 {
+		return 0, ErrInvalidBitCount
+	}
+	if int(nbits) > r.RemainingBits() {
+		return 0, ErrTruncated
+	}
+	var out uint64
+	for nbits > 0 {
+		avail := 8 - r.bitPos
+		take := min(nbits, avail)
+		shift := avail - take
+		mask := byte((1 << take) - 1)
+		chunk := (r.buf[r.bytePos] >> shift) & mask
+		out = (out << take) | uint64(chunk)
+		r.bitPos += take
+		if r.bitPos == 8 {
+			r.bitPos = 0
+			r.bytePos++
+		}
+		nbits -= take
+	}
+	return out, nil
+}
