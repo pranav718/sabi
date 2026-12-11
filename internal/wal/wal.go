@@ -181,6 +181,31 @@ func (w *WAL) LastLSN() uint64 {
 	return w.writtenLSN
 }
 
+func (w *WAL) DeleteBefore(upToLSN uint64) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := w.usableLocked(); err != nil {
+		return err
+	}
+	segs, err := listSegments(w.dir)
+	if err != nil {
+		return err
+	}
+	removed := false
+	for i := 0; i < len(segs)-1; i++ {
+		if segs[i+1].firstLSN-1 <= upToLSN {
+			if err := os.Remove(segs[i].path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			removed = true
+		}
+	}
+	if removed {
+		return syncDir(w.dir)
+	}
+	return nil
+}
+
 func (w *WAL) Close() error {
 	w.mu.Lock()
 	if w.closed {
