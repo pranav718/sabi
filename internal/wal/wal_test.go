@@ -408,6 +408,53 @@ func TestWALGroupCommit(t *testing.T) {
 	}
 }
 
+func TestWALDeleteBefore(t *testing.T) {
+	dir := t.TempDir()
+	w, err := Open(dir, Options{SyncMode: SyncOff, SegmentSize: 128})
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	for i := 0; i < 40; i++ {
+		if _, err := w.Append([]byte(fmt.Sprintf("rec-%04d", i))); err != nil {
+			t.Fatalf("Append failed: %v", err)
+		}
+	}
+	before, err := listSegments(dir)
+	if err != nil || len(before) < 4 {
+		t.Fatalf("expected >= 4 segments, got %d (err=%v)", len(before), err)
+	}
+
+	cutoff := before[2].firstLSN - 1
+	if err := w.DeleteBefore(cutoff); err != nil {
+		t.Fatalf("DeleteBefore failed: %v", err)
+	}
+	after, err := listSegments(dir)
+	if err != nil {
+		t.Fatalf("listSegments failed: %v", err)
+	}
+	if len(after) != len(before)-2 {
+		t.Fatalf("segments after prune = %d, want %d", len(after), len(before)-2)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	var count uint64
+	err = Replay(dir, cutoff+1, func(lsn uint64, _ []byte) error {
+		if lsn <= cutoff {
+			t.Fatalf("unexpected lsn %d <= %d", lsn, cutoff)
+		}
+		count++
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Replay after DeleteBefore failed: %v", err)
+	}
+	if count != 40-cutoff {
+		t.Fatalf("replayed %d records, want %d", count, 40-cutoff)
+	}
+}
+
 func FuzzWALReplay(f *testing.F) {
 	seed := appendFrame(nil, 1, []byte("hello"))
 	seed = appendFrame(seed, 2, []byte("world"))
