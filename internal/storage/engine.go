@@ -1,0 +1,782 @@
+package storage
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/pranav718/sabi/internal/model"
+	"github.com/pranav718/sabi/internal/wal"
+)
+
+const (
+	DefaultFlushBytes    int64 = 16 << 20
+	DefaultFlushInterval       = 30 * time.Second
+
+	batchTagSpans   byte = 1
+	batchTagLogs    byte = 2
+	batchTagMetrics byte = 3
+
+	maxRetainedEncBuf = 1 << 20
+)
+
+var (
+	ErrEngineClosed = errors.New("storage: engine closed")
+	ErrCorruptWAL   = errors.New("storage: corrupt wal batch")
+)
+
+type Options struct {
+	SyncMode       wal.SyncMode
+	SyncInterval   time.Duration
+	WALSegmentSize int64
+	FlushBytes     int64
+	FlushInterval  time.Duration
+}
+
+type Engine struct {
+	dir         string
+	walDir      string
+	segmentsDir string
+	opts        Options
+	wal         *wal.WAL
+
+	writeMu sync.Mutex
+	encBuf  []byte
+
+	mu        sync.RWMutex
+	flushCond *sync.Cond
+	active    *Memtable
+	flushing  *Memtable
+	segments  []*SegmentReader
+	nextSegID uint64
+	closed    bool
+	flushErr  error
+
+	flushCh chan struct{}
+	stopCh  chan struct{}
+	wg      sync.WaitGroup
+
+	beforeFlush  func()
+	skipWALPrune bool
+}
+
+func Open(dir string, opts Options) (*Engine, error) {
+	if opts.FlushBytes <= 0 {
+		opts.FlushBytes = DefaultFlushBytes
+	}
+	if opts.FlushInterval <= 0 {
+		opts.FlushInterval = DefaultFlushInterval
+	}
+
+	walDir := filepath.Join(dir, "wal")
+	segmentsDir := filepath.Join(dir, "segments")
+	if err := os.MkdirAll(walDir, 0o755); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(segmentsDir, 0o755); err != nil {
+		return nil, err
+	}
+	if err := cleanTmpSegments(segmentsDir); err != nil {
+		return nil, err
+	}
+
+	entries, err := listSegmentDirs(segmentsDir)
+	if err != nil {
+		return nil, err
+	}
+
+	segments := make([]*SegmentReader, 0, len(entries))
+	closeSegments := func() {
+		for _, sr := range segments {
+			_ = sr.Close()
+		}
+	}
+
+	var maxSegID uint64
+	var maxSegLSN uint64
+	for _, entry := range entries {
+		sr, err := OpenSegment(entry.dir)
+		if err != nil {
+			closeSegments()
+			return nil, err
+		}
+		segments = append(segments, sr)
+		if entry.id > maxSegID {
+			maxSegID = entry.id
+		}
+		if sr.meta.MaxLSN > maxSegLSN {
+			maxSegLSN = sr.meta.MaxLSN
+		}
+	}
+
+	w, err := wal.Open(walDir, wal.Options{
+		SyncMode:     opts.SyncMode,
+		SyncInterval: opts.SyncInterval,
+		SegmentSize:  opts.WALSegmentSize,
+	})
+	if err != nil {
+		closeSegments()
+		return nil, err
+	}
+
+	active := NewMemtable()
+	replayFrom := maxSegLSN + 1
+	err = wal.Replay(walDir, replayFrom, func(lsn uint64, payload []byte) error {
+		return applyWALBatch(active, lsn, payload)
+	})
+	if err != nil {
+		_ = w.Close()
+		closeSegments()
+		return nil, err
+	}
+
+	e := &Engine{
+		dir:         dir,
+		walDir:      walDir,
+		segmentsDir: segmentsDir,
+		opts:        opts,
+		wal:         w,
+		active:      active,
+		segments:    segments,
+		nextSegID:   maxSegID + 1,
+		flushCh:     make(chan struct{}, 1),
+		stopCh:      make(chan struct{}),
+	}
+	e.flushCond = sync.NewCond(&e.mu)
+
+	e.wg.Add(1)
+	go e.flushLoop()
+	return e, nil
+}
+
+func (e *Engine) WriteSpans(ctx context.Context, spans []model.Span) error {
+	if len(spans) == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	e.writeMu.Lock()
+	if err := e.checkWritable(); err != nil {
+		e.writeMu.Unlock()
+		return err
+	}
+
+	buf, err := encodeSpanBatch(e.encBuf[:0], spans)
+	if err != nil {
+		e.writeMu.Unlock()
+		return err
+	}
+	e.encBuf = buf
+	if len(buf) > wal.MaxRecordSize {
+		e.writeMu.Unlock()
+		if len(spans) == 1 {
+			return wal.ErrRecordTooLarge
+		}
+		mid := len(spans) / 2
+		if err := e.WriteSpans(ctx, spans[:mid]); err != nil {
+			return err
+		}
+		return e.WriteSpans(ctx, spans[mid:])
+	}
+
+	lsn, err := e.wal.Append(buf)
+	if err != nil {
+		e.writeMu.Unlock()
+		return err
+	}
+	if cap(e.encBuf) > maxRetainedEncBuf {
+		e.encBuf = nil
+	}
+
+	e.mu.RLock()
+	active := e.active
+	e.mu.RUnlock()
+
+	active.InsertSpans(lsn, spans)
+	needsRotate := active.ApproxBytes() >= e.opts.FlushBytes
+	e.writeMu.Unlock()
+
+	if needsRotate {
+		e.maybeRotate()
+	}
+	return nil
+}
+
+func (e *Engine) WriteLogs(ctx context.Context, logs []model.LogRecord) error {
+	if len(logs) == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	e.writeMu.Lock()
+	if err := e.checkWritable(); err != nil {
+		e.writeMu.Unlock()
+		return err
+	}
+
+	buf, err := encodeLogBatch(e.encBuf[:0], logs)
+	if err != nil {
+		e.writeMu.Unlock()
+		return err
+	}
+	e.encBuf = buf
+	if len(buf) > wal.MaxRecordSize {
+		e.writeMu.Unlock()
+		if len(logs) == 1 {
+			return wal.ErrRecordTooLarge
+		}
+		mid := len(logs) / 2
+		if err := e.WriteLogs(ctx, logs[:mid]); err != nil {
+			return err
+		}
+		return e.WriteLogs(ctx, logs[mid:])
+	}
+
+	lsn, err := e.wal.Append(buf)
+	if err != nil {
+		e.writeMu.Unlock()
+		return err
+	}
+	if cap(e.encBuf) > maxRetainedEncBuf {
+		e.encBuf = nil
+	}
+
+	e.mu.RLock()
+	active := e.active
+	e.mu.RUnlock()
+
+	active.InsertLogs(lsn, logs)
+	needsRotate := active.ApproxBytes() >= e.opts.FlushBytes
+	e.writeMu.Unlock()
+
+	if needsRotate {
+		e.maybeRotate()
+	}
+	return nil
+}
+
+func (e *Engine) WriteMetrics(ctx context.Context, metrics []model.MetricPoint) error {
+	if len(metrics) == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	e.writeMu.Lock()
+	if err := e.checkWritable(); err != nil {
+		e.writeMu.Unlock()
+		return err
+	}
+
+	buf, err := encodeMetricBatch(e.encBuf[:0], metrics)
+	if err != nil {
+		e.writeMu.Unlock()
+		return err
+	}
+	e.encBuf = buf
+	if len(buf) > wal.MaxRecordSize {
+		e.writeMu.Unlock()
+		if len(metrics) == 1 {
+			return wal.ErrRecordTooLarge
+		}
+		mid := len(metrics) / 2
+		if err := e.WriteMetrics(ctx, metrics[:mid]); err != nil {
+			return err
+		}
+		return e.WriteMetrics(ctx, metrics[mid:])
+	}
+
+	lsn, err := e.wal.Append(buf)
+	if err != nil {
+		e.writeMu.Unlock()
+		return err
+	}
+	if cap(e.encBuf) > maxRetainedEncBuf {
+		e.encBuf = nil
+	}
+
+	e.mu.RLock()
+	active := e.active
+	e.mu.RUnlock()
+
+	active.InsertMetrics(lsn, metrics)
+	needsRotate := active.ApproxBytes() >= e.opts.FlushBytes
+	e.writeMu.Unlock()
+
+	if needsRotate {
+		e.maybeRotate()
+	}
+	return nil
+}
+
+func (e *Engine) Flush() error {
+	for {
+		e.writeMu.Lock()
+		e.mu.Lock()
+		if e.closed {
+			e.mu.Unlock()
+			e.writeMu.Unlock()
+			return ErrEngineClosed
+		}
+		if e.flushErr != nil {
+			err := e.flushErr
+			e.mu.Unlock()
+			e.writeMu.Unlock()
+			return err
+		}
+		if e.flushing == nil {
+			if e.active.Count() == 0 {
+				e.mu.Unlock()
+				e.writeMu.Unlock()
+				return nil
+			}
+			e.flushing = e.active
+			e.active = NewMemtable()
+			e.mu.Unlock()
+			e.writeMu.Unlock()
+			break
+		}
+		e.writeMu.Unlock()
+		for e.flushing != nil && !e.closed && e.flushErr == nil {
+			e.flushCond.Wait()
+		}
+		e.mu.Unlock()
+	}
+
+	e.signalFlush()
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for e.flushing != nil && !e.closed && e.flushErr == nil {
+		e.flushCond.Wait()
+	}
+	return e.flushErr
+}
+
+func (e *Engine) ScanSpans(fn func(model.Span) bool) error {
+	segs, flushing, active, err := e.acquireReadView()
+	if err != nil {
+		return err
+	}
+	defer releaseSegments(segs)
+
+	for _, sr := range segs {
+		spans, err := sr.ReadSpans()
+		if err != nil {
+			return err
+		}
+		for i := range spans {
+			if !fn(spans[i]) {
+				return nil
+			}
+		}
+	}
+	stopped := false
+	if flushing != nil {
+		flushing.ScanSpans(func(s model.Span) bool {
+			if !fn(s) {
+				stopped = true
+				return false
+			}
+			return true
+		})
+	}
+	if stopped {
+		return nil
+	}
+	active.ScanSpans(fn)
+	return nil
+}
+
+func (e *Engine) ScanLogs(fn func(model.LogRecord) bool) error {
+	segs, flushing, active, err := e.acquireReadView()
+	if err != nil {
+		return err
+	}
+	defer releaseSegments(segs)
+
+	for _, sr := range segs {
+		logs, err := sr.ReadLogs()
+		if err != nil {
+			return err
+		}
+		for i := range logs {
+			if !fn(logs[i]) {
+				return nil
+			}
+		}
+	}
+	stopped := false
+	if flushing != nil {
+		flushing.ScanLogs(func(l model.LogRecord) bool {
+			if !fn(l) {
+				stopped = true
+				return false
+			}
+			return true
+		})
+	}
+	if stopped {
+		return nil
+	}
+	active.ScanLogs(fn)
+	return nil
+}
+
+func (e *Engine) ScanMetrics(fn func(model.MetricPoint) bool) error {
+	segs, flushing, active, err := e.acquireReadView()
+	if err != nil {
+		return err
+	}
+	defer releaseSegments(segs)
+
+	for _, sr := range segs {
+		metrics, err := sr.ReadMetrics()
+		if err != nil {
+			return err
+		}
+		for i := range metrics {
+			if !fn(metrics[i]) {
+				return nil
+			}
+		}
+	}
+	stopped := false
+	if flushing != nil {
+		flushing.ScanMetrics(func(m model.MetricPoint) bool {
+			if !fn(m) {
+				stopped = true
+				return false
+			}
+			return true
+		})
+	}
+	if stopped {
+		return nil
+	}
+	active.ScanMetrics(fn)
+	return nil
+}
+
+func (e *Engine) SegmentCount() int {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return len(e.segments)
+}
+
+func (e *Engine) Close() error {
+	e.writeMu.Lock()
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		e.writeMu.Unlock()
+		return nil
+	}
+	e.closed = true
+	e.flushCond.Broadcast()
+	e.mu.Unlock()
+	e.writeMu.Unlock()
+
+	close(e.stopCh)
+	e.wg.Wait()
+
+	var firstErr error
+	if err := e.wal.Close(); err != nil {
+		firstErr = err
+	}
+
+	e.mu.Lock()
+	segs := e.segments
+	e.segments = nil
+	flushErr := e.flushErr
+	e.mu.Unlock()
+
+	for _, sr := range segs {
+		if err := sr.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if firstErr == nil {
+		firstErr = flushErr
+	}
+	return firstErr
+}
+
+func (e *Engine) checkWritable() error {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed {
+		return ErrEngineClosed
+	}
+	return e.flushErr
+}
+
+func (e *Engine) maybeRotate() {
+	for {
+		e.writeMu.Lock()
+		e.mu.Lock()
+		if e.closed || e.flushErr != nil || e.active.ApproxBytes() < e.opts.FlushBytes {
+			e.mu.Unlock()
+			e.writeMu.Unlock()
+			return
+		}
+		if e.flushing == nil {
+			e.flushing = e.active
+			e.active = NewMemtable()
+			e.mu.Unlock()
+			e.writeMu.Unlock()
+			e.signalFlush()
+			return
+		}
+		if e.active.ApproxBytes() < e.opts.FlushBytes*2 {
+			e.mu.Unlock()
+			e.writeMu.Unlock()
+			return
+		}
+		e.writeMu.Unlock()
+		for e.flushing != nil && !e.closed && e.flushErr == nil {
+			e.flushCond.Wait()
+		}
+		e.mu.Unlock()
+	}
+}
+
+func (e *Engine) signalFlush() {
+	select {
+	case e.flushCh <- struct{}{}:
+	default:
+	}
+}
+
+func (e *Engine) flushLoop() {
+	defer e.wg.Done()
+	ticker := time.NewTicker(e.opts.FlushInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-e.stopCh:
+			e.drainFlushingSlot()
+			return
+		case <-e.flushCh:
+			e.drainFlushingSlot()
+		case <-ticker.C:
+			e.tryRotateForPeriodicFlush()
+			e.drainFlushingSlot()
+		}
+	}
+}
+
+func (e *Engine) tryRotateForPeriodicFlush() {
+	e.writeMu.Lock()
+	e.mu.Lock()
+	if !e.closed && e.flushErr == nil && e.flushing == nil && e.active.Count() > 0 {
+		e.flushing = e.active
+		e.active = NewMemtable()
+	}
+	e.mu.Unlock()
+	e.writeMu.Unlock()
+}
+
+func (e *Engine) drainFlushingSlot() {
+	e.mu.Lock()
+	slot := e.flushing
+	if slot == nil || e.flushErr != nil {
+		e.mu.Unlock()
+		return
+	}
+	segID := e.nextSegID
+	e.nextSegID++
+	hook := e.beforeFlush
+	skipPrune := e.skipWALPrune
+	e.mu.Unlock()
+
+	if hook != nil {
+		hook()
+	}
+
+	snap := slot.snapshot()
+	segDir, _, err := writeSegment(e.segmentsDir, segID, snap)
+	var sr *SegmentReader
+	if err == nil {
+		sr, err = OpenSegment(segDir)
+	}
+
+	e.mu.Lock()
+	if err != nil {
+		e.flushErr = err
+		e.flushing = nil
+		e.flushCond.Broadcast()
+		e.mu.Unlock()
+		return
+	}
+	e.segments = append(e.segments, sr)
+	e.flushing = nil
+	e.flushCond.Broadcast()
+	e.mu.Unlock()
+
+	if !skipPrune && snap.maxLSN > 0 {
+		_ = e.wal.DeleteBefore(snap.maxLSN)
+	}
+}
+
+func (e *Engine) acquireReadView() ([]*SegmentReader, *Memtable, *Memtable, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed {
+		return nil, nil, nil, ErrEngineClosed
+	}
+	segs := make([]*SegmentReader, 0, len(e.segments))
+	for _, sr := range e.segments {
+		if sr.IncRef() {
+			segs = append(segs, sr)
+		}
+	}
+	return segs, e.flushing, e.active, nil
+}
+
+func releaseSegments(segs []*SegmentReader) {
+	for _, sr := range segs {
+		_ = sr.DecRef()
+	}
+}
+
+func encodeSpanBatch(dst []byte, spans []model.Span) ([]byte, error) {
+	dst = append(dst, batchTagSpans)
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(spans)))
+	for i := range spans {
+		lenPos := len(dst)
+		dst = binary.LittleEndian.AppendUint32(dst, 0)
+		var err error
+		dst, err = model.EncodeSpan(dst, &spans[i])
+		if err != nil {
+			return nil, err
+		}
+		binary.LittleEndian.PutUint32(dst[lenPos:lenPos+4], uint32(len(dst)-lenPos-4))
+	}
+	return dst, nil
+}
+
+func encodeLogBatch(dst []byte, logs []model.LogRecord) ([]byte, error) {
+	dst = append(dst, batchTagLogs)
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(logs)))
+	for i := range logs {
+		lenPos := len(dst)
+		dst = binary.LittleEndian.AppendUint32(dst, 0)
+		var err error
+		dst, err = model.EncodeLog(dst, &logs[i])
+		if err != nil {
+			return nil, err
+		}
+		binary.LittleEndian.PutUint32(dst[lenPos:lenPos+4], uint32(len(dst)-lenPos-4))
+	}
+	return dst, nil
+}
+
+func encodeMetricBatch(dst []byte, metrics []model.MetricPoint) ([]byte, error) {
+	dst = append(dst, batchTagMetrics)
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(metrics)))
+	for i := range metrics {
+		lenPos := len(dst)
+		dst = binary.LittleEndian.AppendUint32(dst, 0)
+		var err error
+		dst, err = model.EncodeMetric(dst, &metrics[i])
+		if err != nil {
+			return nil, err
+		}
+		binary.LittleEndian.PutUint32(dst[lenPos:lenPos+4], uint32(len(dst)-lenPos-4))
+	}
+	return dst, nil
+}
+
+func applyWALBatch(m *Memtable, lsn uint64, payload []byte) error {
+	if len(payload) < 5 {
+		return fmt.Errorf("%w: batch too short", ErrCorruptWAL)
+	}
+	tag := payload[0]
+	count := binary.LittleEndian.Uint32(payload[1:5])
+	pos := 5
+
+	nextRecord := func() ([]byte, error) {
+		if len(payload)-pos < 4 {
+			return nil, fmt.Errorf("%w: truncated item length", ErrCorruptWAL)
+		}
+		n := binary.LittleEndian.Uint32(payload[pos : pos+4])
+		pos += 4
+		if int(n) > len(payload)-pos {
+			return nil, fmt.Errorf("%w: truncated item body", ErrCorruptWAL)
+		}
+		rec := payload[pos : pos+int(n)]
+		pos += int(n)
+		return rec, nil
+	}
+
+	switch tag {
+	case batchTagSpans:
+		spans := make([]model.Span, 0, count)
+		for i := uint32(0); i < count; i++ {
+			rec, err := nextRecord()
+			if err != nil {
+				return err
+			}
+			s, err := model.DecodeSpan(rec)
+			if err != nil {
+				return err
+			}
+			spans = append(spans, s)
+		}
+		if pos != len(payload) {
+			return fmt.Errorf("%w: trailing bytes", ErrCorruptWAL)
+		}
+		m.InsertSpans(lsn, spans)
+		return nil
+	case batchTagLogs:
+		logs := make([]model.LogRecord, 0, count)
+		for i := uint32(0); i < count; i++ {
+			rec, err := nextRecord()
+			if err != nil {
+				return err
+			}
+			l, err := model.DecodeLog(rec)
+			if err != nil {
+				return err
+			}
+			logs = append(logs, l)
+		}
+		if pos != len(payload) {
+			return fmt.Errorf("%w: trailing bytes", ErrCorruptWAL)
+		}
+		m.InsertLogs(lsn, logs)
+		return nil
+	case batchTagMetrics:
+		metrics := make([]model.MetricPoint, 0, count)
+		for i := uint32(0); i < count; i++ {
+			rec, err := nextRecord()
+			if err != nil {
+				return err
+			}
+			mp, err := model.DecodeMetric(rec)
+			if err != nil {
+				return err
+			}
+			metrics = append(metrics, mp)
+		}
+		if pos != len(payload) {
+			return fmt.Errorf("%w: trailing bytes", ErrCorruptWAL)
+		}
+		m.InsertMetrics(lsn, metrics)
+		return nil
+	default:
+		return fmt.Errorf("%w: unknown batch tag %d", ErrCorruptWAL, tag)
+	}
+}
