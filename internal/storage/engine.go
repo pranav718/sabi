@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pranav718/sabi/internal/index"
 	"github.com/pranav718/sabi/internal/model"
 	"github.com/pranav718/sabi/internal/wal"
 )
@@ -361,6 +362,66 @@ func (e *Engine) Flush() error {
 		e.flushCond.Wait()
 	}
 	return e.flushErr
+}
+
+func (e *Engine) FindTrace(traceID model.TraceID) ([]model.Span, error) {
+	segs, flushing, active, err := e.acquireReadView()
+	if err != nil {
+		return nil, err
+	}
+	defer releaseSegments(segs)
+
+	var out []model.Span
+	for _, sr := range segs {
+		matched, err := sr.FindSpansByTraceID(traceID)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, matched...)
+	}
+	if flushing != nil {
+		flushing.ScanSpans(func(s model.Span) bool {
+			if s.TraceID == traceID {
+				out = append(out, s)
+			}
+			return true
+		})
+	}
+	active.ScanSpans(func(s model.Span) bool {
+		if s.TraceID == traceID {
+			out = append(out, s)
+		}
+		return true
+	})
+	return out, nil
+}
+
+func (e *Engine) QuerySpans(minTime, maxTime int64, expr *index.Expr) ([]model.Span, error) {
+	segs, flushing, active, err := e.acquireReadView()
+	if err != nil {
+		return nil, err
+	}
+	defer releaseSegments(segs)
+
+	var out []model.Span
+	for _, sr := range segs {
+		matched, err := sr.QuerySpans(minTime, maxTime, expr)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, matched...)
+	}
+	matchMem := func(s model.Span) bool {
+		if spanInTimeRange(&s, minTime, maxTime) && (expr == nil || index.MatchSpan(&s, *expr)) {
+			out = append(out, s)
+		}
+		return true
+	}
+	if flushing != nil {
+		flushing.ScanSpans(matchMem)
+	}
+	active.ScanSpans(matchMem)
+	return out, nil
 }
 
 func (e *Engine) ScanSpans(fn func(model.Span) bool) error {

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 
 	"github.com/pranav718/sabi/internal/encoding"
+	"github.com/pranav718/sabi/internal/index"
 	"github.com/pranav718/sabi/internal/model"
 )
 
@@ -37,6 +38,7 @@ const (
 	colSpanStatusMsg  = "span.status_msg"
 	colSpanKindStatus = "span.kind_status"
 	colSpanAttrs      = "span.attrs"
+	colSpanIndex      = "span.index"
 
 	colLogTS       = "log.ts"
 	colLogObsTS    = "log.obs_ts"
@@ -47,6 +49,7 @@ const (
 	colLogBody     = "log.body"
 	colLogSeverity = "log.severity"
 	colLogAttrs    = "log.attrs"
+	colLogIndex    = "log.index"
 
 	colMetricTS      = "metric.ts"
 	colMetricVal     = "metric.val"
@@ -303,7 +306,14 @@ func writeSpanColumns(spans []model.Span, writeBlock func(string, []byte) error)
 	if buf, err = encodeAttrColumn(buf[:0], attrs); err != nil {
 		return err
 	}
-	return writeBlock(colSpanAttrs, buf)
+	if err := writeBlock(colSpanAttrs, buf); err != nil {
+		return err
+	}
+	idxBytes, err := index.BuildSpanIndex(spans, index.DefaultMaxFieldCardinality).MarshalBinary()
+	if err != nil {
+		return err
+	}
+	return writeBlock(colSpanIndex, idxBytes)
 }
 
 func writeLogColumns(logs []model.LogRecord, writeBlock func(string, []byte) error) error {
@@ -379,7 +389,14 @@ func writeLogColumns(logs []model.LogRecord, writeBlock func(string, []byte) err
 	if buf, err = encodeAttrColumn(buf[:0], attrs); err != nil {
 		return err
 	}
-	return writeBlock(colLogAttrs, buf)
+	if err := writeBlock(colLogAttrs, buf); err != nil {
+		return err
+	}
+	idxBytes, err := index.BuildLogIndex(logs, index.DefaultMaxFieldCardinality).MarshalBinary()
+	if err != nil {
+		return err
+	}
+	return writeBlock(colLogIndex, idxBytes)
 }
 
 func writeMetricColumns(metrics []model.MetricPoint, writeBlock func(string, []byte) error) error {
