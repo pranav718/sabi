@@ -52,24 +52,40 @@ func NotExpr(child Expr) Expr {
 }
 
 type SegmentIndex struct {
-	MinTime       int64
-	MaxTime       int64
-	RowCount      uint32
-	TraceBloom    *Bloom
-	HighCardBloom *Bloom
-	Postings      *PostingsIndex
+	MinTime            int64
+	MaxTime            int64
+	RowCount           uint32
+	GranuleRows        uint32
+	TraceBloom         *Bloom
+	HighCardBloom      *Bloom
+	GranuleTraceBlooms []*Bloom
+	Postings           *PostingsIndex
 }
 
 func BuildSpanIndex(spans []model.Span, maxCardinality int) *SegmentIndex {
+	return BuildSpanIndexWithGranules(spans, maxCardinality, 0)
+}
+
+func BuildSpanIndexWithGranules(spans []model.Span, maxCardinality int, granuleRows uint32) *SegmentIndex {
 	n := len(spans)
 	idx := &SegmentIndex{
 		RowCount:      uint32(n),
+		GranuleRows:   granuleRows,
 		TraceBloom:    NewBloom(max(n, 1), DefaultBloomFPRate),
 		HighCardBloom: NewBloom(max(n, 1), DefaultBloomFPRate),
 		Postings:      NewPostingsIndex(uint32(n), maxCardinality),
 	}
 	if n == 0 {
 		return idx
+	}
+
+	if granuleRows > 0 {
+		numGranules := (n + int(granuleRows) - 1) / int(granuleRows)
+		idx.GranuleTraceBlooms = make([]*Bloom, numGranules)
+		for g := 0; g < numGranules; g++ {
+			gRows := min(int(granuleRows), n-g*int(granuleRows))
+			idx.GranuleTraceBlooms[g] = NewBloom(max(gRows, 1), DefaultBloomFPRate)
+		}
 	}
 
 	idx.MinTime = spans[0].StartTime
@@ -91,6 +107,9 @@ func BuildSpanIndex(spans []model.Span, maxCardinality int) *SegmentIndex {
 
 		if !s.TraceID.IsZero() {
 			idx.TraceBloom.AddTraceID(s.TraceID)
+			if granuleRows > 0 {
+				idx.GranuleTraceBlooms[i/int(granuleRows)].AddTraceID(s.TraceID)
+			}
 		}
 
 		idx.Postings.Add("service", s.ServiceName, rowID)
@@ -198,6 +217,17 @@ func (idx *SegmentIndex) MayContainTraceID(id model.TraceID) bool {
 	return idx.TraceBloom.MayContainTraceID(id)
 }
 
+func (idx *SegmentIndex) MayContainTraceIDInGranule(granule int, id model.TraceID) bool {
+	if idx == nil || granule < 0 || granule >= len(idx.GranuleTraceBlooms) {
+		return true
+	}
+	b := idx.GranuleTraceBlooms[granule]
+	if b == nil {
+		return true
+	}
+	return b.MayContainTraceID(id)
+}
+
 func (idx *SegmentIndex) allRows() *roaring.Bitmap {
 	u := roaring.New()
 	if idx.RowCount > 0 {
@@ -207,8 +237,27 @@ func (idx *SegmentIndex) allRows() *roaring.Bitmap {
 }
 
 func (idx *SegmentIndex) Eval(expr Expr) (*roaring.Bitmap, bool) {
+	bm, exact, owned := idx.evalRef(expr)
+	if bm == nil {
+		return roaring.New(), exact
+	}
+	if !owned {
+		return bm.Clone(), exact
+	}
+	return bm, exact
+}
+
+func (idx *SegmentIndex) EvalRows(expr Expr) ([]uint32, bool) {
+	bm, exact, _ := idx.evalRef(expr)
+	if bm == nil || bm.IsEmpty() {
+		return nil, exact
+	}
+	return bm.ToArray(), exact
+}
+
+func (idx *SegmentIndex) evalRef(expr Expr) (*roaring.Bitmap, bool, bool) {
 	if idx == nil || idx.RowCount == 0 {
-		return roaring.New(), true
+		return nil, true, false
 	}
 
 	switch expr.Kind {
@@ -217,93 +266,111 @@ func (idx *SegmentIndex) Eval(expr Expr) (*roaring.Bitmap, bool) {
 		val := NormalizeTerm(expr.Value)
 		if IsHighCardinalityField(field) {
 			if idx.HighCardBloom != nil && !idx.HighCardBloom.MayContainString(field+"\x00"+val) {
-				return roaring.New(), true
+				return nil, true, false
 			}
-			return idx.allRows(), false
+			return idx.allRows(), false, true
 		}
-		bm, exact := idx.Postings.Lookup(field, val)
+		bm, exact := idx.Postings.lookupRef(field, val)
 		if !exact {
-			return idx.allRows(), false
+			return idx.allRows(), false, true
 		}
-		return bm, true
+		return bm, true, false
 
 	case ExprContains:
 		tokField := tokenField(expr.Field)
 		if tokField == "" {
-			return idx.allRows(), false
+			return idx.allRows(), false, true
 		}
 		tokens := Tokenize(expr.Value)
 		if len(tokens) == 0 {
-			return idx.allRows(), true
+			return idx.allRows(), true, true
 		}
-		var res *roaring.Bitmap
+		bms := make([]*roaring.Bitmap, 0, len(tokens))
 		for _, tok := range tokens {
-			bm, exact := idx.Postings.LookupRawTerm(tokField, tok)
+			bm, exact := idx.Postings.lookupRawRef(tokField, tok)
 			if !exact {
-				return idx.allRows(), false
+				return idx.allRows(), false, true
 			}
-			if res == nil {
-				res = bm
-			} else {
-				res.And(bm)
+			if bm == nil || bm.IsEmpty() {
+				return nil, true, false
 			}
-			if res.IsEmpty() {
-				return res, true
-			}
+			bms = append(bms, bm)
 		}
-		return res, true
+		if len(bms) == 1 {
+			return bms[0], true, false
+		}
+		res := roaring.FastAnd(bms...)
+		if res.IsEmpty() {
+			return nil, true, false
+		}
+		return res, true, true
 
 	case ExprAnd:
 		if len(expr.Children) == 0 {
-			return idx.allRows(), true
+			return idx.allRows(), true, true
 		}
-		var res *roaring.Bitmap
+		var bms []*roaring.Bitmap
 		allExact := true
 		for _, child := range expr.Children {
-			bm, exact := idx.Eval(child)
+			bm, exact, _ := idx.evalRef(child)
 			if !exact {
 				allExact = false
+				if bm != nil && !bm.IsEmpty() && bm.GetCardinality() < uint64(idx.RowCount) {
+					bms = append(bms, bm)
+				}
+				continue
 			}
-			if exact && bm.IsEmpty() {
-				return roaring.New(), true
+			if bm == nil || bm.IsEmpty() {
+				return nil, true, false
 			}
-			if res == nil {
-				res = bm
-			} else {
-				res.And(bm)
-			}
-			if allExact && res.IsEmpty() {
-				return res, true
-			}
+			bms = append(bms, bm)
 		}
-		return res, allExact
+		if len(bms) == 0 {
+			return idx.allRows(), allExact, true
+		}
+		if len(bms) == 1 {
+			return bms[0], allExact, false
+		}
+		res := roaring.FastAnd(bms...)
+		if res.IsEmpty() {
+			return nil, true, false
+		}
+		return res, allExact, true
 
 	case ExprOr:
 		if len(expr.Children) == 0 {
-			return roaring.New(), true
+			return nil, true, false
 		}
-		res := roaring.New()
+		var bms []*roaring.Bitmap
 		for _, child := range expr.Children {
-			bm, exact := idx.Eval(child)
+			bm, exact, _ := idx.evalRef(child)
 			if !exact {
-				return idx.allRows(), false
+				return idx.allRows(), false, true
 			}
-			res.Or(bm)
+			if bm != nil && !bm.IsEmpty() {
+				bms = append(bms, bm)
+			}
 		}
-		return res, true
+		if len(bms) == 0 {
+			return nil, true, false
+		}
+		if len(bms) == 1 {
+			return bms[0], true, false
+		}
+		return roaring.FastOr(bms...), true, true
 
 	case ExprNot:
 		if len(expr.Children) != 1 {
-			return idx.allRows(), false
+			return idx.allRows(), false, true
 		}
-		bm, exact := idx.Eval(expr.Children[0])
+		bm, exact, _ := idx.evalRef(expr.Children[0])
 		if !exact {
-			return idx.allRows(), false
+			return idx.allRows(), false, true
 		}
-		return Not(idx.RowCount, bm), true
+		return Not(idx.RowCount, bm), true, true
 
 	default:
-		return idx.allRows(), false
+		return idx.allRows(), false, true
 	}
 }
 
@@ -469,7 +536,7 @@ func (idx *SegmentIndex) MarshalBinary() ([]byte, error) {
 		return nil, err
 	}
 
-	out := make([]byte, 0, 1+8+8+4+12+len(traceBytes)+len(hcBytes)+len(postBytes))
+	out := make([]byte, 0, 1+8+8+4+12+len(traceBytes)+len(hcBytes)+len(postBytes)+8)
 	out = append(out, segmentIndexVersion)
 	out = binary.LittleEndian.AppendUint64(out, uint64(idx.MinTime))
 	out = binary.LittleEndian.AppendUint64(out, uint64(idx.MaxTime))
@@ -480,6 +547,13 @@ func (idx *SegmentIndex) MarshalBinary() ([]byte, error) {
 	out = append(out, hcBytes...)
 	out = binary.LittleEndian.AppendUint32(out, uint32(len(postBytes)))
 	out = append(out, postBytes...)
+	out = binary.LittleEndian.AppendUint32(out, idx.GranuleRows)
+	out = binary.LittleEndian.AppendUint32(out, uint32(len(idx.GranuleTraceBlooms)))
+	for _, gb := range idx.GranuleTraceBlooms {
+		gbBytes := gb.MarshalBinary()
+		out = binary.LittleEndian.AppendUint32(out, uint32(len(gbBytes)))
+		out = append(out, gbBytes...)
+	}
 	return out, nil
 }
 
@@ -495,13 +569,17 @@ func UnmarshalSegmentIndex(data []byte) (*SegmentIndex, error) {
 	rowCount := binary.LittleEndian.Uint32(data[17:21])
 	pos := 21
 
-	readSlice := func() ([]byte, error) {
+	readU32 := func() (uint32, error) {
 		if len(data)-pos < 4 {
-			return nil, ErrCorruptIndex
+			return 0, ErrCorruptIndex
 		}
-		n := binary.LittleEndian.Uint32(data[pos : pos+4])
+		v := binary.LittleEndian.Uint32(data[pos : pos+4])
 		pos += 4
-		if int(n) > len(data)-pos {
+		return v, nil
+	}
+	readSlice := func() ([]byte, error) {
+		n, err := readU32()
+		if err != nil || int(n) > len(data)-pos {
 			return nil, ErrCorruptIndex
 		}
 		s := data[pos : pos+int(n)]
@@ -520,6 +598,35 @@ func UnmarshalSegmentIndex(data []byte) (*SegmentIndex, error) {
 	postRaw, err := readSlice()
 	if err != nil {
 		return nil, err
+	}
+
+	var granuleRows uint32
+	var granuleBlooms []*Bloom
+	if pos < len(data) {
+		granuleRows, err = readU32()
+		if err != nil {
+			return nil, err
+		}
+		gbCount, err := readU32()
+		if err != nil || gbCount > maxPostingsFields {
+			return nil, ErrCorruptIndex
+		}
+		if gbCount > 0 {
+			granuleBlooms = make([]*Bloom, gbCount)
+			for i := uint32(0); i < gbCount; i++ {
+				gbRaw, err := readSlice()
+				if err != nil {
+					return nil, err
+				}
+				if len(gbRaw) > 0 {
+					gb, err := UnmarshalBloom(gbRaw)
+					if err != nil {
+						return nil, ErrCorruptIndex
+					}
+					granuleBlooms[i] = gb
+				}
+			}
+		}
 	}
 	if pos != len(data) {
 		return nil, ErrCorruptIndex
@@ -545,12 +652,14 @@ func UnmarshalSegmentIndex(data []byte) (*SegmentIndex, error) {
 	}
 
 	return &SegmentIndex{
-		MinTime:       minTime,
-		MaxTime:       maxTime,
-		RowCount:      rowCount,
-		TraceBloom:    traceBloom,
-		HighCardBloom: hcBloom,
-		Postings:      postings,
+		MinTime:            minTime,
+		MaxTime:            maxTime,
+		RowCount:           rowCount,
+		GranuleRows:        granuleRows,
+		TraceBloom:         traceBloom,
+		HighCardBloom:      hcBloom,
+		GranuleTraceBlooms: granuleBlooms,
+		Postings:           postings,
 	}, nil
 }
 
