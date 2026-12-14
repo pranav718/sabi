@@ -164,3 +164,130 @@ func DecodeTimestamps(data []byte) ([]int64, error) {
 
 	return out, nil
 }
+
+func DecodeTimestampsAt(data []byte, rows []uint32) ([]int64, error) {
+	if len(data) < 4 {
+		return nil, ErrTruncated
+	}
+	count := binary.LittleEndian.Uint32(data[:4])
+	if count > MaxEncodedCount {
+		return nil, ErrLimitExceeded
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	maxRow := rows[len(rows)-1]
+	if maxRow >= count {
+		return nil, ErrCorrupt
+	}
+
+	br := NewBitReader(data[4:])
+	minBits := 64
+	if count >= 2 {
+		minBits = 128 + int(count-2)
+	}
+	if br.RemainingBits() < minBits {
+		return nil, ErrTruncated
+	}
+
+	out := make([]int64, len(rows))
+	ri := 0
+
+	t0, err := br.ReadBits(64)
+	if err != nil {
+		return nil, err
+	}
+	for ri < len(rows) && rows[ri] == 0 {
+		out[ri] = int64(t0)
+		ri++
+	}
+	if ri >= len(rows) {
+		return out, nil
+	}
+
+	prevDelta, err := br.ReadBits(64)
+	if err != nil {
+		return nil, err
+	}
+	prevTS := t0 + prevDelta
+	for ri < len(rows) && rows[ri] == 1 {
+		out[ri] = int64(prevTS)
+		ri++
+	}
+	if ri >= len(rows) {
+		return out, nil
+	}
+
+	for i := uint32(2); i <= maxRow; i++ {
+		var dod int64
+		bit, err := br.ReadBit()
+		if err != nil {
+			return nil, err
+		}
+		if bit {
+			bit, err = br.ReadBit()
+			if err != nil {
+				return nil, err
+			}
+			if !bit {
+				v, err := br.ReadBits(7)
+				if err != nil {
+					return nil, err
+				}
+				dod = int64(v) - dodBias7
+			} else {
+				bit, err = br.ReadBit()
+				if err != nil {
+					return nil, err
+				}
+				if !bit {
+					v, err := br.ReadBits(9)
+					if err != nil {
+						return nil, err
+					}
+					dod = int64(v) - dodBias9
+				} else {
+					bit, err = br.ReadBit()
+					if err != nil {
+						return nil, err
+					}
+					if !bit {
+						v, err := br.ReadBits(12)
+						if err != nil {
+							return nil, err
+						}
+						dod = int64(v) - dodBias12
+					} else {
+						bit, err = br.ReadBit()
+						if err != nil {
+							return nil, err
+						}
+						if !bit {
+							v, err := br.ReadBits(20)
+							if err != nil {
+								return nil, err
+							}
+							dod = int64(v) - dodBias20
+						} else {
+							v, err := br.ReadBits(64)
+							if err != nil {
+								return nil, err
+							}
+							dod = int64(v)
+						}
+					}
+				}
+			}
+		}
+
+		delta := prevDelta + uint64(dod)
+		prevTS += delta
+		prevDelta = delta
+		for ri < len(rows) && rows[ri] == i {
+			out[ri] = int64(prevTS)
+			ri++
+		}
+	}
+
+	return out, nil
+}

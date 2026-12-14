@@ -131,3 +131,91 @@ func DecodeFloats(data []byte) ([]float64, error) {
 
 	return out, nil
 }
+
+func DecodeFloatsAt(data []byte, rows []uint32) ([]float64, error) {
+	if len(data) < 4 {
+		return nil, ErrTruncated
+	}
+	count := binary.LittleEndian.Uint32(data[:4])
+	if count > MaxEncodedCount {
+		return nil, ErrLimitExceeded
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	maxRow := rows[len(rows)-1]
+	if maxRow >= count {
+		return nil, ErrCorrupt
+	}
+
+	br := NewBitReader(data[4:])
+	minBits := 64 + int(count-1)
+	if br.RemainingBits() < minBits {
+		return nil, ErrTruncated
+	}
+
+	out := make([]float64, len(rows))
+	ri := 0
+
+	prevVal, err := br.ReadBits(64)
+	if err != nil {
+		return nil, err
+	}
+	for ri < len(rows) && rows[ri] == 0 {
+		out[ri] = math.Float64frombits(prevVal)
+		ri++
+	}
+	if ri >= len(rows) {
+		return out, nil
+	}
+
+	prevLeading := uint8(0xFF)
+	prevTrailing := uint8(0)
+
+	for i := uint32(1); i <= maxRow; i++ {
+		bit, err := br.ReadBit()
+		if err != nil {
+			return nil, err
+		}
+		if bit {
+			newBlock, err := br.ReadBit()
+			if err != nil {
+				return nil, err
+			}
+			if !newBlock {
+				if prevLeading == 0xFF {
+					return nil, ErrCorrupt
+				}
+			} else {
+				l, err := br.ReadBits(5)
+				if err != nil {
+					return nil, err
+				}
+				s, err := br.ReadBits(6)
+				if err != nil {
+					return nil, err
+				}
+				sig := uint8(s) + 1
+				if uint8(l)+sig > 64 {
+					return nil, ErrCorrupt
+				}
+				prevLeading = uint8(l)
+				prevTrailing = 64 - prevLeading - sig
+			}
+
+			sigBits := 64 - prevLeading - prevTrailing
+			val, err := br.ReadBits(sigBits)
+			if err != nil {
+				return nil, err
+			}
+			prevVal ^= val << prevTrailing
+		}
+
+		for ri < len(rows) && rows[ri] == i {
+			out[ri] = math.Float64frombits(prevVal)
+			ri++
+		}
+	}
+
+	return out, nil
+}

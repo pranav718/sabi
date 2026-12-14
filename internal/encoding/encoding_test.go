@@ -73,6 +73,61 @@ func TestBitstreamBoundaries(t *testing.T) {
 	}
 }
 
+func TestWriteBitsMatchesIndividualBits(t *testing.T) {
+	const value uint64 = 0xfedcba9876543211
+	for offset := range 8 {
+		for width := uint8(0); width <= 65; width++ {
+			got, want := NewBitWriter(nil), NewBitWriter(nil)
+			for range offset {
+				got.WriteBit(false)
+				want.WriteBit(false)
+			}
+			got.WriteBits(value, width)
+			for n := min(width, 64); n > 0; n-- {
+				want.WriteBit(value&(1<<(n-1)) != 0)
+			}
+			if !bytes.Equal(got.Finish(), want.Finish()) {
+				t.Fatalf("bit offset %d, width %d", offset, width)
+			}
+		}
+	}
+}
+
+func TestReadBitsMatchesIndividualBits(t *testing.T) {
+	data := []byte{0x83, 0x6a, 0xf0, 0x15, 0x9b, 0x27, 0xdb, 0x04, 0xed}
+	for size := 0; size <= len(data); size++ {
+		for offset := 0; offset <= min(7, size*8); offset++ {
+			start := NewBitReader(data[:size])
+			for range offset {
+				start.ReadBit()
+			}
+			for width := uint8(0); width <= 65; width++ {
+				reader, reference := *start, *start
+				var want uint64
+				var wantErr error
+				switch {
+				case width > 64:
+					wantErr = ErrInvalidBitCount
+				case int(width) > reference.RemainingBits():
+					wantErr = ErrTruncated
+				default:
+					for range width {
+						bit, _ := reference.ReadBit()
+						want <<= 1
+						if bit {
+							want |= 1
+						}
+					}
+				}
+				got, err := reader.ReadBits(width)
+				if got != want || err != wantErr || reader.RemainingBits() != reference.RemainingBits() {
+					t.Fatalf("size %d, offset %d, width %d: got (%x, %v, %d bits left), want (%x, %v, %d bits left)", size, offset, width, got, err, reader.RemainingBits(), want, wantErr, reference.RemainingBits())
+				}
+			}
+		}
+	}
+}
+
 func TestDeltaOfDeltaRoundTrip(t *testing.T) {
 	regular := make([]int64, 1000)
 	base := int64(1733400000000000000)
@@ -496,4 +551,61 @@ func BenchmarkGorillaFloatEncode(b *testing.B) {
 		outLen = len(buf)
 	}
 	b.ReportMetric(float64(outLen)/float64(len(vals)), "bytes/val")
+}
+
+func TestDecodeAtMatchesFullDecode(t *testing.T) {
+	ts := make([]int64, 500)
+	flts := make([]float64, 500)
+	strs := make([]string, 500)
+	vocab := []string{"checkout", "auth", "payments", "gateway", "inventory", "café"}
+	for i := range ts {
+		ts[i] = 1733400000000000000 + int64(i)*1_000_000 + int64((i%7)-3)
+		flts[i] = 10.0 + float64(i)*0.125
+		if i == 17 {
+			flts[i] = math.NaN()
+		}
+		if i == 311 {
+			flts[i] = math.Copysign(0, -1)
+		}
+		strs[i] = vocab[i%len(vocab)]
+	}
+
+	encTS, err := EncodeTimestamps(nil, ts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encF, err := EncodeFloats(nil, flts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encS, err := EncodeDict(nil, strs)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rows := []uint32{0, 1, 2, 17, 63, 64, 128, 311, 499}
+	gotTS, err := DecodeTimestampsAt(encTS, rows)
+	if err != nil {
+		t.Fatalf("DecodeTimestampsAt: %v", err)
+	}
+	gotF, err := DecodeFloatsAt(encF, rows)
+	if err != nil {
+		t.Fatalf("DecodeFloatsAt: %v", err)
+	}
+	gotS, err := DecodeDictAt(encS, rows)
+	if err != nil {
+		t.Fatalf("DecodeDictAt: %v", err)
+	}
+
+	for k, r := range rows {
+		if gotTS[k] != ts[r] {
+			t.Fatalf("ts[%d] = %d, want %d", r, gotTS[k], ts[r])
+		}
+		if math.Float64bits(gotF[k]) != math.Float64bits(flts[r]) {
+			t.Fatalf("flt[%d] bits mismatch", r)
+		}
+		if gotS[k] != strs[r] {
+			t.Fatalf("str[%d] = %q, want %q", r, gotS[k], strs[r])
+		}
+	}
 }
