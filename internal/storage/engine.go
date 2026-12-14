@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pranav718/sabi/internal/encoding"
 	"github.com/pranav718/sabi/internal/index"
 	"github.com/pranav718/sabi/internal/model"
 	"github.com/pranav718/sabi/internal/wal"
@@ -22,8 +23,6 @@ const (
 	batchTagSpans   byte = 1
 	batchTagLogs    byte = 2
 	batchTagMetrics byte = 3
-
-	maxRetainedEncBuf = 1 << 20
 )
 
 var (
@@ -47,7 +46,6 @@ type Engine struct {
 	wal         *wal.WAL
 
 	writeMu sync.Mutex
-	encBuf  []byte
 
 	mu        sync.RWMutex
 	flushCond *sync.Cond
@@ -163,20 +161,16 @@ func (e *Engine) WriteSpans(ctx context.Context, spans []model.Span) error {
 		return err
 	}
 
-	e.writeMu.Lock()
-	if err := e.checkWritable(); err != nil {
-		e.writeMu.Unlock()
-		return err
-	}
-
-	buf, err := encodeSpanBatch(e.encBuf[:0], spans)
+	p := encoding.GetScratchBuf(len(spans) * 128)
+	buf, err := encodeSpanBatch(*p, spans)
 	if err != nil {
-		e.writeMu.Unlock()
+		*p = buf
+		encoding.PutScratchBuf(p)
 		return err
 	}
-	e.encBuf = buf
+	*p = buf
 	if len(buf) > wal.MaxRecordSize {
-		e.writeMu.Unlock()
+		encoding.PutScratchBuf(p)
 		if len(spans) == 1 {
 			return wal.ErrRecordTooLarge
 		}
@@ -187,13 +181,18 @@ func (e *Engine) WriteSpans(ctx context.Context, spans []model.Span) error {
 		return e.WriteSpans(ctx, spans[mid:])
 	}
 
+	e.writeMu.Lock()
+	if err := e.checkWritable(); err != nil {
+		e.writeMu.Unlock()
+		encoding.PutScratchBuf(p)
+		return err
+	}
+
 	lsn, err := e.wal.Append(buf)
+	encoding.PutScratchBuf(p)
 	if err != nil {
 		e.writeMu.Unlock()
 		return err
-	}
-	if cap(e.encBuf) > maxRetainedEncBuf {
-		e.encBuf = nil
 	}
 
 	e.mu.RLock()
@@ -218,20 +217,16 @@ func (e *Engine) WriteLogs(ctx context.Context, logs []model.LogRecord) error {
 		return err
 	}
 
-	e.writeMu.Lock()
-	if err := e.checkWritable(); err != nil {
-		e.writeMu.Unlock()
-		return err
-	}
-
-	buf, err := encodeLogBatch(e.encBuf[:0], logs)
+	p := encoding.GetScratchBuf(len(logs) * 128)
+	buf, err := encodeLogBatch(*p, logs)
 	if err != nil {
-		e.writeMu.Unlock()
+		*p = buf
+		encoding.PutScratchBuf(p)
 		return err
 	}
-	e.encBuf = buf
+	*p = buf
 	if len(buf) > wal.MaxRecordSize {
-		e.writeMu.Unlock()
+		encoding.PutScratchBuf(p)
 		if len(logs) == 1 {
 			return wal.ErrRecordTooLarge
 		}
@@ -242,13 +237,18 @@ func (e *Engine) WriteLogs(ctx context.Context, logs []model.LogRecord) error {
 		return e.WriteLogs(ctx, logs[mid:])
 	}
 
+	e.writeMu.Lock()
+	if err := e.checkWritable(); err != nil {
+		e.writeMu.Unlock()
+		encoding.PutScratchBuf(p)
+		return err
+	}
+
 	lsn, err := e.wal.Append(buf)
+	encoding.PutScratchBuf(p)
 	if err != nil {
 		e.writeMu.Unlock()
 		return err
-	}
-	if cap(e.encBuf) > maxRetainedEncBuf {
-		e.encBuf = nil
 	}
 
 	e.mu.RLock()
@@ -273,20 +273,16 @@ func (e *Engine) WriteMetrics(ctx context.Context, metrics []model.MetricPoint) 
 		return err
 	}
 
-	e.writeMu.Lock()
-	if err := e.checkWritable(); err != nil {
-		e.writeMu.Unlock()
-		return err
-	}
-
-	buf, err := encodeMetricBatch(e.encBuf[:0], metrics)
+	p := encoding.GetScratchBuf(len(metrics) * 96)
+	buf, err := encodeMetricBatch(*p, metrics)
 	if err != nil {
-		e.writeMu.Unlock()
+		*p = buf
+		encoding.PutScratchBuf(p)
 		return err
 	}
-	e.encBuf = buf
+	*p = buf
 	if len(buf) > wal.MaxRecordSize {
-		e.writeMu.Unlock()
+		encoding.PutScratchBuf(p)
 		if len(metrics) == 1 {
 			return wal.ErrRecordTooLarge
 		}
@@ -297,13 +293,18 @@ func (e *Engine) WriteMetrics(ctx context.Context, metrics []model.MetricPoint) 
 		return e.WriteMetrics(ctx, metrics[mid:])
 	}
 
+	e.writeMu.Lock()
+	if err := e.checkWritable(); err != nil {
+		e.writeMu.Unlock()
+		encoding.PutScratchBuf(p)
+		return err
+	}
+
 	lsn, err := e.wal.Append(buf)
+	encoding.PutScratchBuf(p)
 	if err != nil {
 		e.writeMu.Unlock()
 		return err
-	}
-	if cap(e.encBuf) > maxRetainedEncBuf {
-		e.encBuf = nil
 	}
 
 	e.mu.RLock()

@@ -9,6 +9,7 @@ import (
 	"hash/crc32"
 	"os"
 	"path/filepath"
+	"strconv"
 
 	"github.com/pranav718/sabi/internal/encoding"
 	"github.com/pranav718/sabi/internal/index"
@@ -25,8 +26,9 @@ const (
 	segmentFooterMagic = "SABIFTR\x01"
 	segmentTrailerSize = 16
 
-	maxFooterSize = 4 << 20
-	attrChunkSize = 256 << 10
+	maxFooterSize   = 4 << 20
+	attrChunkSize   = 256 << 10
+	SpanGranuleRows = 4096
 
 	colSpanStartTS    = "span.start_ts"
 	colSpanDuration   = "span.duration"
@@ -72,15 +74,21 @@ type BlockRange struct {
 }
 
 type SegmentMeta struct {
-	ID          uint64                `json:"id"`
-	MinLSN      uint64                `json:"min_lsn"`
-	MaxLSN      uint64                `json:"max_lsn"`
-	MinTime     int64                 `json:"min_time"`
-	MaxTime     int64                 `json:"max_time"`
-	SpanCount   uint32                `json:"span_count"`
-	LogCount    uint32                `json:"log_count"`
-	MetricCount uint32                `json:"metric_count"`
-	Blocks      map[string]BlockRange `json:"blocks"`
+	ID              uint64                `json:"id"`
+	MinLSN          uint64                `json:"min_lsn"`
+	MaxLSN          uint64                `json:"max_lsn"`
+	MinTime         int64                 `json:"min_time"`
+	MaxTime         int64                 `json:"max_time"`
+	SpanCount       uint32                `json:"span_count"`
+	SpanGranules    uint32                `json:"span_granules,omitempty"`
+	SpanGranuleRows uint32                `json:"span_granule_rows,omitempty"`
+	LogCount        uint32                `json:"log_count"`
+	MetricCount     uint32                `json:"metric_count"`
+	Blocks          map[string]BlockRange `json:"blocks"`
+}
+
+func granuleBlockName(col string, granule int) string {
+	return col + ".g" + strconv.Itoa(granule)
 }
 
 func segmentDirName(id uint64) string {
@@ -133,16 +141,25 @@ func writeSegment(segmentsDir string, id uint64, snap memtableSnapshot) (string,
 		return "", SegmentMeta{}, err
 	}
 
+	spanGranules := uint32(0)
+	spanGranuleRows := uint32(0)
+	if len(snap.spans) > 0 {
+		spanGranuleRows = SpanGranuleRows
+		spanGranules = uint32((len(snap.spans) + SpanGranuleRows - 1) / SpanGranuleRows)
+	}
+
 	meta := SegmentMeta{
-		ID:          id,
-		MinLSN:      snap.minLSN,
-		MaxLSN:      snap.maxLSN,
-		MinTime:     snap.minTime,
-		MaxTime:     snap.maxTime,
-		SpanCount:   uint32(len(snap.spans)),
-		LogCount:    uint32(len(snap.logs)),
-		MetricCount: uint32(len(snap.metrics)),
-		Blocks:      make(map[string]BlockRange),
+		ID:              id,
+		MinLSN:          snap.minLSN,
+		MaxLSN:          snap.maxLSN,
+		MinTime:         snap.minTime,
+		MaxTime:         snap.maxTime,
+		SpanCount:       uint32(len(snap.spans)),
+		SpanGranules:    spanGranules,
+		SpanGranuleRows: spanGranuleRows,
+		LogCount:        uint32(len(snap.logs)),
+		MetricCount:     uint32(len(snap.metrics)),
+		Blocks:          make(map[string]BlockRange),
 	}
 
 	offset := uint64(len(segmentHeaderMagic))
@@ -228,88 +245,96 @@ func writeSegment(segmentsDir string, id uint64, snap memtableSnapshot) (string,
 }
 
 func writeSpanColumns(spans []model.Span, writeBlock func(string, []byte) error) error {
-	n := len(spans)
-	if n == 0 {
+	total := len(spans)
+	if total == 0 {
 		return nil
 	}
 
-	starts := make([]int64, n)
-	durs := make([]int64, n)
-	traceIDs := make([]byte, n*16)
-	spanIDs := make([]byte, n*8)
-	parentIDs := make([]byte, n*8)
-	services := make([]string, n)
-	names := make([]string, n)
-	statusMsgs := make([]string, n)
-	kindStatus := make([]byte, n*2)
-	attrs := make([][]model.Attribute, n)
-
-	for i := range spans {
-		s := &spans[i]
-		starts[i] = s.StartTime
-		durs[i] = int64(uint64(s.EndTime) - uint64(s.StartTime))
-		copy(traceIDs[i*16:(i+1)*16], s.TraceID[:])
-		copy(spanIDs[i*8:(i+1)*8], s.SpanID[:])
-		copy(parentIDs[i*8:(i+1)*8], s.ParentSpanID[:])
-		services[i] = s.ServiceName
-		names[i] = s.Name
-		statusMsgs[i] = s.StatusMsg
-		kindStatus[i*2] = byte(s.Kind)
-		kindStatus[i*2+1] = byte(s.Status)
-		attrs[i] = s.Attributes
-	}
-
+	capRows := min(total, SpanGranuleRows)
+	starts := make([]int64, capRows)
+	durs := make([]int64, capRows)
+	traceIDs := make([]byte, capRows*16)
+	spanIDs := make([]byte, capRows*8)
+	parentIDs := make([]byte, capRows*8)
+	services := make([]string, capRows)
+	names := make([]string, capRows)
+	statusMsgs := make([]string, capRows)
+	kindStatus := make([]byte, capRows*2)
+	attrs := make([][]model.Attribute, capRows)
 	var buf []byte
-	var err error
-	if buf, err = encoding.EncodeTimestamps(buf[:0], starts); err != nil {
-		return err
+
+	for g, start := 0, 0; start < total; g, start = g+1, start+SpanGranuleRows {
+		end := min(start+SpanGranuleRows, total)
+		chunk := spans[start:end]
+		n := len(chunk)
+
+		for i := range chunk {
+			s := &chunk[i]
+			starts[i] = s.StartTime
+			durs[i] = int64(uint64(s.EndTime) - uint64(s.StartTime))
+			copy(traceIDs[i*16:(i+1)*16], s.TraceID[:])
+			copy(spanIDs[i*8:(i+1)*8], s.SpanID[:])
+			copy(parentIDs[i*8:(i+1)*8], s.ParentSpanID[:])
+			services[i] = s.ServiceName
+			names[i] = s.Name
+			statusMsgs[i] = s.StatusMsg
+			kindStatus[i*2] = byte(s.Kind)
+			kindStatus[i*2+1] = byte(s.Status)
+			attrs[i] = s.Attributes
+		}
+
+		var err error
+		if buf, err = encoding.EncodeTimestamps(buf[:0], starts[:n]); err != nil {
+			return err
+		}
+		if err := writeBlock(granuleBlockName(colSpanStartTS, g), buf); err != nil {
+			return err
+		}
+		if buf, err = encoding.EncodeTimestamps(buf[:0], durs[:n]); err != nil {
+			return err
+		}
+		if err := writeBlock(granuleBlockName(colSpanDuration, g), buf); err != nil {
+			return err
+		}
+		if err := writeBlock(granuleBlockName(colSpanTraceID, g), traceIDs[:n*16]); err != nil {
+			return err
+		}
+		if err := writeBlock(granuleBlockName(colSpanSpanID, g), spanIDs[:n*8]); err != nil {
+			return err
+		}
+		if err := writeBlock(granuleBlockName(colSpanParentID, g), parentIDs[:n*8]); err != nil {
+			return err
+		}
+		if buf, err = encoding.EncodeDict(buf[:0], services[:n]); err != nil {
+			return err
+		}
+		if err := writeBlock(granuleBlockName(colSpanService, g), buf); err != nil {
+			return err
+		}
+		if buf, err = encoding.EncodeDict(buf[:0], names[:n]); err != nil {
+			return err
+		}
+		if err := writeBlock(granuleBlockName(colSpanName, g), buf); err != nil {
+			return err
+		}
+		if buf, err = encoding.EncodeDict(buf[:0], statusMsgs[:n]); err != nil {
+			return err
+		}
+		if err := writeBlock(granuleBlockName(colSpanStatusMsg, g), buf); err != nil {
+			return err
+		}
+		if err := writeBlock(granuleBlockName(colSpanKindStatus, g), kindStatus[:n*2]); err != nil {
+			return err
+		}
+		if buf, err = encodeAttrColumn(buf[:0], attrs[:n]); err != nil {
+			return err
+		}
+		if err := writeBlock(granuleBlockName(colSpanAttrs, g), buf); err != nil {
+			return err
+		}
 	}
-	if err := writeBlock(colSpanStartTS, buf); err != nil {
-		return err
-	}
-	if buf, err = encoding.EncodeTimestamps(buf[:0], durs); err != nil {
-		return err
-	}
-	if err := writeBlock(colSpanDuration, buf); err != nil {
-		return err
-	}
-	if err := writeBlock(colSpanTraceID, traceIDs); err != nil {
-		return err
-	}
-	if err := writeBlock(colSpanSpanID, spanIDs); err != nil {
-		return err
-	}
-	if err := writeBlock(colSpanParentID, parentIDs); err != nil {
-		return err
-	}
-	if buf, err = encoding.EncodeDict(buf[:0], services); err != nil {
-		return err
-	}
-	if err := writeBlock(colSpanService, buf); err != nil {
-		return err
-	}
-	if buf, err = encoding.EncodeDict(buf[:0], names); err != nil {
-		return err
-	}
-	if err := writeBlock(colSpanName, buf); err != nil {
-		return err
-	}
-	if buf, err = encoding.EncodeDict(buf[:0], statusMsgs); err != nil {
-		return err
-	}
-	if err := writeBlock(colSpanStatusMsg, buf); err != nil {
-		return err
-	}
-	if err := writeBlock(colSpanKindStatus, kindStatus); err != nil {
-		return err
-	}
-	if buf, err = encodeAttrColumn(buf[:0], attrs); err != nil {
-		return err
-	}
-	if err := writeBlock(colSpanAttrs, buf); err != nil {
-		return err
-	}
-	idxBytes, err := index.BuildSpanIndex(spans, index.DefaultMaxFieldCardinality).MarshalBinary()
+
+	idxBytes, err := index.BuildSpanIndexWithGranules(spans, index.DefaultMaxFieldCardinality, SpanGranuleRows).MarshalBinary()
 	if err != nil {
 		return err
 	}
@@ -470,28 +495,26 @@ func encodeAttrColumn(dst []byte, rows [][]model.Attribute) ([]byte, error) {
 		return dst, nil
 	}
 
-	flat := make([]model.Attribute, 0, totalAttrs)
-	for _, r := range rows {
-		flat = append(flat, r...)
-	}
-
-	numChunks := (len(flat) + attrChunkSize - 1) / attrChunkSize
+	numChunks := (totalAttrs + attrChunkSize - 1) / attrChunkSize
 	dst = binary.LittleEndian.AppendUint32(dst, uint32(numChunks))
 
-	for start := 0; start < len(flat); start += attrChunkSize {
-		end := min(start+attrChunkSize, len(flat))
-		chunk := flat[start:end]
-
-		keys := make([]string, len(chunk))
-		types := make([]byte, len(chunk))
+	var row []model.Attribute
+	for start := 0; start < totalAttrs; start += attrChunkSize {
+		n := min(attrChunkSize, totalAttrs-start)
+		keys := make([]string, n)
+		types := make([]byte, n)
 		var strs []string
 		var ints []int64
 		var flts []float64
 		bw := encoding.NewBitWriter(nil)
 		var boolCount uint32
 
-		for i := range chunk {
-			a := &chunk[i]
+		for i := range n {
+			for len(row) == 0 {
+				row, rows = rows[0], rows[1:]
+			}
+			a := &row[0]
+			row = row[1:]
 			keys[i] = a.Key
 			types[i] = byte(a.Type)
 			switch a.Type {

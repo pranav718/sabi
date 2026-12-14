@@ -43,27 +43,23 @@ func (w *BitWriter) WriteBit(bit bool) {
 }
 
 func (w *BitWriter) WriteBits(v uint64, nbits uint8) {
-	if nbits == 0 {
+	nbits = min(nbits, 64)
+	v &= (uint64(1) << nbits) - 1
+	avail := 8 - w.count
+	if nbits < avail {
+		w.curr |= byte(v) << (avail - nbits)
+		w.count += nbits
 		return
 	}
-	if nbits > 64 {
-		nbits = 64
+
+	nbits -= avail
+	w.buf = append(w.buf, w.curr|byte(v>>nbits))
+	for nbits >= 8 {
+		nbits -= 8
+		w.buf = append(w.buf, byte(v>>nbits))
 	}
-	for nbits > 0 {
-		avail := 8 - w.count
-		take := min(nbits, avail)
-		shift := nbits - take
-		mask := (uint64(1) << take) - 1
-		chunk := byte((v >> shift) & mask)
-		w.curr |= chunk << (avail - take)
-		w.count += take
-		nbits -= take
-		if w.count == 8 {
-			w.buf = append(w.buf, w.curr)
-			w.curr = 0
-			w.count = 0
-		}
-	}
+	w.curr = byte(v) << (8 - nbits)
+	w.count = nbits
 }
 
 func (w *BitWriter) Finish() []byte {
@@ -92,6 +88,17 @@ func (r *BitReader) RemainingBits() int {
 	return (len(r.buf)-r.bytePos)*8 - int(r.bitPos)
 }
 
+func (r *BitReader) SeekBit(bitOffset uint64) error {
+	bytePos := bitOffset / 8
+	bitPos := uint8(bitOffset % 8)
+	if bytePos > uint64(len(r.buf)) || (bytePos == uint64(len(r.buf)) && bitPos > 0) {
+		return ErrTruncated
+	}
+	r.bytePos = int(bytePos)
+	r.bitPos = bitPos
+	return nil
+}
+
 func (r *BitReader) ReadBit() (bool, error) {
 	if r.bytePos >= len(r.buf) {
 		return false, ErrTruncated
@@ -115,20 +122,23 @@ func (r *BitReader) ReadBits(nbits uint8) (uint64, error) {
 	if int(nbits) > r.RemainingBits() {
 		return 0, ErrTruncated
 	}
-	var out uint64
-	for nbits > 0 {
-		avail := 8 - r.bitPos
-		take := min(nbits, avail)
-		shift := avail - take
-		mask := byte((1 << take) - 1)
-		chunk := (r.buf[r.bytePos] >> shift) & mask
-		out = (out << take) | uint64(chunk)
-		r.bitPos += take
-		if r.bitPos == 8 {
-			r.bitPos = 0
-			r.bytePos++
-		}
-		nbits -= take
+	avail := 8 - r.bitPos
+	out := uint64(r.buf[r.bytePos] & (0xff >> r.bitPos))
+	if nbits < avail {
+		r.bitPos += nbits
+		return out >> (avail - nbits), nil
+	}
+
+	nbits -= avail
+	r.bytePos++
+	for nbits >= 8 {
+		out = out<<8 | uint64(r.buf[r.bytePos])
+		r.bytePos++
+		nbits -= 8
+	}
+	r.bitPos = nbits
+	if nbits > 0 {
+		out = out<<nbits | uint64(r.buf[r.bytePos]>>(8-nbits))
 	}
 	return out, nil
 }

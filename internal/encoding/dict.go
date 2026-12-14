@@ -123,3 +123,80 @@ func DecodeDict(data []byte) ([]string, error) {
 	}
 	return out, nil
 }
+
+func DecodeDictAt(data []byte, rows []uint32) ([]string, error) {
+	if len(data) < 8 {
+		return nil, ErrTruncated
+	}
+	rowCount := binary.LittleEndian.Uint32(data[0:4])
+	dictSize := binary.LittleEndian.Uint32(data[4:8])
+
+	if rowCount > MaxEncodedCount || dictSize > MaxEncodedCount {
+		return nil, ErrLimitExceeded
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	if rowCount == 0 || dictSize == 0 {
+		return nil, ErrCorrupt
+	}
+
+	pos := 8
+	if uint64(dictSize)*4 > uint64(len(data)-pos) {
+		return nil, ErrTruncated
+	}
+
+	dict := make([]string, dictSize)
+	for i := range dict {
+		if len(data)-pos < 4 {
+			return nil, ErrTruncated
+		}
+		n := binary.LittleEndian.Uint32(data[pos : pos+4])
+		pos += 4
+		if n > MaxStringLen {
+			return nil, ErrLimitExceeded
+		}
+		if int(n) > len(data)-pos {
+			return nil, ErrTruncated
+		}
+		if n > 0 {
+			dict[i] = string(data[pos : pos+int(n)])
+			pos += int(n)
+		}
+	}
+
+	bitsPerID := uint8(bits.Len32(dictSize - 1))
+	out := make([]string, len(rows))
+	if bitsPerID == 0 {
+		for k, r := range rows {
+			if r >= rowCount {
+				return nil, ErrCorrupt
+			}
+			out[k] = dict[0]
+		}
+		return out, nil
+	}
+
+	br := NewBitReader(data[pos:])
+	if uint64(rowCount)*uint64(bitsPerID) > uint64(br.RemainingBits()) {
+		return nil, ErrTruncated
+	}
+
+	for k, r := range rows {
+		if r >= rowCount {
+			return nil, ErrCorrupt
+		}
+		if err := br.SeekBit(uint64(r) * uint64(bitsPerID)); err != nil {
+			return nil, err
+		}
+		id, err := br.ReadBits(bitsPerID)
+		if err != nil {
+			return nil, err
+		}
+		if id >= uint64(dictSize) {
+			return nil, ErrCorrupt
+		}
+		out[k] = dict[id]
+	}
+	return out, nil
+}

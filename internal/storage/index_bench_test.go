@@ -3,6 +3,8 @@ package storage
 import (
 	"context"
 	"math/rand/v2"
+	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -85,66 +87,106 @@ func TestEngineIndexedQueryMatchesBruteForce(t *testing.T) {
 	}
 }
 
-func buildOneMillionSpanEngine(b *testing.B) (*Engine, model.TraceID) {
+func buildSpanEngine(b *testing.B, numSegments, spansPerSeg int) (*Engine, model.TraceID, int64) {
 	b.Helper()
-	const numSegments = 20
-	const spansPerSeg = 50000
 
 	dir := b.TempDir()
 	segDir := dir + "/segments"
-	rng := rand.New(rand.NewPCG(77, 88))
 
 	services := []string{"gateway", "checkout", "payments", "inventory", "auth", "search", "cart", "shipping"}
 	routes := []string{"/v1/orders", "/v1/checkout", "/v1/pay", "/v1/items", "/v1/verify", "/v1/search"}
 
+	targetSeg := numSegments * 6 / 10
+	incidentSeg := numSegments*6/10 + 1
+	if incidentSeg >= numSegments {
+		incidentSeg = numSegments - 1
+	}
+
+	var mu sync.Mutex
 	var targetTrace model.TraceID
-	var lsn uint64 = 1
+	var firstErr error
+	var totalBytes int64
+
+	sem := make(chan struct{}, runtime.NumCPU())
+	var wg sync.WaitGroup
 
 	for seg := 0; seg < numSegments; seg++ {
-		spans := make([]model.Span, spansPerSeg)
-		var curTrace model.TraceID
-		baseTS := int64(1733400000000000000) + int64(seg)*60_000_000_000
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(seg int) {
+			defer wg.Done()
+			defer func() { <-sem }()
 
-		for i := 0; i < spansPerSeg; i++ {
-			if i%4 == 0 {
-				fillRandBytes(rng, curTrace[:])
-			}
-			var sid model.SpanID
-			fillRandBytes(rng, sid[:])
+			rng := rand.New(rand.NewPCG(77, uint64(seg+1)*9973))
+			spans := make([]model.Span, spansPerSeg)
+			var curTrace model.TraceID
+			var foundTarget model.TraceID
+			baseTS := int64(1733400000000000000) + int64(seg)*60_000_000_000
 
-			status := model.StatusOk
-			if (seg == 13 && i%2000 == 0) || (seg != 13 && i%5000 == 0) {
-				status = model.StatusError
-			}
-			svc := services[i%len(services)]
-			route := routes[i%len(routes)]
-			if seg == 13 && i%2000 == 0 {
-				svc = "checkout"
-				route = "/v1/pay"
+			for i := 0; i < spansPerSeg; i++ {
+				if i%4 == 0 {
+					fillRandBytes(rng, curTrace[:])
+				}
+				var sid model.SpanID
+				fillRandBytes(rng, sid[:])
+
+				status := model.StatusOk
+				if (seg == incidentSeg && i%2000 == 0) || (seg != incidentSeg && i%5000 == 0) {
+					status = model.StatusError
+				}
+				svc := services[i%len(services)]
+				route := routes[i%len(routes)]
+				if seg == incidentSeg && i%2000 == 0 {
+					svc = "checkout"
+					route = "/v1/pay"
+				}
+
+				spans[i] = model.Span{
+					TraceID:     curTrace,
+					SpanID:      sid,
+					ServiceName: svc,
+					Name:        "POST " + route,
+					StartTime:   baseTS + int64(i)*1_000_000,
+					EndTime:     baseTS + int64(i)*1_000_000 + 2_000_000,
+					Kind:        model.SpanKindServer,
+					Status:      status,
+					Attributes: []model.Attribute{
+						model.StringAttr("route", route),
+						model.StringAttr("http.method", "POST"),
+					},
+				}
+				if seg == targetSeg && i == spansPerSeg/2 {
+					foundTarget = curTrace
+				}
 			}
 
-			spans[i] = model.Span{
-				TraceID:     curTrace,
-				SpanID:      sid,
-				ServiceName: svc,
-				Name:        "POST " + route,
-				StartTime:   baseTS + int64(i)*1_000_000,
-				EndTime:     baseTS + int64(i)*1_000_000 + 2_000_000,
-				Kind:        model.SpanKindServer,
-				Status:      status,
-				Attributes: []model.Attribute{
-					model.StringAttr("route", route),
-					model.StringAttr("http.method", "POST"),
-				},
+			lsn := uint64(seg + 1)
+			segPath, _, err := WriteSegmentData(segDir, lsn, spans, nil, nil, lsn, lsn)
+			if err != nil {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				mu.Unlock()
+				return
 			}
-			if seg == 12 && i == 25000 {
-				targetTrace = curTrace
+			sr, err := OpenSegment(segPath)
+			var sz int64
+			if err == nil {
+				sz = sr.SizeBytes()
+				_ = sr.Close()
 			}
-		}
-		if _, _, err := WriteSegmentData(segDir, uint64(seg+1), spans, nil, nil, lsn, lsn); err != nil {
-			b.Fatal(err)
-		}
-		lsn++
+			mu.Lock()
+			totalBytes += sz
+			if seg == targetSeg {
+				targetTrace = foundTarget
+			}
+			mu.Unlock()
+		}(seg)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		b.Fatal(firstErr)
 	}
 
 	eng, err := Open(dir, Options{SyncMode: wal.SyncOff, FlushInterval: time.Hour})
@@ -156,11 +198,11 @@ func buildOneMillionSpanEngine(b *testing.B) (*Engine, model.TraceID) {
 	if _, err := eng.FindTrace(targetTrace); err != nil {
 		b.Fatal(err)
 	}
-	return eng, targetTrace
+	return eng, targetTrace, totalBytes
 }
 
 func BenchmarkTraceLookup1M(b *testing.B) {
-	eng, targetTrace := buildOneMillionSpanEngine(b)
+	eng, targetTrace, _ := buildSpanEngine(b, 20, 50000)
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -175,7 +217,7 @@ func BenchmarkTraceLookup1M(b *testing.B) {
 }
 
 func BenchmarkMultiFilter1M(b *testing.B) {
-	eng, _ := buildOneMillionSpanEngine(b)
+	eng, _, _ := buildSpanEngine(b, 20, 50000)
 	expr := index.AndExpr(
 		index.Eq("service", "checkout"),
 		index.Eq("status", "error"),
@@ -192,4 +234,41 @@ func BenchmarkMultiFilter1M(b *testing.B) {
 			b.Fatal("expected matching spans")
 		}
 	}
+}
+
+func BenchmarkTraceLookup10M(b *testing.B) {
+	eng, targetTrace, diskBytes := buildSpanEngine(b, 200, 50000)
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		spans, err := eng.FindTrace(targetTrace)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(spans) != 4 {
+			b.Fatalf("found %d spans, want 4", len(spans))
+		}
+	}
+	b.ReportMetric(float64(diskBytes)/(1024*1024), "MB_disk")
+}
+
+func BenchmarkMultiFilter10M(b *testing.B) {
+	eng, _, diskBytes := buildSpanEngine(b, 200, 50000)
+	expr := index.AndExpr(
+		index.Eq("service", "checkout"),
+		index.Eq("status", "error"),
+		index.Eq("route", "/v1/pay"),
+	)
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		spans, err := eng.QuerySpans(0, 0, &expr)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(spans) == 0 {
+			b.Fatal("expected matching spans")
+		}
+	}
+	b.ReportMetric(float64(diskBytes)/(1024*1024), "MB_disk")
 }

@@ -3,6 +3,7 @@ package ingest
 import (
 	"context"
 	"encoding/hex"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -123,7 +124,9 @@ func NormalizeMetrics(req *collectormetricsv1.ExportMetricsServiceRequest) []mod
 				name := m.GetName()
 				switch d := m.GetData().(type) {
 				case *metricsv1.Metric_Gauge:
-					for _, dp := range d.Gauge.GetDataPoints() {
+					points := d.Gauge.GetDataPoints()
+					out = slices.Grow(out, len(points))
+					for _, dp := range points {
 						out = append(out, model.MetricPoint{
 							Name:        name,
 							ServiceName: serviceName,
@@ -134,7 +137,9 @@ func NormalizeMetrics(req *collectormetricsv1.ExportMetricsServiceRequest) []mod
 						})
 					}
 				case *metricsv1.Metric_Sum:
-					for _, dp := range d.Sum.GetDataPoints() {
+					points := d.Sum.GetDataPoints()
+					out = slices.Grow(out, len(points))
+					for _, dp := range points {
 						out = append(out, model.MetricPoint{
 							Name:        name,
 							ServiceName: serviceName,
@@ -145,7 +150,9 @@ func NormalizeMetrics(req *collectormetricsv1.ExportMetricsServiceRequest) []mod
 						})
 					}
 				case *metricsv1.Metric_Histogram:
-					for _, dp := range d.Histogram.GetDataPoints() {
+					points := d.Histogram.GetDataPoints()
+					out = slices.Grow(out, len(points))
+					for _, dp := range points {
 						out = append(out, model.MetricPoint{
 							Name:        name,
 							ServiceName: serviceName,

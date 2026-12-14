@@ -140,7 +140,7 @@ func (p *PostingsIndex) HasField(field string) bool {
 	return ok
 }
 
-func (p *PostingsIndex) Lookup(field, term string) (*roaring.Bitmap, bool) {
+func (p *PostingsIndex) lookupRef(field, term string) (*roaring.Bitmap, bool) {
 	f := NormalizeTerm(field)
 	if IsHighCardinalityField(f) {
 		return nil, false
@@ -150,26 +150,48 @@ func (p *PostingsIndex) Lookup(field, term string) (*roaring.Bitmap, bool) {
 	}
 	terms, ok := p.fields[f]
 	if !ok {
-		return roaring.New(), true
+		return nil, true
 	}
 	bm, ok := terms[NormalizeTerm(term)]
 	if !ok {
-		return roaring.New(), true
+		return nil, true
 	}
-	return bm.Clone(), true
+	return bm, true
 }
 
-func (p *PostingsIndex) LookupRawTerm(field, term string) (*roaring.Bitmap, bool) {
+func (p *PostingsIndex) lookupRawRef(field, term string) (*roaring.Bitmap, bool) {
 	f := NormalizeTerm(field)
 	if _, isDropped := p.dropped[f]; isDropped {
 		return nil, false
 	}
 	terms, ok := p.fields[f]
 	if !ok {
-		return roaring.New(), true
+		return nil, true
 	}
 	bm, ok := terms[term]
 	if !ok {
+		return nil, true
+	}
+	return bm, true
+}
+
+func (p *PostingsIndex) Lookup(field, term string) (*roaring.Bitmap, bool) {
+	bm, exact := p.lookupRef(field, term)
+	if !exact {
+		return nil, false
+	}
+	if bm == nil {
+		return roaring.New(), true
+	}
+	return bm.Clone(), true
+}
+
+func (p *PostingsIndex) LookupRawTerm(field, term string) (*roaring.Bitmap, bool) {
+	bm, exact := p.lookupRawRef(field, term)
+	if !exact {
+		return nil, false
+	}
+	if bm == nil {
 		return roaring.New(), true
 	}
 	return bm.Clone(), true

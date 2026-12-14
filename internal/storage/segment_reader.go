@@ -1,7 +1,6 @@
 package storage
 
 import (
-	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -181,6 +180,60 @@ func (sr *SegmentReader) readBlock(name string) ([]byte, error) {
 	return raw, nil
 }
 
+func (sr *SegmentReader) readBlockPooled(name string) ([]byte, func(), error) {
+	br, ok := sr.meta.Blocks[name]
+	if !ok {
+		return nil, nil, fmt.Errorf("%w: missing block %s", ErrCorruptSegment, name)
+	}
+	comp := sr.data[br.Offset : br.Offset+br.Length]
+	if crc32.Checksum(comp, segCastagnoli) != br.CRC32 {
+		return nil, nil, fmt.Errorf("%w: checksum mismatch in block %s", ErrCorruptSegment, name)
+	}
+	p := encoding.GetScratchBuf(int(br.UncompressedLen))
+	raw, err := encoding.DecompressBlock(*p, comp, int(br.UncompressedLen))
+	if err != nil {
+		encoding.PutScratchBuf(p)
+		return nil, nil, fmt.Errorf("%w: decompress %s: %v", ErrCorruptSegment, name, err)
+	}
+	if uint64(len(raw)) != br.UncompressedLen {
+		*p = raw
+		encoding.PutScratchBuf(p)
+		return nil, nil, fmt.Errorf("%w: length mismatch in block %s", ErrCorruptSegment, name)
+	}
+	*p = raw
+	return raw, func() { encoding.PutScratchBuf(p) }, nil
+}
+
+func (sr *SegmentReader) spanGranuleInfo() (int, int) {
+	if sr.meta.SpanGranules > 0 && sr.meta.SpanGranuleRows > 0 {
+		return int(sr.meta.SpanGranules), int(sr.meta.SpanGranuleRows)
+	}
+	if sr.meta.SpanCount == 0 {
+		return 0, 0
+	}
+	return 1, int(sr.meta.SpanCount)
+}
+
+func (sr *SegmentReader) spanGranuleRowCount(g int) int {
+	numGranules, granuleRows := sr.spanGranuleInfo()
+	if g < 0 || g >= numGranules {
+		return 0
+	}
+	start := g * granuleRows
+	rem := int(sr.meta.SpanCount) - start
+	if rem > granuleRows {
+		return granuleRows
+	}
+	return rem
+}
+
+func (sr *SegmentReader) spanColBlockName(col string, g int) string {
+	if sr.meta.SpanGranules > 0 {
+		return granuleBlockName(col, g)
+	}
+	return col
+}
+
 func (sr *SegmentReader) SpanIndex() (*index.SegmentIndex, error) {
 	if sr.meta.SpanCount == 0 {
 		return nil, nil
@@ -245,20 +298,42 @@ func (sr *SegmentReader) FindSpansByTraceID(traceID model.TraceID) ([]model.Span
 	if idx != nil && !idx.MayContainTraceID(traceID) {
 		return nil, nil
 	}
-	traceIDs, err := sr.readBlock(colSpanTraceID)
-	if err != nil || len(traceIDs) != n*16 {
-		return nil, fmt.Errorf("%w: bad span trace ids", ErrCorruptSegment)
-	}
-	var rows []uint32
-	for i := 0; i < n; i++ {
-		if bytes.Equal(traceIDs[i*16:(i+1)*16], traceID[:]) {
-			rows = append(rows, uint32(i))
+
+	numGranules, _ := sr.spanGranuleInfo()
+	var out []model.Span
+	var localRows []uint32
+
+	for g := 0; g < numGranules; g++ {
+		if idx != nil && !idx.MayContainTraceIDInGranule(g, traceID) {
+			continue
 		}
+		gRows := sr.spanGranuleRowCount(g)
+		traceIDs, rel, err := sr.readBlockPooled(sr.spanColBlockName(colSpanTraceID, g))
+		if err != nil {
+			return nil, err
+		}
+		if len(traceIDs) != gRows*16 {
+			rel()
+			return nil, fmt.Errorf("%w: bad span trace ids", ErrCorruptSegment)
+		}
+		localRows = localRows[:0]
+		for i := 0; i < gRows; i++ {
+			off := i * 16
+			if *(*[16]byte)(traceIDs[off : off+16]) == traceID {
+				localRows = append(localRows, uint32(i))
+			}
+		}
+		rel()
+		if len(localRows) == 0 {
+			continue
+		}
+		matched, err := sr.readSpanGranuleRows(g, localRows, &traceID)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, matched...)
 	}
-	if len(rows) == 0 {
-		return nil, nil
-	}
-	return sr.ReadSpansByRows(rows)
+	return out, nil
 }
 
 func (sr *SegmentReader) ReadSpansByRows(rows []uint32) ([]model.Span, error) {
@@ -272,94 +347,168 @@ func (sr *SegmentReader) ReadSpansByRows(rows []uint32) ([]model.Span, error) {
 		}
 	}
 
-	rawStart, err := sr.readBlock(colSpanStartTS)
+	_, granuleRows := sr.spanGranuleInfo()
+	out := make([]model.Span, 0, len(rows))
+	var localRows []uint32
+
+	i := 0
+	for i < len(rows) {
+		g := int(rows[i]) / granuleRows
+		base := uint32(g * granuleRows)
+		localRows = localRows[:0]
+		for i < len(rows) && int(rows[i])/granuleRows == g {
+			localRows = append(localRows, rows[i]-base)
+			i++
+		}
+		matched, err := sr.readSpanGranuleRows(g, localRows, nil)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, matched...)
+	}
+	return out, nil
+}
+
+func (sr *SegmentReader) readSpanGranuleRows(g int, rows []uint32, knownTraceID *model.TraceID) ([]model.Span, error) {
+	n := sr.spanGranuleRowCount(g)
+	if n == 0 || len(rows) == 0 {
+		return nil, nil
+	}
+
+	rawStart, relStart, err := sr.readBlockPooled(sr.spanColBlockName(colSpanStartTS, g))
 	if err != nil {
 		return nil, err
 	}
-	starts, err := encoding.DecodeTimestamps(rawStart)
-	if err != nil || len(starts) != n {
+	starts, err := encoding.DecodeTimestampsAt(rawStart, rows)
+	relStart()
+	if err != nil || len(starts) != len(rows) {
 		return nil, fmt.Errorf("%w: bad span start timestamps", ErrCorruptSegment)
 	}
 
-	rawDur, err := sr.readBlock(colSpanDuration)
+	rawDur, relDur, err := sr.readBlockPooled(sr.spanColBlockName(colSpanDuration, g))
 	if err != nil {
 		return nil, err
 	}
-	durs, err := encoding.DecodeTimestamps(rawDur)
-	if err != nil || len(durs) != n {
+	durs, err := encoding.DecodeTimestampsAt(rawDur, rows)
+	relDur()
+	if err != nil || len(durs) != len(rows) {
 		return nil, fmt.Errorf("%w: bad span durations", ErrCorruptSegment)
 	}
 
-	traceIDs, err := sr.readBlock(colSpanTraceID)
-	if err != nil || len(traceIDs) != n*16 {
-		return nil, fmt.Errorf("%w: bad span trace ids", ErrCorruptSegment)
-	}
-	spanIDs, err := sr.readBlock(colSpanSpanID)
-	if err != nil || len(spanIDs) != n*8 {
-		return nil, fmt.Errorf("%w: bad span ids", ErrCorruptSegment)
-	}
-	parentIDs, err := sr.readBlock(colSpanParentID)
-	if err != nil || len(parentIDs) != n*8 {
-		return nil, fmt.Errorf("%w: bad span parent ids", ErrCorruptSegment)
-	}
-
-	rawSvc, err := sr.readBlock(colSpanService)
+	rawSvc, relSvc, err := sr.readBlockPooled(sr.spanColBlockName(colSpanService, g))
 	if err != nil {
 		return nil, err
 	}
-	services, err := encoding.DecodeDict(rawSvc)
-	if err != nil || len(services) != n {
+	services, err := encoding.DecodeDictAt(rawSvc, rows)
+	relSvc()
+	if err != nil || len(services) != len(rows) {
 		return nil, fmt.Errorf("%w: bad span services", ErrCorruptSegment)
 	}
 
-	rawName, err := sr.readBlock(colSpanName)
+	rawName, relName, err := sr.readBlockPooled(sr.spanColBlockName(colSpanName, g))
 	if err != nil {
 		return nil, err
 	}
-	names, err := encoding.DecodeDict(rawName)
-	if err != nil || len(names) != n {
+	names, err := encoding.DecodeDictAt(rawName, rows)
+	relName()
+	if err != nil || len(names) != len(rows) {
 		return nil, fmt.Errorf("%w: bad span names", ErrCorruptSegment)
 	}
 
-	rawMsg, err := sr.readBlock(colSpanStatusMsg)
+	rawMsg, relMsg, err := sr.readBlockPooled(sr.spanColBlockName(colSpanStatusMsg, g))
 	if err != nil {
 		return nil, err
 	}
-	msgs, err := encoding.DecodeDict(rawMsg)
-	if err != nil || len(msgs) != n {
+	msgs, err := encoding.DecodeDictAt(rawMsg, rows)
+	relMsg()
+	if err != nil || len(msgs) != len(rows) {
 		return nil, fmt.Errorf("%w: bad span status msgs", ErrCorruptSegment)
 	}
 
-	kindStatus, err := sr.readBlock(colSpanKindStatus)
-	if err != nil || len(kindStatus) != n*2 {
-		return nil, fmt.Errorf("%w: bad span kind/status", ErrCorruptSegment)
-	}
-
-	rawAttrs, err := sr.readBlock(colSpanAttrs)
+	rawAttrs, relAttrs, err := sr.readBlockPooled(sr.spanColBlockName(colSpanAttrs, g))
 	if err != nil {
 		return nil, err
 	}
 	attrs, err := decodeAttrColumnSelected(rawAttrs, n, rows)
+	relAttrs()
 	if err != nil {
 		return nil, err
 	}
 
 	out := make([]model.Span, len(rows))
-	for k, r := range rows {
-		i := int(r)
+	for k := range rows {
 		s := &out[k]
-		s.StartTime = starts[i]
-		s.EndTime = int64(uint64(starts[i]) + uint64(durs[i]))
-		copy(s.TraceID[:], traceIDs[i*16:(i+1)*16])
-		copy(s.SpanID[:], spanIDs[i*8:(i+1)*8])
-		copy(s.ParentSpanID[:], parentIDs[i*8:(i+1)*8])
-		s.ServiceName = services[i]
-		s.Name = names[i]
-		s.StatusMsg = msgs[i]
-		s.Kind = model.SpanKind(kindStatus[i*2])
-		s.Status = model.StatusCode(kindStatus[i*2+1])
+		s.StartTime = starts[k]
+		s.EndTime = int64(uint64(starts[k]) + uint64(durs[k]))
+		s.ServiceName = services[k]
+		s.Name = names[k]
+		s.StatusMsg = msgs[k]
 		s.Attributes = attrs[k]
 	}
+
+	if knownTraceID != nil {
+		for k := range rows {
+			out[k].TraceID = *knownTraceID
+		}
+	} else {
+		traceIDs, relTID, err := sr.readBlockPooled(sr.spanColBlockName(colSpanTraceID, g))
+		if err != nil {
+			return nil, err
+		}
+		if len(traceIDs) != n*16 {
+			relTID()
+			return nil, fmt.Errorf("%w: bad span trace ids", ErrCorruptSegment)
+		}
+		for k, r := range rows {
+			i := int(r)
+			copy(out[k].TraceID[:], traceIDs[i*16:(i+1)*16])
+		}
+		relTID()
+	}
+
+	spanIDs, relSID, err := sr.readBlockPooled(sr.spanColBlockName(colSpanSpanID, g))
+	if err != nil {
+		return nil, err
+	}
+	if len(spanIDs) != n*8 {
+		relSID()
+		return nil, fmt.Errorf("%w: bad span ids", ErrCorruptSegment)
+	}
+	for k, r := range rows {
+		i := int(r)
+		copy(out[k].SpanID[:], spanIDs[i*8:(i+1)*8])
+	}
+	relSID()
+
+	parentIDs, relPID, err := sr.readBlockPooled(sr.spanColBlockName(colSpanParentID, g))
+	if err != nil {
+		return nil, err
+	}
+	if len(parentIDs) != n*8 {
+		relPID()
+		return nil, fmt.Errorf("%w: bad span parent ids", ErrCorruptSegment)
+	}
+	for k, r := range rows {
+		i := int(r)
+		copy(out[k].ParentSpanID[:], parentIDs[i*8:(i+1)*8])
+	}
+	relPID()
+
+	kindStatus, relKS, err := sr.readBlockPooled(sr.spanColBlockName(colSpanKindStatus, g))
+	if err != nil {
+		return nil, err
+	}
+	if len(kindStatus) != n*2 {
+		relKS()
+		return nil, fmt.Errorf("%w: bad span kind/status", ErrCorruptSegment)
+	}
+	for k, r := range rows {
+		i := int(r)
+		out[k].Kind = model.SpanKind(kindStatus[i*2])
+		out[k].Status = model.StatusCode(kindStatus[i*2+1])
+	}
+	relKS()
+
 	return out, nil
 }
 
@@ -396,11 +545,11 @@ func (sr *SegmentReader) QuerySpans(minTime, maxTime int64, expr *index.Expr) ([
 		return filterSpans(all, minTime, maxTime, expr), nil
 	}
 
-	bm, exact := idx.Eval(*expr)
-	if bm.IsEmpty() {
+	rows, exact := idx.EvalRows(*expr)
+	if len(rows) == 0 {
 		return nil, nil
 	}
-	spans, err := sr.ReadSpansByRows(bm.ToArray())
+	spans, err := sr.ReadSpansByRows(rows)
 	if err != nil {
 		return nil, err
 	}
@@ -551,185 +700,288 @@ func decodeAttrColumnSelected(data []byte, expectedRows int, rows []uint32) ([][
 		}
 
 		chunkLen := uint32(len(types))
-		if globalIdx+chunkLen <= wanted[wi].start {
-			globalIdx += chunkLen
+		chunkEnd := globalIdx + chunkLen
+		if chunkEnd <= wanted[wi].start {
+			globalIdx = chunkEnd
 			continue
 		}
 
-		keys, err := encoding.DecodeDict(encKeys)
-		if err != nil || len(keys) != len(types) {
-			return nil, fmt.Errorf("%w: bad attr keys", ErrCorruptSegment)
+		maxWanted := wanted[len(wanted)-1].end
+		scanLimit := chunkLen
+		if globalIdx+scanLimit > maxWanted {
+			scanLimit = maxWanted - globalIdx
 		}
-		strs, err := encoding.DecodeDict(encStrs)
-		if err != nil {
-			return nil, fmt.Errorf("%w: bad attr strings", ErrCorruptSegment)
-		}
-		ints, err := encoding.DecodeTimestamps(encInts)
-		if err != nil {
-			return nil, fmt.Errorf("%w: bad attr ints", ErrCorruptSegment)
-		}
-		flts, err := encoding.DecodeFloats(encFlts)
-		if err != nil {
-			return nil, fmt.Errorf("%w: bad attr floats", ErrCorruptSegment)
-		}
-		br := encoding.NewBitReader(encBools)
 
-		si, ii, fi, bi := 0, 0, 0, uint32(0)
-		for i := range keys {
+		type wantedAttr struct {
+			outIdx  int
+			typ     model.AttrType
+			valSlot int
+		}
+		var needKeys []uint32
+		var needStrs []uint32
+		var needInts []uint32
+		var needFlts []uint32
+		var needBools []uint32
+		var items []wantedAttr
+
+		var si, ii, fi, bi uint32
+		curW := wi
+		for i := uint32(0); i < scanLimit; i++ {
 			typ := model.AttrType(types[i])
-			var strVal string
-			var intVal int64
-			var fltVal float64
-			var boolVal bool
-
+			var typedIdx uint32
 			switch typ {
 			case model.AttrString:
-				if si >= len(strs) {
-					return nil, fmt.Errorf("%w: attr string underflow", ErrCorruptSegment)
-				}
-				strVal = strs[si]
+				typedIdx = si
 				si++
 			case model.AttrInt:
-				if ii >= len(ints) {
-					return nil, fmt.Errorf("%w: attr int underflow", ErrCorruptSegment)
-				}
-				intVal = ints[ii]
+				typedIdx = ii
 				ii++
 			case model.AttrFloat:
-				if fi >= len(flts) {
-					return nil, fmt.Errorf("%w: attr float underflow", ErrCorruptSegment)
-				}
-				fltVal = flts[fi]
+				typedIdx = fi
 				fi++
 			case model.AttrBool:
 				if bi >= boolCount {
 					return nil, fmt.Errorf("%w: attr bool underflow", ErrCorruptSegment)
 				}
-				b, err := br.ReadBit()
-				if err != nil {
-					return nil, fmt.Errorf("%w: attr bool read failed", ErrCorruptSegment)
-				}
-				boolVal = b
+				typedIdx = bi
 				bi++
 			default:
 				return nil, fmt.Errorf("%w: invalid attr type %d", ErrCorruptSegment, types[i])
 			}
 
-			for wi < len(wanted) && globalIdx >= wanted[wi].end {
-				wi++
+			gIdx := globalIdx + i
+			for curW < len(wanted) && gIdx >= wanted[curW].end {
+				curW++
 			}
-			if wi < len(wanted) && globalIdx >= wanted[wi].start && globalIdx < wanted[wi].end {
-				attr := model.Attribute{
-					Key:     keys[i],
-					Type:    typ,
-					StrVal:  strVal,
-					IntVal:  intVal,
-					FltVal:  fltVal,
-					BoolVal: boolVal,
+			if curW < len(wanted) && gIdx >= wanted[curW].start && gIdx < wanted[curW].end {
+				needKeys = append(needKeys, i)
+				valSlot := 0
+				switch typ {
+				case model.AttrString:
+					valSlot = len(needStrs)
+					needStrs = append(needStrs, typedIdx)
+				case model.AttrInt:
+					valSlot = len(needInts)
+					needInts = append(needInts, typedIdx)
+				case model.AttrFloat:
+					valSlot = len(needFlts)
+					needFlts = append(needFlts, typedIdx)
+				case model.AttrBool:
+					valSlot = len(needBools)
+					needBools = append(needBools, typedIdx)
 				}
-				for j := wi; j < len(wanted) && globalIdx >= wanted[j].start && globalIdx < wanted[j].end; j++ {
-					out[wanted[j].outIdx] = append(out[wanted[j].outIdx], attr)
+				for j := curW; j < len(wanted) && gIdx >= wanted[j].start && gIdx < wanted[j].end; j++ {
+					items = append(items, wantedAttr{
+						outIdx:  wanted[j].outIdx,
+						typ:     typ,
+						valSlot: valSlot,
+					})
+					if j > curW {
+						needKeys = append(needKeys, i)
+					}
 				}
 			}
-			globalIdx++
 		}
+
+		keys, err := encoding.DecodeDictAt(encKeys, needKeys)
+		if err != nil {
+			return nil, fmt.Errorf("%w: bad attr keys", ErrCorruptSegment)
+		}
+		strs, err := encoding.DecodeDictAt(encStrs, needStrs)
+		if err != nil {
+			return nil, fmt.Errorf("%w: bad attr strings", ErrCorruptSegment)
+		}
+		ints, err := encoding.DecodeTimestampsAt(encInts, needInts)
+		if err != nil {
+			return nil, fmt.Errorf("%w: bad attr ints", ErrCorruptSegment)
+		}
+		flts, err := encoding.DecodeFloatsAt(encFlts, needFlts)
+		if err != nil {
+			return nil, fmt.Errorf("%w: bad attr floats", ErrCorruptSegment)
+		}
+
+		var boolVals []bool
+		if len(needBools) > 0 {
+			br := encoding.NewBitReader(encBools)
+			boolVals = make([]bool, len(needBools))
+			for k, bIdx := range needBools {
+				if err := br.SeekBit(uint64(bIdx)); err != nil {
+					return nil, fmt.Errorf("%w: attr bool seek failed", ErrCorruptSegment)
+				}
+				b, err := br.ReadBit()
+				if err != nil {
+					return nil, fmt.Errorf("%w: attr bool read failed", ErrCorruptSegment)
+				}
+				boolVals[k] = b
+			}
+		}
+
+		for k, it := range items {
+			attr := model.Attribute{
+				Key:  keys[k],
+				Type: it.typ,
+			}
+			switch it.typ {
+			case model.AttrString:
+				attr.StrVal = strs[it.valSlot]
+			case model.AttrInt:
+				attr.IntVal = ints[it.valSlot]
+			case model.AttrFloat:
+				attr.FltVal = flts[it.valSlot]
+			case model.AttrBool:
+				attr.BoolVal = boolVals[it.valSlot]
+			}
+			out[it.outIdx] = append(out[it.outIdx], attr)
+		}
+
+		for wi < len(wanted) && chunkEnd >= wanted[wi].end {
+			wi++
+		}
+		globalIdx = chunkEnd
 	}
 
 	return out, nil
 }
 
 func (sr *SegmentReader) ReadSpans() ([]model.Span, error) {
-	n := int(sr.meta.SpanCount)
-	if n == 0 {
+	total := int(sr.meta.SpanCount)
+	if total == 0 {
 		return nil, nil
 	}
 
-	rawStart, err := sr.readBlock(colSpanStartTS)
-	if err != nil {
-		return nil, err
-	}
-	starts, err := encoding.DecodeTimestamps(rawStart)
-	if err != nil || len(starts) != n {
-		return nil, fmt.Errorf("%w: bad span start timestamps", ErrCorruptSegment)
-	}
+	numGranules, _ := sr.spanGranuleInfo()
+	out := make([]model.Span, 0, total)
 
-	rawDur, err := sr.readBlock(colSpanDuration)
-	if err != nil {
-		return nil, err
-	}
-	durs, err := encoding.DecodeTimestamps(rawDur)
-	if err != nil || len(durs) != n {
-		return nil, fmt.Errorf("%w: bad span durations", ErrCorruptSegment)
-	}
+	for g := 0; g < numGranules; g++ {
+		n := sr.spanGranuleRowCount(g)
+		if n == 0 {
+			continue
+		}
 
-	traceIDs, err := sr.readBlock(colSpanTraceID)
-	if err != nil || len(traceIDs) != n*16 {
-		return nil, fmt.Errorf("%w: bad span trace ids", ErrCorruptSegment)
-	}
-	spanIDs, err := sr.readBlock(colSpanSpanID)
-	if err != nil || len(spanIDs) != n*8 {
-		return nil, fmt.Errorf("%w: bad span ids", ErrCorruptSegment)
-	}
-	parentIDs, err := sr.readBlock(colSpanParentID)
-	if err != nil || len(parentIDs) != n*8 {
-		return nil, fmt.Errorf("%w: bad span parent ids", ErrCorruptSegment)
-	}
+		rawStart, relStart, err := sr.readBlockPooled(sr.spanColBlockName(colSpanStartTS, g))
+		if err != nil {
+			return nil, err
+		}
+		starts, err := encoding.DecodeTimestamps(rawStart)
+		relStart()
+		if err != nil || len(starts) != n {
+			return nil, fmt.Errorf("%w: bad span start timestamps", ErrCorruptSegment)
+		}
 
-	rawSvc, err := sr.readBlock(colSpanService)
-	if err != nil {
-		return nil, err
-	}
-	services, err := encoding.DecodeDict(rawSvc)
-	if err != nil || len(services) != n {
-		return nil, fmt.Errorf("%w: bad span services", ErrCorruptSegment)
-	}
+		rawDur, relDur, err := sr.readBlockPooled(sr.spanColBlockName(colSpanDuration, g))
+		if err != nil {
+			return nil, err
+		}
+		durs, err := encoding.DecodeTimestamps(rawDur)
+		relDur()
+		if err != nil || len(durs) != n {
+			return nil, fmt.Errorf("%w: bad span durations", ErrCorruptSegment)
+		}
 
-	rawName, err := sr.readBlock(colSpanName)
-	if err != nil {
-		return nil, err
-	}
-	names, err := encoding.DecodeDict(rawName)
-	if err != nil || len(names) != n {
-		return nil, fmt.Errorf("%w: bad span names", ErrCorruptSegment)
-	}
+		rawSvc, relSvc, err := sr.readBlockPooled(sr.spanColBlockName(colSpanService, g))
+		if err != nil {
+			return nil, err
+		}
+		services, err := encoding.DecodeDict(rawSvc)
+		relSvc()
+		if err != nil || len(services) != n {
+			return nil, fmt.Errorf("%w: bad span services", ErrCorruptSegment)
+		}
 
-	rawMsg, err := sr.readBlock(colSpanStatusMsg)
-	if err != nil {
-		return nil, err
-	}
-	msgs, err := encoding.DecodeDict(rawMsg)
-	if err != nil || len(msgs) != n {
-		return nil, fmt.Errorf("%w: bad span status msgs", ErrCorruptSegment)
-	}
+		rawName, relName, err := sr.readBlockPooled(sr.spanColBlockName(colSpanName, g))
+		if err != nil {
+			return nil, err
+		}
+		names, err := encoding.DecodeDict(rawName)
+		relName()
+		if err != nil || len(names) != n {
+			return nil, fmt.Errorf("%w: bad span names", ErrCorruptSegment)
+		}
 
-	kindStatus, err := sr.readBlock(colSpanKindStatus)
-	if err != nil || len(kindStatus) != n*2 {
-		return nil, fmt.Errorf("%w: bad span kind/status", ErrCorruptSegment)
-	}
+		rawMsg, relMsg, err := sr.readBlockPooled(sr.spanColBlockName(colSpanStatusMsg, g))
+		if err != nil {
+			return nil, err
+		}
+		msgs, err := encoding.DecodeDict(rawMsg)
+		relMsg()
+		if err != nil || len(msgs) != n {
+			return nil, fmt.Errorf("%w: bad span status msgs", ErrCorruptSegment)
+		}
 
-	rawAttrs, err := sr.readBlock(colSpanAttrs)
-	if err != nil {
-		return nil, err
-	}
-	attrs, err := decodeAttrColumn(rawAttrs, n)
-	if err != nil {
-		return nil, err
-	}
+		rawAttrs, relAttrs, err := sr.readBlockPooled(sr.spanColBlockName(colSpanAttrs, g))
+		if err != nil {
+			return nil, err
+		}
+		attrs, err := decodeAttrColumn(rawAttrs, n)
+		relAttrs()
+		if err != nil {
+			return nil, err
+		}
 
-	out := make([]model.Span, n)
-	for i := 0; i < n; i++ {
-		s := &out[i]
-		s.StartTime = starts[i]
-		s.EndTime = int64(uint64(starts[i]) + uint64(durs[i]))
-		copy(s.TraceID[:], traceIDs[i*16:(i+1)*16])
-		copy(s.SpanID[:], spanIDs[i*8:(i+1)*8])
-		copy(s.ParentSpanID[:], parentIDs[i*8:(i+1)*8])
-		s.ServiceName = services[i]
-		s.Name = names[i]
-		s.StatusMsg = msgs[i]
-		s.Kind = model.SpanKind(kindStatus[i*2])
-		s.Status = model.StatusCode(kindStatus[i*2+1])
-		s.Attributes = attrs[i]
+		base := len(out)
+		out = out[:base+n]
+		for i := 0; i < n; i++ {
+			s := &out[base+i]
+			s.StartTime = starts[i]
+			s.EndTime = int64(uint64(starts[i]) + uint64(durs[i]))
+			s.ServiceName = services[i]
+			s.Name = names[i]
+			s.StatusMsg = msgs[i]
+			s.Attributes = attrs[i]
+		}
+
+		traceIDs, relTID, err := sr.readBlockPooled(sr.spanColBlockName(colSpanTraceID, g))
+		if err != nil {
+			return nil, err
+		}
+		if len(traceIDs) != n*16 {
+			relTID()
+			return nil, fmt.Errorf("%w: bad span trace ids", ErrCorruptSegment)
+		}
+		for i := 0; i < n; i++ {
+			copy(out[base+i].TraceID[:], traceIDs[i*16:(i+1)*16])
+		}
+		relTID()
+
+		spanIDs, relSID, err := sr.readBlockPooled(sr.spanColBlockName(colSpanSpanID, g))
+		if err != nil {
+			return nil, err
+		}
+		if len(spanIDs) != n*8 {
+			relSID()
+			return nil, fmt.Errorf("%w: bad span ids", ErrCorruptSegment)
+		}
+		for i := 0; i < n; i++ {
+			copy(out[base+i].SpanID[:], spanIDs[i*8:(i+1)*8])
+		}
+		relSID()
+
+		parentIDs, relPID, err := sr.readBlockPooled(sr.spanColBlockName(colSpanParentID, g))
+		if err != nil {
+			return nil, err
+		}
+		if len(parentIDs) != n*8 {
+			relPID()
+			return nil, fmt.Errorf("%w: bad span parent ids", ErrCorruptSegment)
+		}
+		for i := 0; i < n; i++ {
+			copy(out[base+i].ParentSpanID[:], parentIDs[i*8:(i+1)*8])
+		}
+		relPID()
+
+		kindStatus, relKS, err := sr.readBlockPooled(sr.spanColBlockName(colSpanKindStatus, g))
+		if err != nil {
+			return nil, err
+		}
+		if len(kindStatus) != n*2 {
+			relKS()
+			return nil, fmt.Errorf("%w: bad span kind/status", ErrCorruptSegment)
+		}
+		for i := 0; i < n; i++ {
+			out[base+i].Kind = model.SpanKind(kindStatus[i*2])
+			out[base+i].Status = model.StatusCode(kindStatus[i*2+1])
+		}
+		relKS()
 	}
 	return out, nil
 }

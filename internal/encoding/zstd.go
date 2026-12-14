@@ -6,14 +6,42 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-const DefaultMaxDecompressSize = 64 << 20
+const (
+	DefaultMaxDecompressSize = 64 << 20
+	maxPooledBufCap          = 4 << 20
+)
 
 var (
 	zstdOnce sync.Once
 	zstdEnc  *zstd.Encoder
 	zstdDec  *zstd.Decoder
 	zstdErr  error
+
+	bufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 0, 64<<10)
+			return &b
+		},
+	}
 )
+
+func GetScratchBuf(minCap int) *[]byte {
+	p := bufPool.Get().(*[]byte)
+	if cap(*p) < minCap {
+		*p = make([]byte, 0, minCap)
+	} else {
+		*p = (*p)[:0]
+	}
+	return p
+}
+
+func PutScratchBuf(p *[]byte) {
+	if p == nil || cap(*p) > maxPooledBufCap {
+		return
+	}
+	*p = (*p)[:0]
+	bufPool.Put(p)
+}
 
 func initZstd() error {
 	zstdOnce.Do(func() {
