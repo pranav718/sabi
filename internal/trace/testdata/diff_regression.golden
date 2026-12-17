@@ -1,0 +1,9 @@
+Trace Diff: 11111111111111111111111111111111 -> 22222222222222222222222222222222
+Duration:   25.0ms -> 140.0ms (+115.0ms)
+Spans:      5 -> 14 (+9)
++- [REGRESSION] gateway POST /checkout (x1, 25.0ms -> 140.0ms, +115.0ms)
+   |- [SAME] auth POST /verify (x1, 3.0ms -> 3.0ms, +0.0ms)
+   +- [REGRESSION] checkout createOrder (x1, 18.0ms -> 130.0ms, +112.0ms)
+      |- [REMOVED] redis GET cart:42 (x1->x0, 2.0ms -> 0.0ms, -2.0ms)
+      |- [N+1] postgres SELECT item (x1->x10, 4.0ms -> 80.0ms, +76.0ms)
+      +- [ADDED] payments POST /charge-retry (x0->x1, 0.0ms -> 40.0ms, +40.0ms)

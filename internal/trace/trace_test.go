@@ -1,6 +1,8 @@
 package trace
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -224,5 +226,37 @@ func TestDiffMissingAndExtraSpans(t *testing.T) {
 	children := diff.Roots[0].Children
 	if len(children) != 2 || children[0].Kind != DiffRemoved || children[1].Kind != DiffAdded {
 		t.Fatalf("unexpected children diff: %+v %+v", children[0], children[1])
+	}
+}
+
+func TestDiffGolden(t *testing.T) {
+	fastID, _ := model.ParseTraceID("11111111111111111111111111111111")
+	slowID, _ := model.ParseTraceID("22222222222222222222222222222222")
+
+	fast := []model.Span{
+		makeTestSpan(fastID, 1, 0, "gateway", "POST /checkout", 0, 25, model.StatusOk),
+		makeTestSpan(fastID, 2, 1, "auth", "POST /verify", 1, 3, model.StatusOk),
+		makeTestSpan(fastID, 3, 1, "checkout", "createOrder", 5, 18, model.StatusOk),
+		makeTestSpan(fastID, 4, 3, "redis", "GET cart:42", 6, 2, model.StatusOk),
+		makeTestSpan(fastID, 5, 3, "postgres", "SELECT item", 9, 4, model.StatusOk),
+	}
+
+	slow := []model.Span{
+		makeTestSpan(slowID, 1, 0, "gateway", "POST /checkout", 0, 140, model.StatusOk),
+		makeTestSpan(slowID, 2, 1, "auth", "POST /verify", 1, 3, model.StatusOk),
+		makeTestSpan(slowID, 3, 1, "checkout", "createOrder", 5, 130, model.StatusOk),
+	}
+	for i := 0; i < 10; i++ {
+		slow = append(slow, makeTestSpan(slowID, byte(10+i), 3, "postgres", "SELECT item", int64(6+i*8), 8, model.StatusOk))
+	}
+	slow = append(slow, makeTestSpan(slowID, 30, 3, "payments", "POST /charge-retry", 90, 40, model.StatusOk))
+
+	got := FormatDiff(DiffSpans(fast, slow))
+	wantBytes, err := os.ReadFile(filepath.Join("testdata", "diff_regression.golden"))
+	if err != nil {
+		t.Fatalf("read golden failed: %v", err)
+	}
+	if got != string(wantBytes) {
+		t.Fatalf("golden mismatch:\n--- got ---\n%s--- want ---\n%s", got, string(wantBytes))
 	}
 }
