@@ -8,11 +8,13 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pranav718/sabi/internal/encoding"
 	"github.com/pranav718/sabi/internal/index"
 	"github.com/pranav718/sabi/internal/model"
+	"github.com/pranav718/sabi/internal/objstore"
 	"github.com/pranav718/sabi/internal/wal"
 )
 
@@ -31,11 +33,31 @@ var (
 )
 
 type Options struct {
-	SyncMode       wal.SyncMode
-	SyncInterval   time.Duration
-	WALSegmentSize int64
-	FlushBytes     int64
-	FlushInterval  time.Duration
+	SyncMode                    wal.SyncMode
+	SyncInterval                time.Duration
+	WALSegmentSize              int64
+	FlushBytes                  int64
+	FlushInterval               time.Duration
+	CompactionMinSegments       int
+	CompactionMaxBatch          int
+	CompactionMaxLevel          int
+	MaintenanceInterval         time.Duration
+	DisableBackgroundCompaction bool
+	RetentionDuration           time.Duration
+	MaxDiskBytes                int64
+	ColdTierAfter               time.Duration
+	ObjStore                    objstore.Store
+	Now                         func() time.Time
+}
+
+type EngineStats struct {
+	LocalSegments   int
+	ColdSegments    int
+	LocalBytes      int64
+	ColdBytes       int64
+	Compactions     uint64
+	ExpiredSegments uint64
+	TieredSegments  uint64
 }
 
 type Engine struct {
@@ -45,16 +67,25 @@ type Engine struct {
 	opts        Options
 	wal         *wal.WAL
 
-	writeMu sync.Mutex
+	writeMu    sync.Mutex
+	manifestMu sync.Mutex
+	manifest   *Manifest
 
-	mu        sync.RWMutex
-	flushCond *sync.Cond
-	active    *Memtable
-	flushing  *Memtable
-	segments  []*SegmentReader
-	nextSegID uint64
-	closed    bool
-	flushErr  error
+	mu           sync.RWMutex
+	flushCond    *sync.Cond
+	active       *Memtable
+	flushing     *Memtable
+	segments     []*SegmentReader
+	coldSegments []*ColdSegmentReader
+	segLevels    map[uint64]int
+	compacting   map[uint64]bool
+	nextSegID    uint64
+	closed       bool
+	flushErr     error
+
+	compactions     atomic.Uint64
+	expiredSegments atomic.Uint64
+	tieredSegments  atomic.Uint64
 
 	flushCh chan struct{}
 	stopCh  chan struct{}
@@ -70,6 +101,21 @@ func Open(dir string, opts Options) (*Engine, error) {
 	}
 	if opts.FlushInterval <= 0 {
 		opts.FlushInterval = DefaultFlushInterval
+	}
+	if opts.CompactionMinSegments <= 0 {
+		opts.CompactionMinSegments = DefaultCompactionMinSegments
+	}
+	if opts.CompactionMaxBatch <= 0 {
+		opts.CompactionMaxBatch = DefaultCompactionMaxBatch
+	}
+	if opts.CompactionMaxLevel <= 0 {
+		opts.CompactionMaxLevel = DefaultCompactionMaxLevel
+	}
+	if opts.MaintenanceInterval <= 0 {
+		opts.MaintenanceInterval = DefaultMaintenanceInterval
+	}
+	if opts.Now == nil {
+		opts.Now = time.Now
 	}
 
 	walDir := filepath.Join(dir, "wal")
@@ -88,8 +134,19 @@ func Open(dir string, opts Options) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
+	diskByID := make(map[uint64]string, len(entries))
+	for _, entry := range entries {
+		diskByID[entry.id] = entry.dir
+	}
+
+	m, hasManifest, err := loadManifest(dir)
+	if err != nil {
+		return nil, err
+	}
 
 	segments := make([]*SegmentReader, 0, len(entries))
+	var coldSegments []*ColdSegmentReader
+	segLevels := make(map[uint64]int)
 	closeSegments := func() {
 		for _, sr := range segments {
 			_ = sr.Close()
@@ -98,18 +155,82 @@ func Open(dir string, opts Options) (*Engine, error) {
 
 	var maxSegID uint64
 	var maxSegLSN uint64
-	for _, entry := range entries {
-		sr, err := OpenSegment(entry.dir)
-		if err != nil {
-			closeSegments()
-			return nil, err
+	if hasManifest {
+		liveLocal := make(map[uint64]bool, len(m.Segments))
+		for _, ms := range m.Segments {
+			if ms.ID > maxSegID {
+				maxSegID = ms.ID
+			}
+			if ms.MaxLSN > maxSegLSN {
+				maxSegLSN = ms.MaxLSN
+			}
+			if ms.Tier == TierCold {
+				if opts.ObjStore != nil {
+					coldSegments = append(coldSegments, NewColdSegmentReader(opts.ObjStore, ms))
+				}
+				continue
+			}
+			segDir, ok := diskByID[ms.ID]
+			if !ok {
+				closeSegments()
+				return nil, fmt.Errorf("%w: missing local segment %d", ErrCorruptManifest, ms.ID)
+			}
+			sr, err := OpenSegment(segDir)
+			if err != nil {
+				closeSegments()
+				return nil, err
+			}
+			segments = append(segments, sr)
+			segLevels[ms.ID] = ms.Level
+			liveLocal[ms.ID] = true
 		}
-		segments = append(segments, sr)
-		if entry.id > maxSegID {
-			maxSegID = entry.id
+		removedOrphan := false
+		for id, segDir := range diskByID {
+			if !liveLocal[id] {
+				if err := os.RemoveAll(segDir); err != nil {
+					closeSegments()
+					return nil, err
+				}
+				removedOrphan = true
+			}
 		}
-		if sr.meta.MaxLSN > maxSegLSN {
-			maxSegLSN = sr.meta.MaxLSN
+		if removedOrphan {
+			if err := syncDir(segmentsDir); err != nil {
+				closeSegments()
+				return nil, err
+			}
+		}
+		if m.MaxLSN > maxSegLSN {
+			maxSegLSN = m.MaxLSN
+		}
+		if m.NextSegID > maxSegID+1 {
+			maxSegID = m.NextSegID - 1
+		}
+	} else {
+		m = newManifest()
+		for _, entry := range entries {
+			sr, err := OpenSegment(entry.dir)
+			if err != nil {
+				closeSegments()
+				return nil, err
+			}
+			segments = append(segments, sr)
+			segLevels[entry.id] = 0
+			m.Segments = append(m.Segments, manifestSegmentFromReader(sr, 0))
+			if entry.id > maxSegID {
+				maxSegID = entry.id
+			}
+			if sr.meta.MaxLSN > maxSegLSN {
+				maxSegLSN = sr.meta.MaxLSN
+			}
+		}
+		m.NextSegID = maxSegID + 1
+		m.MaxLSN = maxSegLSN
+		if len(segments) > 0 {
+			if err := saveManifest(dir, m); err != nil {
+				closeSegments()
+				return nil, err
+			}
 		}
 	}
 
@@ -135,21 +256,29 @@ func Open(dir string, opts Options) (*Engine, error) {
 	}
 
 	e := &Engine{
-		dir:         dir,
-		walDir:      walDir,
-		segmentsDir: segmentsDir,
-		opts:        opts,
-		wal:         w,
-		active:      active,
-		segments:    segments,
-		nextSegID:   maxSegID + 1,
-		flushCh:     make(chan struct{}, 1),
-		stopCh:      make(chan struct{}),
+		dir:          dir,
+		walDir:       walDir,
+		segmentsDir:  segmentsDir,
+		opts:         opts,
+		wal:          w,
+		manifest:     m,
+		active:       active,
+		segments:     segments,
+		coldSegments: coldSegments,
+		segLevels:    segLevels,
+		compacting:   make(map[uint64]bool),
+		nextSegID:    maxSegID + 1,
+		flushCh:      make(chan struct{}, 1),
+		stopCh:       make(chan struct{}),
 	}
 	e.flushCond = sync.NewCond(&e.mu)
 
 	e.wg.Add(1)
 	go e.flushLoop()
+	if !opts.DisableBackgroundCompaction {
+		e.wg.Add(1)
+		go e.maintenanceLoop()
+	}
 	return e, nil
 }
 
@@ -366,13 +495,21 @@ func (e *Engine) Flush() error {
 }
 
 func (e *Engine) FindTrace(traceID model.TraceID) ([]model.Span, error) {
-	segs, flushing, active, err := e.acquireReadView()
+	segs, coldSegs, flushing, active, err := e.acquireReadView()
 	if err != nil {
 		return nil, err
 	}
 	defer releaseSegments(segs)
 
 	var out []model.Span
+	ctx := context.Background()
+	for _, cr := range coldSegs {
+		matched, err := cr.FindSpansByTraceID(ctx, traceID)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, matched...)
+	}
 	for _, sr := range segs {
 		matched, err := sr.FindSpansByTraceID(traceID)
 		if err != nil {
@@ -398,13 +535,21 @@ func (e *Engine) FindTrace(traceID model.TraceID) ([]model.Span, error) {
 }
 
 func (e *Engine) QuerySpans(minTime, maxTime int64, expr *index.Expr) ([]model.Span, error) {
-	segs, flushing, active, err := e.acquireReadView()
+	segs, coldSegs, flushing, active, err := e.acquireReadView()
 	if err != nil {
 		return nil, err
 	}
 	defer releaseSegments(segs)
 
 	var out []model.Span
+	ctx := context.Background()
+	for _, cr := range coldSegs {
+		matched, err := cr.QuerySpans(ctx, minTime, maxTime, expr)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, matched...)
+	}
 	for _, sr := range segs {
 		matched, err := sr.QuerySpans(minTime, maxTime, expr)
 		if err != nil {
@@ -426,12 +571,24 @@ func (e *Engine) QuerySpans(minTime, maxTime int64, expr *index.Expr) ([]model.S
 }
 
 func (e *Engine) ScanSpans(fn func(model.Span) bool) error {
-	segs, flushing, active, err := e.acquireReadView()
+	segs, coldSegs, flushing, active, err := e.acquireReadView()
 	if err != nil {
 		return err
 	}
 	defer releaseSegments(segs)
 
+	ctx := context.Background()
+	for _, cr := range coldSegs {
+		spans, err := cr.ReadSpans(ctx)
+		if err != nil {
+			return err
+		}
+		for i := range spans {
+			if !fn(spans[i]) {
+				return nil
+			}
+		}
+	}
 	for _, sr := range segs {
 		spans, err := sr.ReadSpans()
 		if err != nil {
@@ -461,12 +618,24 @@ func (e *Engine) ScanSpans(fn func(model.Span) bool) error {
 }
 
 func (e *Engine) ScanLogs(fn func(model.LogRecord) bool) error {
-	segs, flushing, active, err := e.acquireReadView()
+	segs, coldSegs, flushing, active, err := e.acquireReadView()
 	if err != nil {
 		return err
 	}
 	defer releaseSegments(segs)
 
+	ctx := context.Background()
+	for _, cr := range coldSegs {
+		logs, err := cr.ReadLogs(ctx)
+		if err != nil {
+			return err
+		}
+		for i := range logs {
+			if !fn(logs[i]) {
+				return nil
+			}
+		}
+	}
 	for _, sr := range segs {
 		logs, err := sr.ReadLogs()
 		if err != nil {
@@ -496,12 +665,24 @@ func (e *Engine) ScanLogs(fn func(model.LogRecord) bool) error {
 }
 
 func (e *Engine) ScanMetrics(fn func(model.MetricPoint) bool) error {
-	segs, flushing, active, err := e.acquireReadView()
+	segs, coldSegs, flushing, active, err := e.acquireReadView()
 	if err != nil {
 		return err
 	}
 	defer releaseSegments(segs)
 
+	ctx := context.Background()
+	for _, cr := range coldSegs {
+		metrics, err := cr.ReadMetrics(ctx)
+		if err != nil {
+			return err
+		}
+		for i := range metrics {
+			if !fn(metrics[i]) {
+				return nil
+			}
+		}
+	}
 	for _, sr := range segs {
 		metrics, err := sr.ReadMetrics()
 		if err != nil {
@@ -536,6 +717,34 @@ func (e *Engine) SegmentCount() int {
 	return len(e.segments)
 }
 
+func (e *Engine) ColdSegmentCount() int {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return len(e.coldSegments)
+}
+
+func (e *Engine) Stats() EngineStats {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	var localBytes int64
+	for _, sr := range e.segments {
+		localBytes += sr.SizeBytes()
+	}
+	var coldBytes int64
+	for _, cr := range e.coldSegments {
+		coldBytes += cr.SizeBytes()
+	}
+	return EngineStats{
+		LocalSegments:   len(e.segments),
+		ColdSegments:    len(e.coldSegments),
+		LocalBytes:      localBytes,
+		ColdBytes:       coldBytes,
+		Compactions:     e.compactions.Load(),
+		ExpiredSegments: e.expiredSegments.Load(),
+		TieredSegments:  e.tieredSegments.Load(),
+	}
+}
+
 func (e *Engine) Close() error {
 	e.writeMu.Lock()
 	e.mu.Lock()
@@ -557,11 +766,14 @@ func (e *Engine) Close() error {
 		firstErr = err
 	}
 
+	e.manifestMu.Lock()
 	e.mu.Lock()
 	segs := e.segments
 	e.segments = nil
+	e.coldSegments = nil
 	flushErr := e.flushErr
 	e.mu.Unlock()
+	e.manifestMu.Unlock()
 
 	for _, sr := range segs {
 		if err := sr.Close(); err != nil && firstErr == nil {
@@ -620,6 +832,24 @@ func (e *Engine) signalFlush() {
 	}
 }
 
+func (e *Engine) maintenanceLoop() {
+	defer e.wg.Done()
+	ticker := time.NewTicker(e.opts.MaintenanceInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-e.stopCh:
+			return
+		case <-ticker.C:
+			_, _ = e.CompactOnce()
+			now := e.opts.Now()
+			_, _ = e.TierColdSegments(context.Background(), now)
+			_, _ = e.EnforceRetention(now)
+		}
+	}
+}
+
 func (e *Engine) flushLoop() {
 	defer e.wg.Done()
 	ticker := time.NewTicker(e.opts.FlushInterval)
@@ -674,29 +904,50 @@ func (e *Engine) drainFlushingSlot() {
 		sr, err = OpenSegment(segDir)
 	}
 
-	e.mu.Lock()
-	if err != nil {
-		e.flushErr = err
-		e.flushing = nil
-		e.flushCond.Broadcast()
-		e.mu.Unlock()
-		return
+	if err == nil {
+		e.manifestMu.Lock()
+		candidate := e.manifest.clone()
+		candidate.Segments = append(candidate.Segments, manifestSegmentFromReader(sr, 0))
+		if segID+1 > candidate.NextSegID {
+			candidate.NextSegID = segID + 1
+		}
+		if snap.maxLSN > candidate.MaxLSN {
+			candidate.MaxLSN = snap.maxLSN
+		}
+		err = saveManifest(e.dir, candidate)
+		if err == nil {
+			e.manifest = candidate
+			e.mu.Lock()
+			e.segments = append(e.segments, sr)
+			e.segLevels[segID] = 0
+			e.flushing = nil
+			e.flushCond.Broadcast()
+			e.mu.Unlock()
+			e.manifestMu.Unlock()
+			if !skipPrune && snap.maxLSN > 0 {
+				_ = e.wal.DeleteBefore(snap.maxLSN)
+			}
+			return
+		}
+		e.manifestMu.Unlock()
 	}
-	e.segments = append(e.segments, sr)
+
+	e.mu.Lock()
+	if sr != nil {
+		sr.MarkDeleteOnRelease()
+		_ = sr.Close()
+	}
+	e.flushErr = err
 	e.flushing = nil
 	e.flushCond.Broadcast()
 	e.mu.Unlock()
-
-	if !skipPrune && snap.maxLSN > 0 {
-		_ = e.wal.DeleteBefore(snap.maxLSN)
-	}
 }
 
-func (e *Engine) acquireReadView() ([]*SegmentReader, *Memtable, *Memtable, error) {
+func (e *Engine) acquireReadView() ([]*SegmentReader, []*ColdSegmentReader, *Memtable, *Memtable, error) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	if e.closed {
-		return nil, nil, nil, ErrEngineClosed
+		return nil, nil, nil, nil, ErrEngineClosed
 	}
 	segs := make([]*SegmentReader, 0, len(e.segments))
 	for _, sr := range e.segments {
@@ -704,7 +955,12 @@ func (e *Engine) acquireReadView() ([]*SegmentReader, *Memtable, *Memtable, erro
 			segs = append(segs, sr)
 		}
 	}
-	return segs, e.flushing, e.active, nil
+	var coldSegs []*ColdSegmentReader
+	if len(e.coldSegments) > 0 {
+		coldSegs = make([]*ColdSegmentReader, len(e.coldSegments))
+		copy(coldSegs, e.coldSegments)
+	}
+	return segs, coldSegs, e.flushing, e.active, nil
 }
 
 func releaseSegments(segs []*SegmentReader) {
