@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pranav718/sabi/internal/encoding"
@@ -31,11 +32,26 @@ var (
 )
 
 type Options struct {
-	SyncMode       wal.SyncMode
-	SyncInterval   time.Duration
-	WALSegmentSize int64
-	FlushBytes     int64
-	FlushInterval  time.Duration
+	SyncMode                    wal.SyncMode
+	SyncInterval                time.Duration
+	WALSegmentSize              int64
+	FlushBytes                  int64
+	FlushInterval               time.Duration
+	CompactionMinSegments       int
+	CompactionMaxBatch          int
+	CompactionMaxLevel          int
+	MaintenanceInterval         time.Duration
+	DisableBackgroundCompaction bool
+}
+
+type EngineStats struct {
+	LocalSegments   int
+	ColdSegments    int
+	LocalBytes      int64
+	ColdBytes       int64
+	Compactions     uint64
+	ExpiredSegments uint64
+	TieredSegments  uint64
 }
 
 type Engine struct {
@@ -49,15 +65,20 @@ type Engine struct {
 	manifestMu sync.Mutex
 	manifest   *Manifest
 
-	mu        sync.RWMutex
-	flushCond *sync.Cond
-	active    *Memtable
-	flushing  *Memtable
-	segments  []*SegmentReader
-	segLevels map[uint64]int
-	nextSegID uint64
-	closed    bool
-	flushErr  error
+	mu         sync.RWMutex
+	flushCond  *sync.Cond
+	active     *Memtable
+	flushing   *Memtable
+	segments   []*SegmentReader
+	segLevels  map[uint64]int
+	compacting map[uint64]bool
+	nextSegID  uint64
+	closed     bool
+	flushErr   error
+
+	compactions     atomic.Uint64
+	expiredSegments atomic.Uint64
+	tieredSegments  atomic.Uint64
 
 	flushCh chan struct{}
 	stopCh  chan struct{}
@@ -73,6 +94,18 @@ func Open(dir string, opts Options) (*Engine, error) {
 	}
 	if opts.FlushInterval <= 0 {
 		opts.FlushInterval = DefaultFlushInterval
+	}
+	if opts.CompactionMinSegments <= 0 {
+		opts.CompactionMinSegments = DefaultCompactionMinSegments
+	}
+	if opts.CompactionMaxBatch <= 0 {
+		opts.CompactionMaxBatch = DefaultCompactionMaxBatch
+	}
+	if opts.CompactionMaxLevel <= 0 {
+		opts.CompactionMaxLevel = DefaultCompactionMaxLevel
+	}
+	if opts.MaintenanceInterval <= 0 {
+		opts.MaintenanceInterval = DefaultMaintenanceInterval
 	}
 
 	walDir := filepath.Join(dir, "wal")
@@ -218,6 +251,7 @@ func Open(dir string, opts Options) (*Engine, error) {
 		active:      active,
 		segments:    segments,
 		segLevels:   segLevels,
+		compacting:  make(map[uint64]bool),
 		nextSegID:   maxSegID + 1,
 		flushCh:     make(chan struct{}, 1),
 		stopCh:      make(chan struct{}),
@@ -226,6 +260,10 @@ func Open(dir string, opts Options) (*Engine, error) {
 
 	e.wg.Add(1)
 	go e.flushLoop()
+	if !opts.DisableBackgroundCompaction {
+		e.wg.Add(1)
+		go e.maintenanceLoop()
+	}
 	return e, nil
 }
 
@@ -612,6 +650,22 @@ func (e *Engine) SegmentCount() int {
 	return len(e.segments)
 }
 
+func (e *Engine) Stats() EngineStats {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	var localBytes int64
+	for _, sr := range e.segments {
+		localBytes += sr.SizeBytes()
+	}
+	return EngineStats{
+		LocalSegments:   len(e.segments),
+		LocalBytes:      localBytes,
+		Compactions:     e.compactions.Load(),
+		ExpiredSegments: e.expiredSegments.Load(),
+		TieredSegments:  e.tieredSegments.Load(),
+	}
+}
+
 func (e *Engine) Close() error {
 	e.writeMu.Lock()
 	e.mu.Lock()
@@ -633,11 +687,13 @@ func (e *Engine) Close() error {
 		firstErr = err
 	}
 
+	e.manifestMu.Lock()
 	e.mu.Lock()
 	segs := e.segments
 	e.segments = nil
 	flushErr := e.flushErr
 	e.mu.Unlock()
+	e.manifestMu.Unlock()
 
 	for _, sr := range segs {
 		if err := sr.Close(); err != nil && firstErr == nil {
@@ -693,6 +749,21 @@ func (e *Engine) signalFlush() {
 	select {
 	case e.flushCh <- struct{}{}:
 	default:
+	}
+}
+
+func (e *Engine) maintenanceLoop() {
+	defer e.wg.Done()
+	ticker := time.NewTicker(e.opts.MaintenanceInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-e.stopCh:
+			return
+		case <-ticker.C:
+			_, _ = e.CompactOnce()
+		}
 	}
 }
 
