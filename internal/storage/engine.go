@@ -45,13 +45,16 @@ type Engine struct {
 	opts        Options
 	wal         *wal.WAL
 
-	writeMu sync.Mutex
+	writeMu    sync.Mutex
+	manifestMu sync.Mutex
+	manifest   *Manifest
 
 	mu        sync.RWMutex
 	flushCond *sync.Cond
 	active    *Memtable
 	flushing  *Memtable
 	segments  []*SegmentReader
+	segLevels map[uint64]int
 	nextSegID uint64
 	closed    bool
 	flushErr  error
@@ -88,8 +91,18 @@ func Open(dir string, opts Options) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
+	diskByID := make(map[uint64]string, len(entries))
+	for _, entry := range entries {
+		diskByID[entry.id] = entry.dir
+	}
+
+	m, hasManifest, err := loadManifest(dir)
+	if err != nil {
+		return nil, err
+	}
 
 	segments := make([]*SegmentReader, 0, len(entries))
+	segLevels := make(map[uint64]int)
 	closeSegments := func() {
 		for _, sr := range segments {
 			_ = sr.Close()
@@ -98,18 +111,79 @@ func Open(dir string, opts Options) (*Engine, error) {
 
 	var maxSegID uint64
 	var maxSegLSN uint64
-	for _, entry := range entries {
-		sr, err := OpenSegment(entry.dir)
-		if err != nil {
-			closeSegments()
-			return nil, err
+	if hasManifest {
+		liveLocal := make(map[uint64]bool, len(m.Segments))
+		for _, ms := range m.Segments {
+			if ms.ID > maxSegID {
+				maxSegID = ms.ID
+			}
+			if ms.MaxLSN > maxSegLSN {
+				maxSegLSN = ms.MaxLSN
+			}
+			if ms.Tier != TierLocal {
+				continue
+			}
+			segDir, ok := diskByID[ms.ID]
+			if !ok {
+				closeSegments()
+				return nil, fmt.Errorf("%w: missing local segment %d", ErrCorruptManifest, ms.ID)
+			}
+			sr, err := OpenSegment(segDir)
+			if err != nil {
+				closeSegments()
+				return nil, err
+			}
+			segments = append(segments, sr)
+			segLevels[ms.ID] = ms.Level
+			liveLocal[ms.ID] = true
 		}
-		segments = append(segments, sr)
-		if entry.id > maxSegID {
-			maxSegID = entry.id
+		removedOrphan := false
+		for id, segDir := range diskByID {
+			if !liveLocal[id] {
+				if err := os.RemoveAll(segDir); err != nil {
+					closeSegments()
+					return nil, err
+				}
+				removedOrphan = true
+			}
 		}
-		if sr.meta.MaxLSN > maxSegLSN {
-			maxSegLSN = sr.meta.MaxLSN
+		if removedOrphan {
+			if err := syncDir(segmentsDir); err != nil {
+				closeSegments()
+				return nil, err
+			}
+		}
+		if m.MaxLSN > maxSegLSN {
+			maxSegLSN = m.MaxLSN
+		}
+		if m.NextSegID > maxSegID+1 {
+			maxSegID = m.NextSegID - 1
+		}
+	} else {
+		m = newManifest()
+		for _, entry := range entries {
+			sr, err := OpenSegment(entry.dir)
+			if err != nil {
+				closeSegments()
+				return nil, err
+			}
+			segments = append(segments, sr)
+			segLevels[entry.id] = 0
+			m.Segments = append(m.Segments, manifestSegmentFromReader(sr, 0))
+			if entry.id > maxSegID {
+				maxSegID = entry.id
+			}
+			if sr.meta.MaxLSN > maxSegLSN {
+				maxSegLSN = sr.meta.MaxLSN
+			}
+		}
+		m.NextSegID = maxSegID + 1
+		m.MaxLSN = maxSegLSN
+		if len(segments) > 0 {
+			if err := saveManifest(dir, m); err != nil {
+				closeSegments()
+				return nil, err
+			}
 		}
 	}
 
@@ -140,8 +214,10 @@ func Open(dir string, opts Options) (*Engine, error) {
 		segmentsDir: segmentsDir,
 		opts:        opts,
 		wal:         w,
+		manifest:    m,
 		active:      active,
 		segments:    segments,
+		segLevels:   segLevels,
 		nextSegID:   maxSegID + 1,
 		flushCh:     make(chan struct{}, 1),
 		stopCh:      make(chan struct{}),
@@ -674,22 +750,43 @@ func (e *Engine) drainFlushingSlot() {
 		sr, err = OpenSegment(segDir)
 	}
 
-	e.mu.Lock()
-	if err != nil {
-		e.flushErr = err
-		e.flushing = nil
-		e.flushCond.Broadcast()
-		e.mu.Unlock()
-		return
+	if err == nil {
+		e.manifestMu.Lock()
+		candidate := e.manifest.clone()
+		candidate.Segments = append(candidate.Segments, manifestSegmentFromReader(sr, 0))
+		if segID+1 > candidate.NextSegID {
+			candidate.NextSegID = segID + 1
+		}
+		if snap.maxLSN > candidate.MaxLSN {
+			candidate.MaxLSN = snap.maxLSN
+		}
+		err = saveManifest(e.dir, candidate)
+		if err == nil {
+			e.manifest = candidate
+			e.mu.Lock()
+			e.segments = append(e.segments, sr)
+			e.segLevels[segID] = 0
+			e.flushing = nil
+			e.flushCond.Broadcast()
+			e.mu.Unlock()
+			e.manifestMu.Unlock()
+			if !skipPrune && snap.maxLSN > 0 {
+				_ = e.wal.DeleteBefore(snap.maxLSN)
+			}
+			return
+		}
+		e.manifestMu.Unlock()
 	}
-	e.segments = append(e.segments, sr)
+
+	e.mu.Lock()
+	if sr != nil {
+		sr.MarkDeleteOnRelease()
+		_ = sr.Close()
+	}
+	e.flushErr = err
 	e.flushing = nil
 	e.flushCond.Broadcast()
 	e.mu.Unlock()
-
-	if !skipPrune && snap.maxLSN > 0 {
-		_ = e.wal.DeleteBefore(snap.maxLSN)
-	}
 }
 
 func (e *Engine) acquireReadView() ([]*SegmentReader, *Memtable, *Memtable, error) {

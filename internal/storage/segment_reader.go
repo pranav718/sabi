@@ -21,11 +21,12 @@ import (
 )
 
 type SegmentReader struct {
-	dir    string
-	meta   SegmentMeta
-	data   []byte
-	refs   atomic.Int32
-	closed atomic.Bool
+	dir             string
+	meta            SegmentMeta
+	data            []byte
+	refs            atomic.Int32
+	closed          atomic.Bool
+	deleteOnRelease atomic.Bool
 
 	mu       sync.Mutex
 	unmapped bool
@@ -136,22 +137,32 @@ func (sr *SegmentReader) IncRef() bool {
 	}
 }
 
+func (sr *SegmentReader) MarkDeleteOnRelease() {
+	sr.deleteOnRelease.Store(true)
+}
+
 func (sr *SegmentReader) DecRef() error {
 	if sr.refs.Add(-1) > 0 {
 		return nil
 	}
 	sr.mu.Lock()
-	defer sr.mu.Unlock()
 	if sr.unmapped {
+		sr.mu.Unlock()
 		return nil
 	}
 	sr.unmapped = true
 	data := sr.data
 	sr.data = nil
-	if data == nil {
-		return nil
+	sr.mu.Unlock()
+
+	var unmapErr error
+	if data != nil {
+		unmapErr = unix.Munmap(data)
 	}
-	return unix.Munmap(data)
+	if sr.deleteOnRelease.Load() && sr.dir != "" {
+		_ = os.RemoveAll(sr.dir)
+	}
+	return unmapErr
 }
 
 func (sr *SegmentReader) Close() error {
