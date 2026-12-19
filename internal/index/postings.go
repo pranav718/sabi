@@ -34,15 +34,12 @@ var highCardKeys = map[string]struct{}{
 }
 
 func IsHighCardinalityField(field string) bool {
-	norm := NormalizeTerm(field)
-	if _, ok := highCardKeys[norm]; ok {
-		return true
-	}
-	trimmed := strings.TrimPrefix(norm, "attr.")
-	if _, ok := highCardKeys[trimmed]; ok {
-		return true
-	}
-	return false
+	return isHighCardinalityField(NormalizeTerm(field))
+}
+
+func isHighCardinalityField(field string) bool {
+	_, ok := highCardKeys[strings.TrimPrefix(field, "attr.")]
+	return ok
 }
 
 type PostingsIndex struct {
@@ -73,31 +70,18 @@ func (p *PostingsIndex) Add(field, term string, rowID uint32) {
 	if f == "" {
 		return
 	}
-	if IsHighCardinalityField(f) {
+	if isHighCardinalityField(f) {
 		p.dropped[f] = struct{}{}
 		return
 	}
-	if _, isDropped := p.dropped[f]; isDropped {
+	p.addValue(f, term, rowID)
+}
+
+func (p *PostingsIndex) addValue(field, term string, rowID uint32) {
+	if _, dropped := p.dropped[field]; dropped {
 		return
 	}
-
-	t := NormalizeTerm(term)
-	terms, ok := p.fields[f]
-	if !ok {
-		terms = make(map[string]*roaring.Bitmap)
-		p.fields[f] = terms
-	}
-	bm, ok := terms[t]
-	if !ok {
-		if len(terms) >= p.maxCardinality {
-			delete(p.fields, f)
-			p.dropped[f] = struct{}{}
-			return
-		}
-		bm = roaring.New()
-		terms[t] = bm
-	}
-	bm.Add(rowID)
+	p.insert(field, NormalizeTerm(term), rowID)
 }
 
 func (p *PostingsIndex) AddRawTerm(field, term string, rowID uint32) {
@@ -108,6 +92,10 @@ func (p *PostingsIndex) AddRawTerm(field, term string, rowID uint32) {
 	if _, isDropped := p.dropped[f]; isDropped {
 		return
 	}
+	p.insert(f, term, rowID)
+}
+
+func (p *PostingsIndex) insert(f, term string, rowID uint32) bool {
 	terms, ok := p.fields[f]
 	if !ok {
 		terms = make(map[string]*roaring.Bitmap)
@@ -118,17 +106,18 @@ func (p *PostingsIndex) AddRawTerm(field, term string, rowID uint32) {
 		if len(terms) >= p.maxCardinality {
 			delete(p.fields, f)
 			p.dropped[f] = struct{}{}
-			return
+			return false
 		}
 		bm = roaring.New()
 		terms[term] = bm
 	}
 	bm.Add(rowID)
+	return true
 }
 
 func (p *PostingsIndex) IsDropped(field string) bool {
 	f := NormalizeTerm(field)
-	if IsHighCardinalityField(f) {
+	if isHighCardinalityField(f) {
 		return true
 	}
 	_, ok := p.dropped[f]
@@ -142,25 +131,13 @@ func (p *PostingsIndex) HasField(field string) bool {
 
 func (p *PostingsIndex) lookupRef(field, term string) (*roaring.Bitmap, bool) {
 	f := NormalizeTerm(field)
-	if IsHighCardinalityField(f) {
+	if isHighCardinalityField(f) {
 		return nil, false
 	}
-	if _, isDropped := p.dropped[f]; isDropped {
-		return nil, false
-	}
-	terms, ok := p.fields[f]
-	if !ok {
-		return nil, true
-	}
-	bm, ok := terms[NormalizeTerm(term)]
-	if !ok {
-		return nil, true
-	}
-	return bm, true
+	return p.lookupRawRef(f, NormalizeTerm(term))
 }
 
-func (p *PostingsIndex) lookupRawRef(field, term string) (*roaring.Bitmap, bool) {
-	f := NormalizeTerm(field)
+func (p *PostingsIndex) lookupRawRef(f, term string) (*roaring.Bitmap, bool) {
 	if _, isDropped := p.dropped[f]; isDropped {
 		return nil, false
 	}
@@ -187,7 +164,7 @@ func (p *PostingsIndex) Lookup(field, term string) (*roaring.Bitmap, bool) {
 }
 
 func (p *PostingsIndex) LookupRawTerm(field, term string) (*roaring.Bitmap, bool) {
-	bm, exact := p.lookupRawRef(field, term)
+	bm, exact := p.lookupRawRef(NormalizeTerm(field), term)
 	if !exact {
 		return nil, false
 	}

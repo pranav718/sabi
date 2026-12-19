@@ -1,6 +1,7 @@
 package index
 
 import (
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -50,6 +51,29 @@ func NormalizeTerm(s string) string {
 }
 
 func Tokenize(s string) []string {
+	return tokenize(s, nil)
+}
+
+func ContainsText(target, query string) bool {
+	var wanted [16]string
+	return ContainsTokens(target, tokenize(query, wanted[:]))
+}
+
+func ContainsTokens(target string, need []string) bool {
+	var available [16]string
+	if len(need) == 0 {
+		return true
+	}
+	have := tokenize(target, available[:])
+	for _, tok := range need {
+		if !slices.Contains(have, tok) {
+			return false
+		}
+	}
+	return true
+}
+
+func tokenize(s string, scratch []string) []string {
 	if s == "" {
 		return nil
 	}
@@ -61,13 +85,12 @@ func Tokenize(s string) []string {
 		}
 	}
 	if ascii {
-		return tokenizeASCII(s)
+		return tokenizeASCII(s, scratch[:0])
 	}
-	return tokenizeUnicode(s)
+	return tokenizeUnicode(s, scratch[:0])
 }
 
-func tokenizeASCII(s string) []string {
-	var tokens []string
+func tokenizeASCII(s string, tokens []string) []string {
 	var seen map[string]struct{}
 
 	addTok := func(tok string) {
@@ -126,8 +149,7 @@ func tokenizeASCII(s string) []string {
 	return tokens
 }
 
-func tokenizeUnicode(s string) []string {
-	var tokens []string
+func tokenizeUnicode(s string, tokens []string) []string {
 	var seen map[string]struct{}
 	var b strings.Builder
 

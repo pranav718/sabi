@@ -1,6 +1,9 @@
 package encoding
 
-import "errors"
+import (
+	"encoding/binary"
+	"errors"
+)
 
 const (
 	MaxEncodedCount = 1 << 20
@@ -43,7 +46,11 @@ func (w *BitWriter) WriteBit(bit bool) {
 }
 
 func (w *BitWriter) WriteBits(v uint64, nbits uint8) {
-	nbits = min(nbits, 64)
+	if nbits >= 64 {
+		w.buf = binary.BigEndian.AppendUint64(w.buf, uint64(w.curr)<<56|v>>w.count)
+		w.curr = byte(v) << (8 - w.count)
+		return
+	}
 	v &= (uint64(1) << nbits) - 1
 	avail := 8 - w.count
 	if nbits < avail {
@@ -118,6 +125,16 @@ func (r *BitReader) ReadBits(nbits uint8) (uint64, error) {
 	}
 	if nbits > 64 {
 		return 0, ErrInvalidBitCount
+	}
+	if len(r.buf)-r.bytePos >= 9 {
+		n := r.bitPos + nbits
+		v := binary.BigEndian.Uint64(r.buf[r.bytePos:]) << r.bitPos
+		if n > 64 {
+			v |= uint64(r.buf[r.bytePos+8]) >> (8 - r.bitPos)
+		}
+		r.bytePos += int(n / 8)
+		r.bitPos = n % 8
+		return v >> (64 - nbits), nil
 	}
 	if int(nbits) > r.RemainingBits() {
 		return 0, ErrTruncated
