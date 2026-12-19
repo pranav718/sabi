@@ -1,0 +1,58 @@
+package api
+
+import (
+	"context"
+	"net/http"
+
+	"github.com/pranav718/sabi/internal/index"
+	"github.com/pranav718/sabi/internal/ingest"
+	"github.com/pranav718/sabi/internal/model"
+	"github.com/pranav718/sabi/internal/pubsub"
+	"github.com/pranav718/sabi/internal/storage"
+)
+
+type Server struct {
+	ingest.Sink
+	engine *storage.Engine
+	tail   *pubsub.Hub
+	mux    *http.ServeMux
+}
+
+func New(engine *storage.Engine, capacity int) *Server {
+	s := &Server{Sink: engine, engine: engine, tail: pubsub.New(capacity), mux: http.NewServeMux()}
+	s.mux.HandleFunc("GET /api/search", s.search)
+	s.mux.HandleFunc("GET /api/traces/{id}", s.getTrace)
+	s.mux.HandleFunc("GET /api/diff", s.diff)
+	s.mux.HandleFunc("GET /api/topology", s.topology)
+	s.mux.HandleFunc("GET /api/services", s.services)
+	s.mux.Handle("GET /ws/tail", s.tail)
+	return s
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) Close() { s.tail.Close() }
+
+func (s *Server) WriteSpans(ctx context.Context, spans []model.Span) error {
+	if err := s.engine.WriteSpans(ctx, spans); err != nil {
+		return err
+	}
+	s.tail.Publish(spans)
+	return nil
+}
+
+type requestStore struct {
+	ctx    context.Context
+	engine *storage.Engine
+}
+
+func (s requestStore) FindTrace(id model.TraceID) ([]model.Span, error) {
+	return s.engine.FindTraceContext(s.ctx, id)
+}
+
+func (s requestStore) QuerySpans(start, end int64, expr *index.Expr) ([]model.Span, error) {
+	return s.engine.QuerySpansContext(s.ctx, start, end, expr)
+}

@@ -495,6 +495,13 @@ func (e *Engine) Flush() error {
 }
 
 func (e *Engine) FindTrace(traceID model.TraceID) ([]model.Span, error) {
+	return e.FindTraceContext(context.Background(), traceID)
+}
+
+func (e *Engine) FindTraceContext(ctx context.Context, traceID model.TraceID) ([]model.Span, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	segs, coldSegs, flushing, active, err := e.acquireReadView()
 	if err != nil {
 		return nil, err
@@ -502,8 +509,10 @@ func (e *Engine) FindTrace(traceID model.TraceID) ([]model.Span, error) {
 	defer releaseSegments(segs)
 
 	var out []model.Span
-	ctx := context.Background()
 	for _, cr := range coldSegs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		matched, err := cr.FindSpansByTraceID(ctx, traceID)
 		if err != nil {
 			return nil, err
@@ -511,6 +520,9 @@ func (e *Engine) FindTrace(traceID model.TraceID) ([]model.Span, error) {
 		out = append(out, matched...)
 	}
 	for _, sr := range segs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		matched, err := sr.FindSpansByTraceID(traceID)
 		if err != nil {
 			return nil, err
@@ -522,19 +534,26 @@ func (e *Engine) FindTrace(traceID model.TraceID) ([]model.Span, error) {
 			if s.TraceID == traceID {
 				out = append(out, s)
 			}
-			return true
+			return ctx.Err() == nil
 		})
 	}
 	active.ScanSpans(func(s model.Span) bool {
 		if s.TraceID == traceID {
 			out = append(out, s)
 		}
-		return true
+		return ctx.Err() == nil
 	})
-	return out, nil
+	return out, ctx.Err()
 }
 
 func (e *Engine) QuerySpans(minTime, maxTime int64, expr *index.Expr) ([]model.Span, error) {
+	return e.QuerySpansContext(context.Background(), minTime, maxTime, expr)
+}
+
+func (e *Engine) QuerySpansContext(ctx context.Context, minTime, maxTime int64, expr *index.Expr) ([]model.Span, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	segs, coldSegs, flushing, active, err := e.acquireReadView()
 	if err != nil {
 		return nil, err
@@ -552,8 +571,10 @@ func (e *Engine) QuerySpans(minTime, maxTime int64, expr *index.Expr) ([]model.S
 		}
 		out = append(out, batch...)
 	}
-	ctx := context.Background()
 	for _, cr := range coldSegs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		matched, err := cr.QuerySpans(ctx, minTime, maxTime, expr)
 		if err != nil {
 			return nil, err
@@ -561,6 +582,9 @@ func (e *Engine) QuerySpans(minTime, maxTime int64, expr *index.Expr) ([]model.S
 		addBatch(matched)
 	}
 	for _, sr := range segs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		matched, err := sr.QuerySpans(minTime, maxTime, expr)
 		if err != nil {
 			return nil, err
@@ -571,19 +595,19 @@ func (e *Engine) QuerySpans(minTime, maxTime int64, expr *index.Expr) ([]model.S
 		if flushing != nil {
 			out = append(out, flushing.snapshot().spans...)
 		}
-		return append(out, active.snapshot().spans...), nil
+		return append(out, active.snapshot().spans...), ctx.Err()
 	}
 	matchMem := func(s model.Span) bool {
 		if spanInTimeRange(&s, minTime, maxTime) && (expr == nil || index.MatchSpan(&s, *expr)) {
 			out = append(out, s)
 		}
-		return true
+		return ctx.Err() == nil
 	}
 	if flushing != nil {
 		flushing.ScanSpans(matchMem)
 	}
 	active.ScanSpans(matchMem)
-	return out, nil
+	return out, ctx.Err()
 }
 
 func (e *Engine) ScanSpans(fn func(model.Span) bool) error {
