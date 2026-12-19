@@ -1,0 +1,199 @@
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"slices"
+	"strconv"
+
+	"github.com/pranav718/sabi/internal/model"
+	"github.com/pranav718/sabi/internal/query"
+	"github.com/pranav718/sabi/internal/topology"
+	"github.com/pranav718/sabi/internal/trace"
+	"github.com/pranav718/sabi/internal/wire"
+)
+
+func respond(w http.ResponseWriter, code int, v any) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		code = http.StatusInternalServerError
+		data = []byte(`{"error":"cannot encode response"}`)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_, _ = w.Write(data)
+}
+
+func fail(w http.ResponseWriter, code int, msg string) {
+	respond(w, code, map[string]string{"error": msg})
+}
+
+func window(w http.ResponseWriter, r *http.Request) (int64, int64, bool) {
+	params := r.URL.Query()
+	var bounds [2]int64
+	for i, key := range []string{"start", "end"} {
+		if !params.Has(key) {
+			continue
+		}
+		v, err := strconv.ParseInt(params.Get(key), 10, 64)
+		if err != nil || v < 0 {
+			fail(w, 400, key+" must be Unix nanoseconds")
+			return 0, 0, false
+		}
+		bounds[i] = v
+	}
+	if bounds[1] != 0 && bounds[0] > bounds[1] {
+		fail(w, 400, "start exceeds end")
+		return 0, 0, false
+	}
+	return bounds[0], bounds[1], true
+}
+
+func (s *Server) search(w http.ResponseWriter, r *http.Request) {
+	start, end, ok := window(w, r)
+	if !ok {
+		return
+	}
+	params := r.URL.Query()
+	limit := 100
+	if params.Has("limit") {
+		n, err := strconv.Atoi(params.Get("limit"))
+		if err != nil || n < 1 || n > 10000 {
+			fail(w, 400, "limit must be between 1 and 10000")
+			return
+		}
+		limit = n
+	}
+	raw := params.Get("q")
+	if len(raw) > 8192 {
+		fail(w, 400, "query exceeds 8192 bytes")
+		return
+	}
+	q, err := query.Parse(raw)
+	if err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	if q.Limit > 0 && !params.Has("limit") {
+		limit = 10000
+	}
+	if q.Limit == 0 || q.Limit > limit {
+		q.Limit = limit
+	}
+	result, err := query.NewExecutor(requestStore{r.Context(), s.engine}).ExecutePlan(query.Plan(q), query.ExecOptions{MinTime: start, MaxTime: end})
+	if errors.Is(err, query.ErrGroupLimitExceeded) {
+		fail(w, 422, err.Error())
+		return
+	}
+	if err != nil {
+		fail(w, 500, "search failed")
+		return
+	}
+	if r.Context().Err() != nil {
+		return
+	}
+	if q.Agg != nil {
+		type group struct {
+			Group string `json:"group"`
+			Count int    `json:"count"`
+			Value any    `json:"value"`
+		}
+		groups := make([]group, len(result.Groups))
+		for i, g := range result.Groups {
+			groups[i] = group{g.Group, g.Count, wire.Number(g.Value)}
+		}
+		respond(w, 200, map[string]any{"matched": result.Matched, "groups": groups})
+		return
+	}
+	spans := make([]wire.SpanData, len(result.Spans))
+	for i, v := range result.Spans {
+		spans[i] = wire.Span(v)
+	}
+	respond(w, 200, map[string]any{"matched": result.Matched, "spans": spans})
+}
+
+func (s *Server) lookup(w http.ResponseWriter, r *http.Request, id model.TraceID) []model.Span {
+	spans, err := s.engine.FindTraceContext(r.Context(), id)
+	if err != nil {
+		fail(w, 500, "trace lookup failed")
+		return nil
+	}
+	if len(spans) == 0 {
+		fail(w, 404, "trace not found")
+		return nil
+	}
+	return spans
+}
+
+func (s *Server) getTrace(w http.ResponseWriter, r *http.Request) {
+	id, err := model.ParseTraceID(r.PathValue("id"))
+	if err != nil || id.IsZero() {
+		fail(w, 400, "expected a nonzero 32-digit hexadecimal trace ID")
+		return
+	}
+	spans := s.lookup(w, r, id)
+	if spans == nil {
+		return
+	}
+	respond(w, 200, wire.Tree(trace.BuildTree(spans)))
+}
+
+func (s *Server) diff(w http.ResponseWriter, r *http.Request) {
+	p := r.URL.Query()
+	base, e1 := model.ParseTraceID(p.Get("base"))
+	target, e2 := model.ParseTraceID(p.Get("target"))
+	if e1 != nil || e2 != nil || base.IsZero() || target.IsZero() {
+		fail(w, 400, "base and target must be nonzero 32-digit hexadecimal trace IDs")
+		return
+	}
+	a := s.lookup(w, r, base)
+	if a == nil {
+		return
+	}
+	b := a
+	if base != target {
+		b = s.lookup(w, r, target)
+		if b == nil {
+			return
+		}
+	}
+	respond(w, 200, wire.Diff(trace.DiffSpans(a, b)))
+}
+
+func (s *Server) topology(w http.ResponseWriter, r *http.Request) {
+	start, end, ok := window(w, r)
+	if !ok {
+		return
+	}
+	spans, err := s.engine.QuerySpansContext(r.Context(), start, end, nil)
+	if err != nil {
+		fail(w, 500, "topology lookup failed")
+		return
+	}
+	respond(w, 200, topology.BuildWindow(spans, start, end))
+}
+
+func (s *Server) services(w http.ResponseWriter, r *http.Request) {
+	start, end, ok := window(w, r)
+	if !ok {
+		return
+	}
+	spans, err := s.engine.QuerySpansContext(r.Context(), start, end, nil)
+	if err != nil {
+		fail(w, 500, "service lookup failed")
+		return
+	}
+	names := make(map[string]struct{})
+	for i := range spans {
+		if name := spans[i].ServiceName; name != "" {
+			names[name] = struct{}{}
+		}
+	}
+	services := make([]string, 0, len(names))
+	for name := range names {
+		services = append(services, name)
+	}
+	slices.Sort(services)
+	respond(w, 200, map[string]any{"services": services})
+}
