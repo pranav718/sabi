@@ -394,6 +394,52 @@ func TestQueryAcrossMemtableAndSegments(t *testing.T) {
 	}
 }
 
+func TestSpanFieldRouting(t *testing.T) {
+	eng, err := storage.Open(t.TempDir(), storage.Options{SyncMode: wal.SyncOff, FlushInterval: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	spans := []model.Span{
+		{Name: "first", ServiceName: "checkout", StatusMsg: "DB Timeout", StartTime: 1, EndTime: 2, Attributes: []model.Attribute{model.StringAttr("severity", "warning")}},
+		{Name: "second", ServiceName: "checkout", StatusMsg: "upstream DB timeout", StartTime: 3, EndTime: 4, Attributes: []model.Attribute{model.StringAttr("status_msg", "db timeout")}},
+		{Name: "third", ServiceName: "billing", StartTime: 5, EndTime: 6},
+	}
+	if err := eng.WriteSpans(t.Context(), spans); err != nil {
+		t.Fatal(err)
+	}
+	exec := NewExecutor(eng)
+	for _, tier := range []string{"active", "flushed"} {
+		if tier == "flushed" {
+			if err := eng.Flush(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, tc := range []struct{ query, want string }{
+			{`status_msg="db timeout"`, "first"},
+			{`attr.status_msg="db timeout"`, "second"},
+			{`service=checkout status_msg!="db timeout"`, "second"},
+			{`status_msg=""`, "third"},
+			{`severity=warning`, "first"},
+			{`attr.severity=warning`, "first"},
+			{`status_msg~"timeout" severity=warning`, "first"},
+			{`NOT (status_msg="db timeout" OR service=billing)`, "second"},
+		} {
+			got, err := exec.Execute(tc.query, ExecOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got.Spans) != 1 || got.Spans[0].Name != tc.want {
+				names := []string{}
+				for _, s := range got.Spans {
+					names = append(names, s.Name)
+				}
+				t.Errorf("%s %s: got %v, want [%s]", tier, tc.query, names, tc.want)
+			}
+		}
+	}
+}
+
 func FuzzParser(f *testing.F) {
 	seeds := []string{
 		``,
