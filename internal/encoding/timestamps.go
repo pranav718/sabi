@@ -56,6 +56,29 @@ func EncodeTimestamps(dst []byte, ts []int64) ([]byte, error) {
 	return bw.Finish(), nil
 }
 
+func readNonzeroDelta(br *BitReader) (int64, error) {
+	prefix, err := br.ReadBits(8)
+	if err != nil {
+		return 0, err
+	}
+	switch {
+	case prefix < 0x80:
+		return int64(prefix) - dodBias7, nil
+	case prefix < 0xc0:
+		v, err := br.ReadBits(3)
+		return int64((prefix&0x3f)<<3|v) - dodBias9, err
+	case prefix < 0xe0:
+		v, err := br.ReadBits(7)
+		return int64((prefix&0x1f)<<7|v) - dodBias12, err
+	case prefix < 0xf0:
+		v, err := br.ReadBits(16)
+		return int64((prefix&0xf)<<16|v) - dodBias20, err
+	default:
+		v, err := br.ReadBits(60)
+		return int64(prefix<<60 | v), err
+	}
+}
+
 func DecodeTimestamps(data []byte) ([]int64, error) {
 	if len(data) < 4 {
 		return nil, ErrTruncated
@@ -96,63 +119,14 @@ func DecodeTimestamps(data []byte) ([]int64, error) {
 
 	for i := uint32(2); i < count; i++ {
 		var dod int64
-		bit, err := br.ReadBit()
+		nonzero, err := br.ReadBit()
 		if err != nil {
 			return nil, err
 		}
-		if bit {
-			bit, err = br.ReadBit()
+		if nonzero {
+			dod, err = readNonzeroDelta(br)
 			if err != nil {
 				return nil, err
-			}
-			if !bit {
-				v, err := br.ReadBits(7)
-				if err != nil {
-					return nil, err
-				}
-				dod = int64(v) - dodBias7
-			} else {
-				bit, err = br.ReadBit()
-				if err != nil {
-					return nil, err
-				}
-				if !bit {
-					v, err := br.ReadBits(9)
-					if err != nil {
-						return nil, err
-					}
-					dod = int64(v) - dodBias9
-				} else {
-					bit, err = br.ReadBit()
-					if err != nil {
-						return nil, err
-					}
-					if !bit {
-						v, err := br.ReadBits(12)
-						if err != nil {
-							return nil, err
-						}
-						dod = int64(v) - dodBias12
-					} else {
-						bit, err = br.ReadBit()
-						if err != nil {
-							return nil, err
-						}
-						if !bit {
-							v, err := br.ReadBits(20)
-							if err != nil {
-								return nil, err
-							}
-							dod = int64(v) - dodBias20
-						} else {
-							v, err := br.ReadBits(64)
-							if err != nil {
-								return nil, err
-							}
-							dod = int64(v)
-						}
-					}
-				}
 			}
 		}
 
@@ -220,63 +194,14 @@ func DecodeTimestampsAt(data []byte, rows []uint32) ([]int64, error) {
 
 	for i := uint32(2); i <= maxRow; i++ {
 		var dod int64
-		bit, err := br.ReadBit()
+		nonzero, err := br.ReadBit()
 		if err != nil {
 			return nil, err
 		}
-		if bit {
-			bit, err = br.ReadBit()
+		if nonzero {
+			dod, err = readNonzeroDelta(br)
 			if err != nil {
 				return nil, err
-			}
-			if !bit {
-				v, err := br.ReadBits(7)
-				if err != nil {
-					return nil, err
-				}
-				dod = int64(v) - dodBias7
-			} else {
-				bit, err = br.ReadBit()
-				if err != nil {
-					return nil, err
-				}
-				if !bit {
-					v, err := br.ReadBits(9)
-					if err != nil {
-						return nil, err
-					}
-					dod = int64(v) - dodBias9
-				} else {
-					bit, err = br.ReadBit()
-					if err != nil {
-						return nil, err
-					}
-					if !bit {
-						v, err := br.ReadBits(12)
-						if err != nil {
-							return nil, err
-						}
-						dod = int64(v) - dodBias12
-					} else {
-						bit, err = br.ReadBit()
-						if err != nil {
-							return nil, err
-						}
-						if !bit {
-							v, err := br.ReadBits(20)
-							if err != nil {
-								return nil, err
-							}
-							dod = int64(v) - dodBias20
-						} else {
-							v, err := br.ReadBits(64)
-							if err != nil {
-								return nil, err
-							}
-							dod = int64(v)
-						}
-					}
-				}
 			}
 		}
 
