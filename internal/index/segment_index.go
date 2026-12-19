@@ -91,6 +91,7 @@ func BuildSpanIndexWithGranules(spans []model.Span, maxCardinality int, granuleR
 	idx.MinTime = spans[0].StartTime
 	idx.MaxTime = spans[0].StartTime
 
+	fields := make(attributeFields)
 	for i := range spans {
 		s := &spans[i]
 		rowID := uint32(i)
@@ -112,29 +113,14 @@ func BuildSpanIndexWithGranules(spans []model.Span, maxCardinality int, granuleR
 			}
 		}
 
-		idx.Postings.Add("service", s.ServiceName, rowID)
-		idx.Postings.Add("name", s.Name, rowID)
-		idx.Postings.Add("status", s.Status.String(), rowID)
-		idx.Postings.Add("kind", s.Kind.String(), rowID)
+		idx.Postings.addValue("service", s.ServiceName, rowID)
+		idx.Postings.addValue("name", s.Name, rowID)
+		idx.Postings.addValue("status", s.Status.String(), rowID)
+		idx.Postings.addValue("kind", s.Kind.String(), rowID)
 
-		for _, tok := range Tokenize(s.Name) {
-			idx.Postings.AddRawTerm("tok.name", tok, rowID)
-		}
-		for _, tok := range Tokenize(s.StatusMsg) {
-			idx.Postings.AddRawTerm("tok.status_msg", tok, rowID)
-		}
-
-		for j := range s.Attributes {
-			a := &s.Attributes[j]
-			field := "attr." + NormalizeTerm(a.Key)
-			val := AttrValueString(*a)
-			if IsHighCardinalityField(field) {
-				idx.HighCardBloom.AddString(field + "\x00" + NormalizeTerm(val))
-				idx.Postings.Add(field, val, rowID)
-				continue
-			}
-			idx.Postings.Add(field, val, rowID)
-		}
+		idx.addTokens("tok.name", s.Name, rowID)
+		idx.addTokens("tok.status_msg", s.StatusMsg, rowID)
+		fields.add(idx, s.Attributes, rowID)
 	}
 	return idx
 }
@@ -152,6 +138,7 @@ func BuildLogIndex(logs []model.LogRecord, maxCardinality int) *SegmentIndex {
 	}
 
 	hasTime := false
+	fields := make(attributeFields)
 	for i := range logs {
 		l := &logs[i]
 		rowID := uint32(i)
@@ -175,26 +162,58 @@ func BuildLogIndex(logs []model.LogRecord, maxCardinality int) *SegmentIndex {
 			idx.TraceBloom.AddTraceID(l.TraceID)
 		}
 
-		idx.Postings.Add("service", l.ServiceName, rowID)
-		idx.Postings.Add("severity", l.Severity.String(), rowID)
+		idx.Postings.addValue("service", l.ServiceName, rowID)
+		idx.Postings.addValue("severity", l.Severity.String(), rowID)
 
-		for _, tok := range Tokenize(l.Body) {
-			idx.Postings.AddRawTerm("tok.body", tok, rowID)
-		}
-
-		for j := range l.Attributes {
-			a := &l.Attributes[j]
-			field := "attr." + NormalizeTerm(a.Key)
-			val := AttrValueString(*a)
-			if IsHighCardinalityField(field) {
-				idx.HighCardBloom.AddString(field + "\x00" + NormalizeTerm(val))
-				idx.Postings.Add(field, val, rowID)
-				continue
-			}
-			idx.Postings.Add(field, val, rowID)
-		}
+		idx.addTokens("tok.body", l.Body, rowID)
+		fields.add(idx, l.Attributes, rowID)
 	}
 	return idx
+}
+
+func (idx *SegmentIndex) addTokens(field, text string, row uint32) {
+	if text == "" {
+		return
+	}
+	if _, dropped := idx.Postings.dropped[field]; dropped {
+		return
+	}
+	var scratch [16]string
+	for _, tok := range tokenize(text, scratch[:]) {
+		if !idx.Postings.insert(field, tok, row) {
+			return
+		}
+	}
+}
+
+type attributeField struct {
+	name     string
+	highCard bool
+}
+
+type attributeFields map[string]attributeField
+
+func (fields attributeFields) add(idx *SegmentIndex, attrs []model.Attribute, row uint32) {
+	for i := range attrs {
+		a := &attrs[i]
+		f, ok := fields[a.Key]
+		if !ok {
+			f.name = "attr." + NormalizeTerm(a.Key)
+			f.highCard = isHighCardinalityField(f.name)
+			if len(fields) < 64 {
+				fields[a.Key] = f
+			}
+		}
+		field := f.name
+		if f.highCard {
+			idx.HighCardBloom.AddString(field + "\x00" + NormalizeTerm(AttrValueString(*a)))
+			idx.Postings.dropped[field] = struct{}{}
+			continue
+		}
+		if _, dropped := idx.Postings.dropped[field]; !dropped {
+			idx.Postings.insert(field, NormalizeTerm(AttrValueString(*a)), row)
+		}
+	}
 }
 
 func (idx *SegmentIndex) OverlapsTimeRange(minTime, maxTime int64) bool {
@@ -255,6 +274,20 @@ func (idx *SegmentIndex) EvalRows(expr Expr) ([]uint32, bool) {
 	return bm.ToArray(), exact
 }
 
+func intersectPostings(bms []*roaring.Bitmap) *roaring.Bitmap {
+	if len(bms) > 2 {
+		smallest := 0
+		size := bms[0].GetCardinality()
+		for i := 1; i < len(bms); i++ {
+			if n := bms[i].GetCardinality(); n < size {
+				smallest, size = i, n
+			}
+		}
+		bms[0], bms[smallest] = bms[smallest], bms[0]
+	}
+	return roaring.FastAnd(bms...)
+}
+
 func (idx *SegmentIndex) evalRef(expr Expr) (*roaring.Bitmap, bool, bool) {
 	if idx == nil || idx.RowCount == 0 {
 		return nil, true, false
@@ -264,13 +297,13 @@ func (idx *SegmentIndex) evalRef(expr Expr) (*roaring.Bitmap, bool, bool) {
 	case ExprEq:
 		field := canonicalField(expr.Field)
 		val := NormalizeTerm(expr.Value)
-		if IsHighCardinalityField(field) {
+		if isHighCardinalityField(field) {
 			if idx.HighCardBloom != nil && !idx.HighCardBloom.MayContainString(field+"\x00"+val) {
 				return nil, true, false
 			}
 			return idx.allRows(), false, true
 		}
-		bm, exact := idx.Postings.lookupRef(field, val)
+		bm, exact := idx.Postings.lookupRawRef(field, val)
 		if !exact {
 			return idx.allRows(), false, true
 		}
@@ -281,10 +314,12 @@ func (idx *SegmentIndex) evalRef(expr Expr) (*roaring.Bitmap, bool, bool) {
 		if tokField == "" {
 			return idx.allRows(), false, true
 		}
-		tokens := Tokenize(expr.Value)
+		var scratch [16]string
+		tokens := tokenize(expr.Value, scratch[:])
 		if len(tokens) == 0 {
 			return idx.allRows(), true, true
 		}
+		var highest uint32
 		bms := make([]*roaring.Bitmap, 0, len(tokens))
 		for _, tok := range tokens {
 			bm, exact := idx.Postings.lookupRawRef(tokField, tok)
@@ -294,12 +329,26 @@ func (idx *SegmentIndex) evalRef(expr Expr) (*roaring.Bitmap, bool, bool) {
 			if bm == nil || bm.IsEmpty() {
 				return nil, true, false
 			}
+			if len(tokens) == 1 {
+				return bm, true, false
+			}
+			highest = max(highest, bm.Maximum())
 			bms = append(bms, bm)
 		}
+		candidates := bms[:0]
+		for _, bm := range bms {
+			if bm.GetCardinality() != uint64(highest)+1 {
+				candidates = append(candidates, bm)
+			}
+		}
+		if len(candidates) == 0 {
+			return bms[0], true, false
+		}
+		bms = candidates
 		if len(bms) == 1 {
 			return bms[0], true, false
 		}
-		res := roaring.FastAnd(bms...)
+		res := intersectPostings(bms)
 		if res.IsEmpty() {
 			return nil, true, false
 		}
@@ -309,7 +358,7 @@ func (idx *SegmentIndex) evalRef(expr Expr) (*roaring.Bitmap, bool, bool) {
 		if len(expr.Children) == 0 {
 			return idx.allRows(), true, true
 		}
-		var bms []*roaring.Bitmap
+		bms := make([]*roaring.Bitmap, 0, 4)
 		allExact := true
 		for _, child := range expr.Children {
 			bm, exact, _ := idx.evalRef(child)
@@ -331,7 +380,7 @@ func (idx *SegmentIndex) evalRef(expr Expr) (*roaring.Bitmap, bool, bool) {
 		if len(bms) == 1 {
 			return bms[0], allExact, false
 		}
-		res := roaring.FastAnd(bms...)
+		res := intersectPostings(bms)
 		if res.IsEmpty() {
 			return nil, true, false
 		}
@@ -341,7 +390,7 @@ func (idx *SegmentIndex) evalRef(expr Expr) (*roaring.Bitmap, bool, bool) {
 		if len(expr.Children) == 0 {
 			return nil, true, false
 		}
-		var bms []*roaring.Bitmap
+		bms := make([]*roaring.Bitmap, 0, 4)
 		for _, child := range expr.Children {
 			bm, exact, _ := idx.evalRef(child)
 			if !exact {
@@ -410,24 +459,7 @@ func MatchSpan(s *model.Span, expr Expr) bool {
 		default:
 			return false
 		}
-		need := Tokenize(expr.Value)
-		if len(need) == 0 {
-			return true
-		}
-		have := Tokenize(target)
-		for _, tok := range need {
-			found := false
-			for _, h := range have {
-				if h == tok {
-					found = true
-					break
-				}
-			}
-			if !found {
-				return false
-			}
-		}
-		return true
+		return ContainsText(target, expr.Value)
 
 	case ExprAnd:
 		for _, c := range expr.Children {
@@ -482,24 +514,7 @@ func MatchLog(l *model.LogRecord, expr Expr) bool {
 		if NormalizeTerm(expr.Field) != "body" {
 			return false
 		}
-		need := Tokenize(expr.Value)
-		if len(need) == 0 {
-			return true
-		}
-		have := Tokenize(l.Body)
-		for _, tok := range need {
-			found := false
-			for _, h := range have {
-				if h == tok {
-					found = true
-					break
-				}
-			}
-			if !found {
-				return false
-			}
-		}
-		return true
+		return ContainsText(l.Body, expr.Value)
 
 	case ExprAnd:
 		for _, c := range expr.Children {
