@@ -153,79 +153,80 @@ func MatchSpan(s *model.Span, node FilterNode) bool {
 	}
 }
 
-func matchCompare(s *model.Span, c *CompareExpr) bool {
-	f := index.NormalizeTerm(c.Field)
-
-	if f == "duration" {
-		durNs := float64(s.DurationNanos())
-		var targetNs float64
-		switch c.Value.Kind {
-		case ValDuration:
-			targetNs = float64(c.Value.Duration.Nanoseconds())
-		case ValNumber:
-			targetNs = c.Value.Num
-		default:
-			return false
-		}
-		return compareFloat(durNs, targetNs, c.Op)
-	}
-
-	if c.Op == OpGt || c.Op == OpGte || c.Op == OpLt || c.Op == OpLte {
-		if c.Value.Kind != ValNumber {
-			return false
-		}
-		val, ok := spanNumericField(s, f)
-		if !ok {
-			return false
-		}
-		return compareFloat(val, c.Value.Num, c.Op)
-	}
-
-	if c.Op == OpContains {
-		var target string
-		switch f {
-		case "name":
-			target = s.Name
-		case "status_msg":
-			target = s.StatusMsg
-		case "service", "service.name":
-			target = s.ServiceName
-		default:
-			v, ok := spanStringField(s, f)
-			if !ok {
-				return false
+func prepareFilter(node FilterNode) func(*model.Span) bool {
+	switch n := node.(type) {
+	case *CompareExpr:
+		f := index.NormalizeTerm(n.Field)
+		if n.Op == OpContains && f != "duration" {
+			need := index.Tokenize(n.Value.Str)
+			return func(s *model.Span) bool {
+				v, ok := spanStringField(s, f)
+				return ok && index.ContainsTokens(v, need)
 			}
-			target = v
 		}
-		need := index.Tokenize(valueAsString(c.Value))
-		if len(need) == 0 {
-			return true
-		}
-		have := index.Tokenize(target)
-		for _, tok := range need {
-			found := false
-			for _, h := range have {
-				if h == tok {
-					found = true
-					break
+		if n.Op == OpEq || n.Op == OpNeq {
+			equal := n.Op == OpEq
+			switch f {
+			case "trace_id", "traceid":
+				id, err := model.ParseTraceID(strings.TrimSpace(n.Value.Str))
+				return func(s *model.Span) bool { return (err == nil && s.TraceID == id) == equal }
+			case "span_id", "spanid", "parent_span_id", "parentspanid":
+				parent := f == "parent_span_id" || f == "parentspanid"
+				id, err := model.ParseSpanID(strings.TrimSpace(n.Value.Str))
+				return func(s *model.Span) bool {
+					got := s.SpanID
+					if parent {
+						got = s.ParentSpanID
+					}
+					return (err == nil && got == id) == equal
 				}
 			}
-			if !found {
-				return false
+			if f != "duration" {
+				want := index.NormalizeTerm(n.Value.Str)
+				return func(s *model.Span) bool { return spanStringEquals(s, f, want) == equal }
 			}
 		}
-		return true
+		return func(s *model.Span) bool { return matchNumber(s, n, f) }
+	case *BinaryExpr:
+		left, right := prepareFilter(n.Left), prepareFilter(n.Right)
+		switch n.Kind {
+		case FilterAnd:
+			return func(s *model.Span) bool { return left(s) && right(s) }
+		case FilterOr:
+			return func(s *model.Span) bool { return left(s) || right(s) }
+		}
+	case *NotExpr:
+		child := prepareFilter(n.Child)
+		return func(s *model.Span) bool { return !child(s) }
 	}
+	return func(*model.Span) bool { return node == nil }
+}
 
-	want := index.NormalizeTerm(valueAsString(c.Value))
-	matched := spanStringEquals(s, f, want)
-	if c.Op == OpEq {
-		return matched
+func matchCompare(s *model.Span, c *CompareExpr) bool {
+	f := index.NormalizeTerm(c.Field)
+	if f == "duration" {
+		return matchNumber(s, c, f)
 	}
-	if c.Op == OpNeq {
-		return !matched
+	switch c.Op {
+	case OpContains:
+		v, ok := spanStringField(s, f)
+		return ok && index.ContainsText(v, c.Value.Str)
+	case OpEq, OpNeq:
+		return spanStringEquals(s, f, index.NormalizeTerm(c.Value.Str)) == (c.Op == OpEq)
+	default:
+		return matchNumber(s, c, f)
 	}
-	return false
+}
+
+func matchNumber(s *model.Span, c *CompareExpr, f string) bool {
+	if f == "duration" && c.Value.Kind == ValDuration {
+		return compareFloat(float64(s.DurationNanos()), float64(c.Value.Duration.Nanoseconds()), c.Op)
+	}
+	if c.Value.Kind != ValNumber {
+		return false
+	}
+	v, ok := spanNumericField(s, f)
+	return ok && compareFloat(v, c.Value.Num, c.Op)
 }
 
 func compareFloat(a, b float64, op CompareOp) bool {
@@ -245,6 +246,16 @@ func compareFloat(a, b float64, op CompareOp) bool {
 	default:
 		return false
 	}
+}
+
+func attributeKeyMatches(raw, key string) bool {
+	if raw == key {
+		return true
+	}
+	if len(raw) > 0 && raw[0] >= 'a' && raw[0] <= 'z' && (len(key) == 0 || raw[0] != key[0]) {
+		return false
+	}
+	return index.NormalizeTerm(raw) == key
 }
 
 func spanStringEquals(s *model.Span, field, wantNorm string) bool {
@@ -268,7 +279,7 @@ func spanStringEquals(s *model.Span, field, wantNorm string) bool {
 	default:
 		key := strings.TrimPrefix(field, "attr.")
 		for i := range s.Attributes {
-			if index.NormalizeTerm(s.Attributes[i].Key) == key && index.NormalizeTerm(index.AttrValueString(s.Attributes[i])) == wantNorm {
+			if attributeKeyMatches(s.Attributes[i].Key, key) && index.NormalizeTerm(index.AttrValueString(s.Attributes[i])) == wantNorm {
 				return true
 			}
 		}
@@ -297,7 +308,7 @@ func spanStringField(s *model.Span, field string) (string, bool) {
 	default:
 		key := strings.TrimPrefix(field, "attr.")
 		for i := range s.Attributes {
-			if index.NormalizeTerm(s.Attributes[i].Key) == key {
+			if attributeKeyMatches(s.Attributes[i].Key, key) {
 				return index.AttrValueString(s.Attributes[i]), true
 			}
 		}
@@ -311,7 +322,7 @@ func spanNumericField(s *model.Span, field string) (float64, bool) {
 	}
 	key := strings.TrimPrefix(field, "attr.")
 	for i := range s.Attributes {
-		if index.NormalizeTerm(s.Attributes[i].Key) != key {
+		if !attributeKeyMatches(s.Attributes[i].Key, key) {
 			continue
 		}
 		switch s.Attributes[i].Type {

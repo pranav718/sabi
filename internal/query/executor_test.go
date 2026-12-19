@@ -1,0 +1,267 @@
+package query
+
+import (
+	"cmp"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"slices"
+	"testing"
+
+	"github.com/pranav718/sabi/internal/index"
+	"github.com/pranav718/sabi/internal/model"
+)
+
+func TestPercentileMatchesSort(t *testing.T) {
+	rng := rand.New(rand.NewPCG(13, 17))
+	for _, size := range []int{1, 2, 31, 32, 33, 100, 101, 4096} {
+		vals := make([]float64, size)
+		for _, pattern := range []string{"random", "ties", "constant", "increasing", "decreasing", "signed-zero", "special"} {
+			for i := range vals {
+				switch pattern {
+				case "random":
+					vals[i] = rng.NormFloat64()
+				case "ties":
+					vals[i] = float64(rng.IntN(7))
+				case "constant":
+					vals[i] = 7
+				case "increasing":
+					vals[i] = float64(i)
+				case "decreasing":
+					vals[i] = float64(-i)
+				case "signed-zero":
+					vals[i] = math.Copysign(0, float64(i%3-1))
+				case "special":
+					vals[i] = []float64{math.NaN(), math.Inf(1), math.Inf(-1), 0, math.Copysign(0, -1)}[i%5]
+				}
+			}
+			original := slices.Clone(vals)
+			sorted := slices.Clone(vals)
+			slices.Sort(sorted)
+			for _, p := range []float64{-1, 0, 1, 25, 50, 73.25, 90, 95, 99, 100, 101} {
+				rank := min(max(p, 0), 100) / 100 * float64(size-1)
+				lo, hi := int(math.Floor(rank)), int(math.Ceil(rank))
+				want := sorted[lo]
+				if lo != hi {
+					frac := rank - float64(lo)
+					want = sorted[lo]*(1-frac) + sorted[hi]*frac
+				}
+				got := Percentile(vals, p)
+				if math.Float64bits(got) != math.Float64bits(want) && !(math.IsNaN(got) && math.IsNaN(want)) {
+					t.Fatalf("%s n=%d p=%v got %v, want %v", pattern, size, p, got, want)
+				}
+			}
+			for i := range vals {
+				if math.Float64bits(vals[i]) != math.Float64bits(original[i]) {
+					t.Fatalf("Percentile changed input at %d", i)
+				}
+			}
+		}
+	}
+}
+
+func TestAggregateSparseValues(t *testing.T) {
+	spans := queryTestStore{
+		{ServiceName: "a", Attributes: []model.Attribute{model.IntAttr("size", -9)}},
+		{ServiceName: "a", Attributes: []model.Attribute{model.StringAttr("SIZE", "-3")}},
+		{ServiceName: "a", Attributes: []model.Attribute{model.StringAttr("size", "invalid")}},
+		{ServiceName: "a"},
+		{ServiceName: "b", Attributes: []model.Attribute{model.BoolAttr("size", true)}},
+	}
+	for _, tc := range []struct {
+		fn   string
+		want float64
+	}{
+		{"sum", -12}, {"avg", -6}, {"min", -9}, {"max", -3}, {"p50", -6},
+	} {
+		q := "| " + tc.fn + "(attr.size) by service"
+		got, err := NewExecutor(spans).Execute(q, ExecOptions{})
+		want := []GroupResult{{Group: "b", Count: 1}, {Group: "a", Count: 4, Value: tc.want}}
+		if err != nil || got.Matched != len(spans) || !slices.Equal(got.Groups, want) {
+			t.Fatalf("%s got %+v, %v, want %+v", q, got, err, want)
+		}
+	}
+	for _, q := range []string{"| count()", "| avg(size)", "| p99(duration) by service"} {
+		got, err := NewExecutor(queryTestStore(nil)).Execute(q, ExecOptions{})
+		if err != nil || got.Groups == nil || len(got.Groups) != 0 || got.Matched != 0 {
+			t.Fatalf("%s on empty store got %+v, %v", q, got, err)
+		}
+	}
+}
+
+func TestAggregateIDTiesAndLimit(t *testing.T) {
+	spans := queryTestStore{
+		{TraceID: model.TraceID{2}, SpanID: model.SpanID{4}, ParentSpanID: model.SpanID{6}},
+		{TraceID: model.TraceID{1}, SpanID: model.SpanID{3}, ParentSpanID: model.SpanID{5}},
+	}
+	for field, key := range map[string]string{
+		"trace_id": spans[1].TraceID.String(), "traceid": spans[1].TraceID.String(),
+		"span_id": spans[1].SpanID.String(), "spanid": spans[1].SpanID.String(),
+		"parent_span_id": spans[1].ParentSpanID.String(), "parentspanid": spans[1].ParentSpanID.String(),
+	} {
+		q := "| count() by " + field + " | limit 1"
+		exec := NewExecutor(spans)
+		got, err := exec.Execute(q, ExecOptions{MaxGroups: 2})
+		want := []GroupResult{{Group: key, Count: 1, Value: 1}}
+		if err != nil || got.Matched != 2 || !slices.Equal(got.Groups, want) {
+			t.Fatalf("%s got %+v, %v, want %+v", q, got, err, want)
+		}
+		if got, err := exec.Execute(q, ExecOptions{MaxGroups: 1}); got != nil || !errors.Is(err, ErrGroupLimitExceeded) {
+			t.Fatalf("%s got %+v, %v, want group limit error", q, got, err)
+		}
+	}
+}
+
+func TestAggregateNonFiniteOrder(t *testing.T) {
+	spans := queryTestStore{}
+	for _, v := range []struct {
+		name  string
+		value float64
+	}{{"z", math.NaN()}, {"b", 3}, {"a", 3}, {"n", math.NaN()}, {"c", math.Inf(-1)}} {
+		spans = append(spans, model.Span{ServiceName: v.name, Attributes: []model.Attribute{model.FloatAttr("size", v.value)}})
+	}
+	got, err := NewExecutor(spans).Execute("| sum(size) by service", ExecOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, g := range got.Groups {
+		names = append(names, g.Group)
+	}
+	if !slices.Equal(names, []string{"a", "b", "c", "n", "z"}) {
+		t.Fatal(names)
+	}
+}
+
+func TestAttributeOrder(t *testing.T) {
+	s := model.Span{Attributes: []model.Attribute{model.StringAttr(" Route ", "first"), model.StringAttr("route", "second"), model.IntAttr("SIZE", 4), model.IntAttr("size", 9)}}
+	if got, ok := spanStringField(&s, "attr.route"); !ok || got != "first" {
+		t.Fatal(got)
+	}
+	if got, ok := spanNumericField(&s, "size"); !ok || got != 4 {
+		t.Fatal(got)
+	}
+	if !spanStringEquals(&s, "route", "second") {
+		t.Fatal("equality must check all values")
+	}
+}
+
+func FuzzAttributeKeyMatches(f *testing.F) {
+	for _, pair := range [][2]string{{" Route ", "route"}, {"response.size", "route"}, {"ΔELTA", "δelta"}, {"", ""}, {"a", ""}, {"a\xff", "a"}} {
+		f.Add(pair[0], pair[1])
+	}
+	f.Fuzz(func(t *testing.T, raw, requested string) {
+		key := index.NormalizeTerm(requested)
+		if attributeKeyMatches(raw, key) != (index.NormalizeTerm(raw) == key) {
+			t.Fatalf("raw=%q key=%q", raw, key)
+		}
+	})
+}
+
+func TestGroupedCountMatchesFullSort(t *testing.T) {
+	rng := rand.New(rand.NewPCG(11, 67))
+	spans := make(queryTestStore, 8192)
+	for i := range spans {
+		s := &spans[i]
+		s.ServiceName = fmt.Sprintf("svc-%d", rng.IntN(173))
+		binary.BigEndian.PutUint64(s.TraceID[:8], uint64(rng.IntN(1200)))
+		binary.BigEndian.PutUint64(s.SpanID[:], uint64(rng.IntN(850)))
+		binary.BigEndian.PutUint64(s.ParentSpanID[:], uint64(rng.IntN(600)))
+	}
+	for _, field := range []string{"service", "trace_id", "span_id", "parent_span_id"} {
+		counts := map[string]int{}
+		for i := range spans {
+			key, _ := spanStringField(&spans[i], field)
+			counts[key]++
+		}
+		var want []GroupResult
+		for k, v := range counts {
+			want = append(want, GroupResult{Group: k, Count: v, Value: float64(v)})
+		}
+		slices.SortFunc(want, func(a, b GroupResult) int {
+			if a.Count != b.Count {
+				return b.Count - a.Count
+			}
+			return cmp.Compare(a.Group, b.Group)
+		})
+		for _, limit := range []int{0, 1, 3, 10, 63, 64, 65, len(want) / 2, len(want) - 1, len(want), len(want) + 1} {
+			q := "| count() by " + field
+			n := len(want)
+			if limit > 0 {
+				q += fmt.Sprintf(" | limit %d", limit)
+				n = min(limit, n)
+			}
+			got, err := NewExecutor(spans).Execute(q, ExecOptions{MaxGroups: len(want)})
+			if err != nil || got.Matched != len(spans) || !slices.Equal(got.Groups, want[:n]) {
+				t.Fatalf("%s differs from reference, err=%v", q, err)
+			}
+			if _, err := NewExecutor(spans).Execute(q, ExecOptions{MaxGroups: len(want) - 1}); err != ErrGroupLimitExceeded {
+				t.Fatalf("%s lost group cap: %v", q, err)
+			}
+		}
+	}
+}
+
+func TestPreparedFilterParity(t *testing.T) {
+	spans := benchmarkSpans()[:150]
+	for _, q := range []string{
+		`duration>30ms`, `duration=25`, `response.size<=20000`, `service="Checkout"`, `name~"GET cart"`,
+		`route~"cart"`, `route~"!!!"`, `missing~"!!!"`, `status_msg~"timeout"`, `status=error`,
+		`span_id!="not-an-id"`, `span_id="000000000000000A"`, `parent_span_id=0000000000000000`,
+		`trace_id="00000000000000000000000000000001"`, `traceid!="00000000000000000000000000000002"`,
+		`(service=auth OR duration>10ms) NOT route~"cart"`,
+	} {
+		tree, err := Parse(q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pred := prepareFilter(tree.Filter)
+		for i := range spans {
+			if pred(&spans[i]) != MatchSpan(&spans[i], tree.Filter) {
+				t.Fatalf("query %s span %d", q, i)
+			}
+		}
+	}
+}
+
+func TestPostFilterLimitsAndTotals(t *testing.T) {
+	data := benchmarkSpans()
+	exec := NewExecutor(batchStore{data})
+	var want []model.Span
+	for i := range data {
+		if data[i].DurationNanos() >= 20000000 {
+			want = append(want, data[i])
+		}
+	}
+	for _, q := range []string{"duration>=20ms | limit 3", "duration>=20ms | count()", "duration>=20ms | count() by service | limit 1"} {
+		got, err := exec.Execute(q, ExecOptions{})
+		if err != nil || got.Matched != len(want) {
+			t.Fatalf("%s: matched %v err %v", q, got, err)
+		}
+		switch q {
+		case "duration>=20ms | limit 3":
+			if len(got.Spans) != 3 || cap(got.Spans) >= len(data) {
+				t.Fatalf("len %d cap %d", len(got.Spans), cap(got.Spans))
+			}
+			for i := range got.Spans {
+				if got.Spans[i].SpanID != want[i].SpanID {
+					t.Fatal("lost input order")
+				}
+			}
+		case "duration>=20ms | count()":
+			if len(got.Groups) != 1 || got.Groups[0].Count != len(want) {
+				t.Fatal(got.Groups)
+			}
+		default:
+			counts := map[string]int{}
+			for _, s := range want {
+				counts[s.ServiceName]++
+			}
+			if len(got.Groups) != 1 || got.Groups[0].Count != counts[got.Groups[0].Group] {
+				t.Fatal(got.Groups)
+			}
+		}
+	}
+}
