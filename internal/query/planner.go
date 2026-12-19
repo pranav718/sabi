@@ -64,12 +64,24 @@ func buildIndexExpr(node FilterNode) (*index.Expr, bool) {
 		if f == "duration" || f == "trace_id" || f == "traceid" || f == "span_id" || f == "spanid" || f == "parent_span_id" || f == "parentspanid" {
 			return nil, false
 		}
+		if f == "status_msg" {
+			switch n.Op {
+			case OpEq:
+				e := index.Contains(f, valueAsString(n.Value))
+				return &e, false
+			case OpNeq:
+				return nil, false
+			}
+		}
+		if f == "severity" {
+			f = "attr.severity"
+		}
 		switch n.Op {
 		case OpEq:
-			e := index.Eq(n.Field, valueAsString(n.Value))
+			e := index.Eq(f, valueAsString(n.Value))
 			return &e, true
 		case OpNeq:
-			e := index.NotExpr(index.Eq(n.Field, valueAsString(n.Value)))
+			e := index.NotExpr(index.Eq(f, valueAsString(n.Value)))
 			return &e, true
 		case OpContains:
 			if f == "name" || f == "status_msg" {
