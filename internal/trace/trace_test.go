@@ -260,3 +260,93 @@ func TestDiffGolden(t *testing.T) {
 		t.Fatalf("golden mismatch:\n--- got ---\n%s--- want ---\n%s", got, string(wantBytes))
 	}
 }
+
+func TestBuildTreeOrderAndCycleBreak(t *testing.T) {
+	tid := model.TraceID{1}
+	spans := []model.Span{
+		makeTestSpan(tid, 4, 2, "db", "second", 1, 1, model.StatusOk),
+		makeTestSpan(tid, 2, 0, "svc", "duplicate", 5, 1, model.StatusOk),
+		makeTestSpan(tid, 3, 2, "db", "first", 1, 1, model.StatusOk),
+		makeTestSpan(tid, 2, 1, "svc", "parent", 2, 10, model.StatusOk),
+		makeTestSpan(tid, 1, 2, "svc", "root", 3, 10, model.StatusOk),
+	}
+
+	tree := BuildTree(spans)
+	if tree.CycleCount != 1 || tree.SkewCount != 3 || len(tree.Roots) != 2 {
+		t.Fatalf("unexpected tree: %+v", tree)
+	}
+	root, duplicate := tree.Roots[0], tree.Roots[1]
+	if root.Span.Name != "root" || !root.CycleBroken || len(root.Children) != 1 || duplicate.Span.Name != "duplicate" {
+		t.Fatalf("unexpected roots: %+v, %+v", root, duplicate)
+	}
+	parent := root.Children[0]
+	if parent.Span.Name != "parent" || len(parent.Children) != 2 || parent.Children[0].Span.Name != "first" || parent.Children[1].Span.Name != "second" {
+		t.Fatalf("unexpected parent or sibling order: %+v", parent)
+	}
+	for _, child := range parent.Children {
+		if child.Depth != 2 || child.DisplayStart != root.DisplayStart || !child.ClockSkewAdjusted {
+			t.Fatalf("unexpected child: %+v", child)
+		}
+	}
+	root.Children = append(root.Children, duplicate)
+	if parent.Children[0].Span.Name != "first" || tree.Roots[0] != root {
+		t.Fatal("appending a child overwrote another sibling list")
+	}
+}
+
+func TestDiffGroupedChildren(t *testing.T) {
+	tid := model.TraceID{1}
+	base := BuildTree([]model.Span{
+		makeTestSpan(tid, 1, 0, "svc", "fetch", 0, 10, model.StatusOk),
+		makeTestSpan(tid, 2, 0, "svc", "fetch", 1, 20, model.StatusError),
+		makeTestSpan(tid, 3, 1, "cache", "get", 2, 1, model.StatusOk),
+		makeTestSpan(tid, 4, 2, "db", "get", 3, 4, model.StatusOk),
+	})
+	target := BuildTree([]model.Span{
+		makeTestSpan(tid, 1, 0, "svc", "fetch", 0, 15, model.StatusOk),
+		makeTestSpan(tid, 2, 1, "api", "get", 1, 1, model.StatusOk),
+		makeTestSpan(tid, 3, 1, "db", "get", 2, 4, model.StatusError),
+	})
+	backing := []*SpanNode{base.Roots[0].Children[0], nil}
+	base.Roots[0].Children = backing[:1]
+
+	diff := DiffTrees(base, target)
+	if backing[1] != nil {
+		t.Fatal("grouping wrote into the input tree's child slice")
+	}
+	if len(diff.Roots) != 1 || diff.RemovedCount != 1 || diff.AddedCount != 1 {
+		t.Fatalf("unexpected summary: %+v", diff)
+	}
+	root := diff.Roots[0]
+	if root.BaseCount != 2 || root.BaseErrors != 1 || root.BaseAvgNs != int64(15*time.Millisecond) || root.Kind != DiffImprovement {
+		t.Fatalf("unexpected aggregate: %+v", root)
+	}
+	children := root.Children
+	if len(children) != 3 || children[0].Kind != DiffRemoved || children[1].Kind != DiffErrorSpike || children[2].Kind != DiffAdded {
+		t.Fatalf("unexpected grouped children:\n%s", FormatDiff(diff))
+	}
+}
+
+func TestDiffManySiblingGroups(t *testing.T) {
+	names := []string{"a", "b", "c", "d", "e", "f", "g", "h", "i", "j"}
+	base, target := &TraceTree{}, &TraceTree{}
+	for _, name := range names {
+		node := &SpanNode{Span: model.Span{ServiceName: "db", Name: name}}
+		base.Roots = append(base.Roots, node)
+		target.Roots = append([]*SpanNode{node}, target.Roots...)
+	}
+	target.Roots = append(target.Roots, base.Roots[0], base.Roots[4], base.Roots[9])
+	diff := DiffTrees(base, target)
+	if len(diff.Roots) != len(names) {
+		t.Fatalf("got %d groups, want %d", len(diff.Roots), len(names))
+	}
+	for i, name := range names {
+		want := 1
+		if i == 0 || i == 4 || i == 9 {
+			want++
+		}
+		if n := diff.Roots[i]; n.Name != name || n.BaseCount != 1 || n.TargetCount != want {
+			t.Fatalf("unexpected group %d: %+v", i, n)
+		}
+	}
+}

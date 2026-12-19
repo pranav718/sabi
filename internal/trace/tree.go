@@ -2,7 +2,8 @@ package trace
 
 import (
 	"bytes"
-	"sort"
+	"cmp"
+	"slices"
 
 	"github.com/pranav718/sabi/internal/model"
 )
@@ -43,32 +44,39 @@ func BuildTree(spans []model.Span) *TraceTree {
 		return tree
 	}
 
-	nodes := make([]*SpanNode, len(spans))
+	order := make([]int, len(spans))
 	for i := range spans {
-		nodes[i] = &SpanNode{Span: spans[i]}
+		order[i] = i
 		if tree.TraceID.IsZero() && !spans[i].TraceID.IsZero() {
 			tree.TraceID = spans[i].TraceID
 		}
 	}
-
-	sort.Slice(nodes, func(i, j int) bool {
-		if nodes[i].Span.StartTime != nodes[j].Span.StartTime {
-			return nodes[i].Span.StartTime < nodes[j].Span.StartTime
+	slices.SortFunc(order, func(i, j int) int {
+		if c := cmp.Compare(spans[i].StartTime, spans[j].StartTime); c != 0 {
+			return c
 		}
-		return bytes.Compare(nodes[i].Span.SpanID[:], nodes[j].Span.SpanID[:]) < 0
+		return bytes.Compare(spans[i].SpanID[:], spans[j].SpanID[:])
 	})
 
-	byID := make(map[model.SpanID]*SpanNode, len(nodes))
-	for _, n := range nodes {
-		if !n.Span.SpanID.IsZero() {
-			if _, exists := byID[n.Span.SpanID]; !exists {
-				byID[n.Span.SpanID] = n
+	nodes := make([]SpanNode, len(spans))
+	byID := make(map[model.SpanID]int, len(nodes))
+	for i, index := range order {
+		nodes[i].Span = spans[index]
+		id := spans[index].SpanID
+		if !id.IsZero() {
+			if _, exists := byID[id]; !exists {
+				byID[id] = i
 			}
 		}
 	}
 
-	parentOf := make(map[*SpanNode]*SpanNode, len(nodes))
-	for _, n := range nodes {
+	type link struct {
+		parent, walkID, childCount int
+	}
+	links := make([]link, len(nodes))
+	for i := range nodes {
+		n := &nodes[i]
+		links[i].parent = -1
 		pid := n.Span.ParentSpanID
 		if pid.IsZero() {
 			continue
@@ -84,43 +92,40 @@ func BuildTree(spans []model.Span) *TraceTree {
 			tree.OrphanCount++
 			continue
 		}
-		parentOf[n] = parent
+		links[i].parent = parent
+		links[parent].childCount++
 	}
 
-	state := make(map[*SpanNode]uint8, len(nodes))
-	for _, n := range nodes {
-		if state[n] != 0 {
-			continue
-		}
-		var path []*SpanNode
-		cur := n
-		for cur != nil && state[cur] == 0 {
-			state[cur] = 1
-			path = append(path, cur)
-			next := parentOf[cur]
-			if next != nil && state[next] == 1 {
-				delete(parentOf, cur)
-				cur.CycleBroken = true
+	for i := range nodes {
+		walkID := i + 1
+		for cur := i; cur >= 0 && links[cur].walkID == 0; cur = links[cur].parent {
+			links[cur].walkID = walkID
+			if parent := links[cur].parent; parent >= 0 && links[parent].walkID == walkID {
+				links[cur].parent = -1
+				links[parent].childCount--
+				nodes[cur].CycleBroken = true
 				tree.CycleCount++
 				break
 			}
-			cur = next
-		}
-		for _, p := range path {
-			state[p] = 2
 		}
 	}
 
-	for _, n := range nodes {
-		parent := parentOf[n]
-		if parent == nil {
-			tree.Roots = append(tree.Roots, n)
+	remaining := make([]*SpanNode, len(nodes))
+	for i, link := range links {
+		if count := link.childCount; count > 0 {
+			nodes[i].Children = remaining[:0:count]
+			remaining = remaining[count:]
+		}
+	}
+	tree.Roots = remaining[:0]
+	for i, link := range links {
+		parent := link.parent
+		if parent < 0 {
+			tree.Roots = append(tree.Roots, &nodes[i])
 		} else {
-			parent.Children = append(parent.Children, n)
+			nodes[parent].Children = append(nodes[parent].Children, &nodes[i])
 		}
 	}
-
-	sortNodes(tree.Roots)
 
 	hasTime := false
 	for _, root := range tree.Roots {
@@ -147,20 +152,6 @@ func BuildTree(spans []model.Span) *TraceTree {
 		tree.DurationNanos = tree.EndTime - tree.StartTime
 	}
 	return tree
-}
-
-func sortNodes(nodes []*SpanNode) {
-	sort.Slice(nodes, func(i, j int) bool {
-		if nodes[i].Span.StartTime != nodes[j].Span.StartTime {
-			return nodes[i].Span.StartTime < nodes[j].Span.StartTime
-		}
-		return bytes.Compare(nodes[i].Span.SpanID[:], nodes[j].Span.SpanID[:]) < 0
-	})
-	for _, n := range nodes {
-		if len(n.Children) > 0 {
-			sortNodes(n.Children)
-		}
-	}
 }
 
 func applyClockSkew(parent *SpanNode, tree *TraceTree) {

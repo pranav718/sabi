@@ -1,10 +1,11 @@
 package query
 
 import (
+	"bytes"
+	"cmp"
 	"errors"
 	"math"
 	"slices"
-	"sort"
 
 	"github.com/pranav718/sabi/internal/index"
 	"github.com/pranav718/sabi/internal/model"
@@ -80,20 +81,39 @@ func (e *Executor) ExecutePlan(plan *ExecutionPlan, opts ExecOptions) (*Result, 
 		}
 	}
 
-	if plan.NeedsPostFilter && plan.Query.Filter != nil {
-		filtered := spans[:0]
-		for i := range spans {
-			if MatchSpan(&spans[i], plan.Query.Filter) {
-				filtered = append(filtered, spans[i])
-			}
-		}
-		spans = filtered
+	agg := plan.Query.Agg
+	keep := len(spans)
+	countOnly := agg != nil && agg.Func == AggCount && index.NormalizeTerm(agg.GroupBy) == ""
+	if countOnly {
+		keep = 0
+	} else if agg == nil && plan.Query.Limit > 0 {
+		keep = min(keep, plan.Query.Limit)
 	}
-
 	matched := len(spans)
-	if plan.Query.Agg == nil {
-		if plan.Query.Limit > 0 && len(spans) > plan.Query.Limit {
-			spans = spans[:plan.Query.Limit]
+	if plan.NeedsPostFilter && plan.Query.Filter != nil {
+		match := prepareFilter(plan.Query.Filter)
+		matched = 0
+		for i := range spans {
+			if !match(&spans[i]) {
+				continue
+			}
+			if matched < keep && matched != i {
+				spans[matched] = spans[i]
+			}
+			matched++
+		}
+	}
+	if countOnly {
+		groups := []GroupResult{}
+		if matched != 0 {
+			groups = append(groups, GroupResult{Count: matched, Value: float64(matched)})
+		}
+		return &Result{Groups: groups, Matched: matched}, nil
+	}
+	spans = spans[:min(keep, matched)]
+	if agg == nil {
+		if len(spans) < cap(spans)/2 {
+			spans = slices.Clone(spans)
 		}
 		return &Result{
 			Spans:   spans,
@@ -101,7 +121,7 @@ func (e *Executor) ExecutePlan(plan *ExecutionPlan, opts ExecOptions) (*Result, 
 		}, nil
 	}
 
-	groups, err := computeAgg(spans, plan.Query.Agg, maxGroups)
+	groups, err := computeAgg(spans, agg, maxGroups, plan.Query.Limit)
 	if err != nil {
 		return nil, err
 	}
@@ -115,131 +135,238 @@ func (e *Executor) ExecutePlan(plan *ExecutionPlan, opts ExecOptions) (*Result, 
 }
 
 type aggBucket struct {
-	count int
-	vals  []float64
+	count   int
+	numeric int
+	value   float64
+	vals    []float64
 }
 
-func computeAgg(spans []model.Span, agg *AggStage, maxGroups int) ([]GroupResult, error) {
-	buckets := make(map[string]*aggBucket)
+func (b *aggBucket) add(s *model.Span, fn AggFunc, field string) {
+	b.count++
+	v, ok := spanNumericField(s, field)
+	if !ok {
+		return
+	}
+	b.numeric++
+	switch fn {
+	case AggSum, AggAvg:
+		b.value += v
+	case AggMin:
+		if b.numeric == 1 || v < b.value {
+			b.value = v
+		}
+	case AggMax:
+		if b.numeric == 1 || v > b.value {
+			b.value = v
+		}
+	case AggP50, AggP90, AggP95, AggP99:
+		b.vals = append(b.vals, v)
+	}
+}
+
+func (b *aggBucket) result(fn AggFunc, key string) GroupResult {
+	v := b.value
+	switch fn {
+	case AggAvg:
+		if b.numeric > 0 {
+			v /= float64(b.numeric)
+		}
+	case AggP50:
+		v = percentileInPlace(b.vals, 50)
+	case AggP90:
+		v = percentileInPlace(b.vals, 90)
+	case AggP95:
+		v = percentileInPlace(b.vals, 95)
+	case AggP99:
+		v = percentileInPlace(b.vals, 99)
+	}
+	return GroupResult{Group: key, Value: v, Count: b.count}
+}
+
+func computeAgg(spans []model.Span, agg *AggStage, maxGroups, limit int) ([]GroupResult, error) {
+	if len(spans) == 0 {
+		return []GroupResult{}, nil
+	}
+	if maxGroups < 1 {
+		return nil, ErrGroupLimitExceeded
+	}
 	normGroupBy := index.NormalizeTerm(agg.GroupBy)
 	normField := index.NormalizeTerm(agg.Field)
-
-	for i := range spans {
-		s := &spans[i]
-		key := ""
-		if normGroupBy != "" {
-			if v, ok := spanStringField(s, normGroupBy); ok {
-				key = v
-			}
+	switch normGroupBy {
+	case "":
+		var b aggBucket
+		if normField == "duration" && agg.Func >= AggP50 && agg.Func <= AggP99 {
+			b.vals = make([]float64, 0, len(spans))
 		}
+		for i := range spans {
+			b.add(&spans[i], agg.Func, normField)
+		}
+		return []GroupResult{b.result(agg.Func, "")}, nil
+	case "trace_id", "traceid":
+		return groupSpans(spans, agg.Func, normField, maxGroups, limit, func(s *model.Span) model.TraceID {
+			return s.TraceID
+		}, model.TraceID.String, func(a, b model.TraceID) int { return bytes.Compare(a[:], b[:]) })
+	case "span_id", "spanid":
+		return groupSpans(spans, agg.Func, normField, maxGroups, limit, func(s *model.Span) model.SpanID {
+			return s.SpanID
+		}, model.SpanID.String, func(a, b model.SpanID) int { return bytes.Compare(a[:], b[:]) })
+	case "parent_span_id", "parentspanid":
+		return groupSpans(spans, agg.Func, normField, maxGroups, limit, func(s *model.Span) model.SpanID {
+			return s.ParentSpanID
+		}, model.SpanID.String, func(a, b model.SpanID) int { return bytes.Compare(a[:], b[:]) })
+	default:
+		return groupSpans(spans, agg.Func, normField, maxGroups, limit, func(s *model.Span) string {
+			key, _ := spanStringField(s, normGroupBy)
+			return key
+		}, func(k string) string { return k }, cmp.Compare[string])
+	}
+}
 
-		b, ok := buckets[key]
-		if !ok {
+func groupSpans[K comparable](spans []model.Span, fn AggFunc, field string, maxGroups, limit int, keyFor func(*model.Span) K, format func(K) string, compare func(K, K) int) ([]GroupResult, error) {
+	if fn == AggCount {
+		return groupCounts(spans, maxGroups, limit, keyFor, format, compare)
+	}
+	buckets := make(map[K]*aggBucket)
+	for i := range spans {
+		key := keyFor(&spans[i])
+		b := buckets[key]
+		if b == nil {
 			if len(buckets) >= maxGroups {
 				return nil, ErrGroupLimitExceeded
 			}
 			b = &aggBucket{}
 			buckets[key] = b
 		}
-		b.count++
-
-		if agg.Func != AggCount {
-			if v, ok := spanNumericField(s, normField); ok {
-				b.vals = append(b.vals, v)
-			}
-		}
+		b.add(&spans[i], fn, field)
 	}
-
 	out := make([]GroupResult, 0, len(buckets))
 	for k, b := range buckets {
-		out = append(out, GroupResult{
-			Group: k,
-			Value: evalBucket(agg.Func, b),
-			Count: b.count,
-		})
+		out = append(out, b.result(fn, format(k)))
 	}
 
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Value != out[j].Value {
-			return out[i].Value > out[j].Value
-		}
-		return out[i].Group < out[j].Group
-	})
+	sortGroups(out)
 	return out, nil
 }
 
-func evalBucket(fn AggFunc, b *aggBucket) float64 {
-	if fn == AggCount {
-		return float64(b.count)
-	}
-	if len(b.vals) == 0 {
-		return 0
-	}
-	switch fn {
-	case AggSum:
-		var sum float64
-		for _, v := range b.vals {
-			sum += v
+func groupCounts[K comparable](spans []model.Span, maxGroups, limit int, keyFor func(*model.Span) K, format func(K) string, compare func(K, K) int) ([]GroupResult, error) {
+	counts := make(map[K]int)
+	for i := range spans {
+		counts[keyFor(&spans[i])]++
+		if len(counts) > maxGroups {
+			return nil, ErrGroupLimitExceeded
 		}
-		return sum
-	case AggAvg:
-		var sum float64
-		for _, v := range b.vals {
-			sum += v
+	}
+	if limit > 0 && limit <= 64 && limit < len(counts)/2 {
+		type entry struct {
+			key K
+			n   int
 		}
-		return sum / float64(len(b.vals))
-	case AggMin:
-		m := b.vals[0]
-		for _, v := range b.vals[1:] {
-			if v < m {
-				m = v
+		order := func(a, b entry) int {
+			if a.n != b.n {
+				return cmp.Compare(b.n, a.n)
 			}
+			return compare(a.key, b.key)
 		}
-		return m
-	case AggMax:
-		m := b.vals[0]
-		for _, v := range b.vals[1:] {
-			if v > m {
-				m = v
+		top := make([]entry, 0, limit)
+		for k, n := range counts {
+			e := entry{k, n}
+			if len(top) == limit && order(e, top[limit-1]) >= 0 {
+				continue
 			}
+			pos, _ := slices.BinarySearchFunc(top, e, order)
+			if len(top) < limit {
+				top = append(top, entry{})
+			}
+			copy(top[pos+1:], top[pos:])
+			top[pos] = e
 		}
-		return m
-	case AggP50:
-		return Percentile(b.vals, 50)
-	case AggP90:
-		return Percentile(b.vals, 90)
-	case AggP95:
-		return Percentile(b.vals, 95)
-	case AggP99:
-		return Percentile(b.vals, 99)
-	default:
-		return 0
+		out := make([]GroupResult, len(top))
+		for i, e := range top {
+			out[i] = GroupResult{Group: format(e.key), Count: e.n, Value: float64(e.n)}
+		}
+		return out, nil
 	}
+	out := make([]GroupResult, 0, len(counts))
+	for k, n := range counts {
+		out = append(out, GroupResult{Group: format(k), Count: n, Value: float64(n)})
+	}
+	sortGroups(out)
+	return out, nil
+}
+
+func sortGroups(out []GroupResult) {
+	slices.SortFunc(out, func(a, b GroupResult) int {
+		if order := cmp.Compare(b.Value, a.Value); order != 0 {
+			return order
+		}
+		return cmp.Compare(a.Group, b.Group)
+	})
 }
 
 func Percentile(vals []float64, p float64) float64 {
+	return percentileInPlace(slices.Clone(vals), p)
+}
+
+func percentileInPlace(vals []float64, p float64) float64 {
 	if len(vals) == 0 {
 		return 0
 	}
-	if p <= 0 {
-		p = 0
+	if len(vals) == 1 {
+		return vals[0]
 	}
-	if p >= 100 {
-		p = 100
-	}
-	sorted := slices.Clone(vals)
-	slices.Sort(sorted)
-	if len(sorted) == 1 {
-		return sorted[0]
-	}
-	rank := (p / 100.0) * float64(len(sorted)-1)
+	p = min(max(p, 0), 100)
+	rank := (p / 100.0) * float64(len(vals)-1)
 	lo := int(math.Floor(rank))
 	hi := int(math.Ceil(rank))
+	var upper float64
+	if len(vals) <= 32 || slices.ContainsFunc(vals, func(v float64) bool {
+		return math.IsNaN(v) || v == 0 && math.Signbit(v)
+	}) {
+		slices.Sort(vals)
+		upper = vals[hi]
+	} else {
+		selectRank(vals, lo)
+		if hi != lo {
+			upper = slices.Min(vals[hi:])
+		}
+	}
 	if lo == hi {
-		return sorted[lo]
+		return vals[lo]
 	}
 	frac := rank - float64(lo)
-	return sorted[lo]*(1-frac) + sorted[hi]*frac
+	return vals[lo]*(1-frac) + upper*frac
+}
+
+func selectRank(vals []float64, k int) {
+	budget := 4 * len(vals)
+	for len(vals) > 32 && budget >= len(vals) {
+		budget -= len(vals)
+		pivot := vals[len(vals)/2]
+		left, right := 0, len(vals)
+		for i := 0; i < right; {
+			switch {
+			case vals[i] < pivot:
+				vals[left], vals[i] = vals[i], vals[left]
+				left++
+				i++
+			case vals[i] > pivot:
+				right--
+				vals[right], vals[i] = vals[i], vals[right]
+			default:
+				i++
+			}
+		}
+		switch {
+		case k < left:
+			vals = vals[:left]
+		case k >= right:
+			vals = vals[right:]
+			k -= right
+		default:
+			return
+		}
+	}
+	slices.Sort(vals)
 }
 
 func filterTime(spans []model.Span, minTime, maxTime int64) []model.Span {

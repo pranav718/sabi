@@ -2,6 +2,8 @@ package trace
 
 import (
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/pranav718/sabi/internal/model"
@@ -102,80 +104,85 @@ type spanKey struct {
 	name    string
 }
 
-type spanGroup struct {
-	key      spanKey
-	nodes    []*SpanNode
+type spanStats struct {
+	count    int
 	totalNs  int64
 	errors   int
 	children []*SpanNode
 }
 
-func groupSiblings(nodes []*SpanNode) ([]spanKey, map[spanKey]*spanGroup) {
-	order := make([]spanKey, 0, len(nodes))
-	groups := make(map[spanKey]*spanGroup, len(nodes))
-
-	for _, n := range nodes {
-		k := spanKey{service: n.Span.ServiceName, name: n.Span.Name}
-		g, ok := groups[k]
-		if !ok {
-			g = &spanGroup{key: k}
-			groups[k] = g
-			order = append(order, k)
-		}
-		g.nodes = append(g.nodes, n)
-		g.totalNs += n.Span.DurationNanos()
-		if n.Span.Status == model.StatusError {
-			g.errors++
-		}
-		if len(n.Children) > 0 {
-			g.children = append(g.children, n.Children...)
-		}
+func (s *spanStats) add(n *SpanNode) {
+	s.count++
+	s.totalNs += n.Span.DurationNanos()
+	if n.Span.Status == model.StatusError {
+		s.errors++
 	}
-	return order, groups
+	if s.children == nil {
+		s.children = slices.Clip(n.Children)
+	} else {
+		s.children = append(s.children, n.Children...)
+	}
+}
+
+type spanGroup struct {
+	key          spanKey
+	base, target spanStats
 }
 
 func alignLevel(baseNodes, targetNodes []*SpanNode, depth int, summary *TraceDiff) []*DiffNode {
-	baseOrder, baseGroups := groupSiblings(baseNodes)
-	targetOrder, targetGroups := groupSiblings(targetNodes)
-
-	mergedOrder := make([]spanKey, 0, len(baseOrder)+len(targetOrder))
-	seen := make(map[spanKey]struct{}, len(baseOrder)+len(targetOrder))
-	for _, k := range baseOrder {
-		mergedOrder = append(mergedOrder, k)
-		seen[k] = struct{}{}
-	}
-	for _, k := range targetOrder {
-		if _, ok := seen[k]; !ok {
-			mergedOrder = append(mergedOrder, k)
-			seen[k] = struct{}{}
-		}
-	}
-
-	out := make([]*DiffNode, 0, len(mergedOrder))
-	for _, k := range mergedOrder {
-		bg := baseGroups[k]
-		tg := targetGroups[k]
-
-		dn := &DiffNode{
-			ServiceName: k.service,
-			Name:        k.name,
-			Depth:       depth,
-		}
-		if bg != nil {
-			dn.BaseCount = len(bg.nodes)
-			dn.BaseTotalNs = bg.totalNs
-			dn.BaseErrors = bg.errors
-			if dn.BaseCount > 0 {
-				dn.BaseAvgNs = dn.BaseTotalNs / int64(dn.BaseCount)
+	var index map[spanKey]int
+	groups := make([]spanGroup, 0, 4)
+	group := func(n *SpanNode) *spanGroup {
+		k := spanKey{service: n.Span.ServiceName, name: n.Span.Name}
+		if index == nil {
+			for i := range groups {
+				if groups[i].key == k {
+					return &groups[i]
+				}
 			}
-		}
-		if tg != nil {
-			dn.TargetCount = len(tg.nodes)
-			dn.TargetTotalNs = tg.totalNs
-			dn.TargetErrors = tg.errors
-			if dn.TargetCount > 0 {
-				dn.TargetAvgNs = dn.TargetTotalNs / int64(dn.TargetCount)
+			if len(groups) == 4 {
+				index = make(map[spanKey]int)
+				for i := range groups {
+					index[groups[i].key] = i
+				}
 			}
+		} else if i, ok := index[k]; ok {
+			return &groups[i]
+		}
+		if index != nil {
+			index[k] = len(groups)
+		}
+		groups = append(groups, spanGroup{key: k})
+		return &groups[len(groups)-1]
+	}
+	for _, n := range baseNodes {
+		group(n).base.add(n)
+	}
+	for _, n := range targetNodes {
+		group(n).target.add(n)
+	}
+
+	out := make([]*DiffNode, len(groups))
+	nodes := make([]DiffNode, len(groups))
+	for i := range groups {
+		g := &groups[i]
+		nodes[i] = DiffNode{
+			ServiceName:   g.key.service,
+			Name:          g.key.name,
+			Depth:         depth,
+			BaseCount:     g.base.count,
+			TargetCount:   g.target.count,
+			BaseTotalNs:   g.base.totalNs,
+			TargetTotalNs: g.target.totalNs,
+			BaseErrors:    g.base.errors,
+			TargetErrors:  g.target.errors,
+		}
+		dn := &nodes[i]
+		if dn.BaseCount > 0 {
+			dn.BaseAvgNs = dn.BaseTotalNs / int64(dn.BaseCount)
+		}
+		if dn.TargetCount > 0 {
+			dn.TargetAvgNs = dn.TargetTotalNs / int64(dn.TargetCount)
 		}
 		dn.CountDelta = dn.TargetCount - dn.BaseCount
 		dn.TotalDeltaNs = dn.TargetTotalNs - dn.BaseTotalNs
@@ -193,17 +200,10 @@ func alignLevel(baseNodes, targetNodes []*SpanNode, depth int, summary *TraceDif
 			summary.RemovedCount++
 		}
 
-		var bChildren, tChildren []*SpanNode
-		if bg != nil {
-			bChildren = bg.children
+		if len(g.base.children) > 0 || len(g.target.children) > 0 {
+			dn.Children = alignLevel(g.base.children, g.target.children, depth+1, summary)
 		}
-		if tg != nil {
-			tChildren = tg.children
-		}
-		if len(bChildren) > 0 || len(tChildren) > 0 {
-			dn.Children = alignLevel(bChildren, tChildren, depth+1, summary)
-		}
-		out = append(out, dn)
+		out[i] = dn
 	}
 	return out
 }
@@ -235,7 +235,7 @@ func classifyDiff(dn *DiffNode) DiffKind {
 func FormatDiff(d *TraceDiff) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Trace Diff: %s -> %s\n", d.BaseTraceID.String(), d.TargetTraceID.String())
-	fmt.Fprintf(&b, "Duration:   %s -> %s (%s)\n", formatDurationNs(d.BaseDurationNs), formatDurationNs(d.TargetDurationNs), formatSignedDurationNs(d.DurationDeltaNs))
+	fmt.Fprintf(&b, "Duration:   %.1fms -> %.1fms (%+.1fms)\n", milliseconds(d.BaseDurationNs), milliseconds(d.TargetDurationNs), milliseconds(d.DurationDeltaNs))
 	fmt.Fprintf(&b, "Spans:      %d -> %d (%+d)\n", d.BaseSpans, d.TargetSpans, d.TargetSpans-d.BaseSpans)
 	for _, r := range d.Roots {
 		formatDiffNode(&b, r, "", true)
@@ -245,44 +245,51 @@ func FormatDiff(d *TraceDiff) string {
 
 func formatDiffNode(b *strings.Builder, n *DiffNode, prefix string, isLast bool) {
 	branch := "+- "
-	nextPrefix := prefix + "   "
+	indent := "   "
 	if !isLast {
 		branch = "|- "
-		nextPrefix = prefix + "|  "
+		indent = "|  "
 	}
 
-	tag := strings.ToUpper(n.Kind.String())
-	countPart := fmt.Sprintf("x%d->x%d", n.BaseCount, n.TargetCount)
-	if n.BaseCount == n.TargetCount {
-		countPart = fmt.Sprintf("x%d", n.TargetCount)
+	b.WriteString(prefix)
+	b.WriteString(branch)
+	b.WriteByte('[')
+	b.WriteString(strings.ToUpper(n.Kind.String()))
+	b.WriteString("] ")
+	b.WriteString(n.ServiceName)
+	b.WriteByte(' ')
+	b.WriteString(n.Name)
+	b.WriteString(" (x")
+	b.WriteString(strconv.Itoa(n.BaseCount))
+	if n.BaseCount != n.TargetCount {
+		b.WriteString("->x")
+		b.WriteString(strconv.Itoa(n.TargetCount))
 	}
+	b.WriteString(", ")
+	writeDuration(b, n.BaseTotalNs)
+	b.WriteString(" -> ")
+	writeDuration(b, n.TargetTotalNs)
+	b.WriteString(", ")
+	if n.TotalDeltaNs >= 0 {
+		b.WriteByte('+')
+	}
+	writeDuration(b, n.TotalDeltaNs)
+	b.WriteString(")\n")
 
-	fmt.Fprintf(b, "%s%s[%s] %s %s (%s, %s -> %s, %s)\n",
-		prefix,
-		branch,
-		tag,
-		n.ServiceName,
-		n.Name,
-		countPart,
-		formatDurationNs(n.BaseTotalNs),
-		formatDurationNs(n.TargetTotalNs),
-		formatSignedDurationNs(n.TotalDeltaNs),
-	)
-
-	for i, c := range n.Children {
-		formatDiffNode(b, c, nextPrefix, i == len(n.Children)-1)
+	if len(n.Children) > 0 {
+		nextPrefix := prefix + indent
+		for i, c := range n.Children {
+			formatDiffNode(b, c, nextPrefix, i == len(n.Children)-1)
+		}
 	}
 }
 
-func formatDurationNs(ns int64) string {
-	ms := float64(ns) / 1e6
-	return fmt.Sprintf("%.1fms", ms)
+func milliseconds(ns int64) float64 {
+	return float64(ns) / 1e6
 }
 
-func formatSignedDurationNs(ns int64) string {
-	ms := float64(ns) / 1e6
-	if ns >= 0 {
-		return fmt.Sprintf("+%.1fms", ms)
-	}
-	return fmt.Sprintf("%.1fms", ms)
+func writeDuration(b *strings.Builder, ns int64) {
+	var buf [24]byte
+	b.Write(strconv.AppendFloat(buf[:0], milliseconds(ns), 'f', 1, 64))
+	b.WriteString("ms")
 }
