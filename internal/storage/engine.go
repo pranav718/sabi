@@ -542,20 +542,36 @@ func (e *Engine) QuerySpans(minTime, maxTime int64, expr *index.Expr) ([]model.S
 	defer releaseSegments(segs)
 
 	var out []model.Span
+	addBatch := func(batch []model.Span) {
+		if len(batch) == 0 {
+			return
+		}
+		if out == nil && len(batch) == cap(batch) {
+			out = batch
+			return
+		}
+		out = append(out, batch...)
+	}
 	ctx := context.Background()
 	for _, cr := range coldSegs {
 		matched, err := cr.QuerySpans(ctx, minTime, maxTime, expr)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, matched...)
+		addBatch(matched)
 	}
 	for _, sr := range segs {
 		matched, err := sr.QuerySpans(minTime, maxTime, expr)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, matched...)
+		addBatch(matched)
+	}
+	if minTime == 0 && maxTime == 0 && expr == nil {
+		if flushing != nil {
+			out = append(out, flushing.snapshot().spans...)
+		}
+		return append(out, active.snapshot().spans...), nil
 	}
 	matchMem := func(s model.Span) bool {
 		if spanInTimeRange(&s, minTime, maxTime) && (expr == nil || index.MatchSpan(&s, *expr)) {

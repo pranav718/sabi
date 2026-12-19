@@ -587,3 +587,62 @@ func BenchmarkIngestEndToEnd(b *testing.B) {
 		b.Fatal(err)
 	}
 }
+
+func TestQuerySpanBatchOwnership(t *testing.T) {
+	e, err := Open(t.TempDir(), Options{SyncMode: wal.SyncOff, FlushInterval: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	check := func(n int) {
+		t.Helper()
+		for pass := 0; pass < 2; pass++ {
+			rows, err := e.QuerySpans(0, 0, nil)
+			if err != nil || len(rows) != n {
+				t.Fatalf("got %d spans, want %d, err=%v", len(rows), n, err)
+			}
+			for i := range rows {
+				if rows[i].SpanID != makeSpan(i+1).SpanID {
+					t.Fatalf("pass %d row %d: unexpected ID %v", pass, i, rows[i].SpanID)
+				}
+				rows[i] = model.Span{}
+			}
+		}
+	}
+	check(0)
+	for i := 1; i <= 3; i++ {
+		if err := e.WriteSpans(t.Context(), []model.Span{makeSpan(i)}); err != nil {
+			t.Fatal(err)
+		}
+		check(i)
+		if err := e.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		check(i)
+	}
+}
+
+func TestQueryDoesNotRetainFilteredSegment(t *testing.T) {
+	e, err := Open(t.TempDir(), Options{SyncMode: wal.SyncOff, FlushInterval: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	rows := make([]model.Span, 256)
+	for i := range rows {
+		rows[i] = makeSpan(i + 1)
+	}
+	if err := e.WriteSpans(t.Context(), rows); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := e.QuerySpans(0, rows[0].StartTime, nil)
+	if err != nil || len(got) != 1 || got[0].SpanID != rows[0].SpanID {
+		t.Fatalf("got %d rows, err=%v", len(got), err)
+	}
+	if cap(got) >= len(rows) {
+		t.Fatal("single result retains the whole segment")
+	}
+}
