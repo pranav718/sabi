@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -97,7 +98,10 @@ func makeTimedMetric(seq int, ts time.Time, svc string) model.MetricPoint {
 
 func TestManifestSaveLoadAndCorrupt(t *testing.T) {
 	dir := t.TempDir()
-	m := newManifest()
+	m, err := newManifest()
+	if err != nil {
+		t.Fatalf("newManifest: %v", err)
+	}
 	m.NextSegID = 5
 	m.MaxLSN = 99
 	m.Segments = []ManifestSegment{
@@ -695,5 +699,424 @@ func TestColdTieringAndRangeReadQueries(t *testing.T) {
 	}
 	if store.delCalls.Load() != 1 {
 		t.Fatalf("expected 1 Delete on cold objstore, got %d", store.delCalls.Load())
+	}
+}
+
+type failingObjStore struct {
+	err error
+}
+
+func (f failingObjStore) Put(context.Context, string, io.Reader, int64) error {
+	return f.err
+}
+
+func (f failingObjStore) Get(context.Context, string) (io.ReadCloser, error) {
+	return nil, f.err
+}
+
+func (f failingObjStore) GetRange(context.Context, string, int64, int64) ([]byte, error) {
+	return nil, f.err
+}
+
+func (f failingObjStore) Delete(context.Context, string) error {
+	return f.err
+}
+
+func (f failingObjStore) List(context.Context, string) ([]objstore.ObjectInfo, error) {
+	return nil, f.err
+}
+
+func (f failingObjStore) Stat(context.Context, string) (objstore.ObjectInfo, error) {
+	return objstore.ObjectInfo{}, f.err
+}
+
+func TestEngineMaintenanceReportsErrors(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	tierErr := errors.New("objstore unavailable")
+
+	errCh := make(chan string, 16)
+	eng, err := Open(dir, Options{
+		SyncMode:            wal.SyncOff,
+		FlushBytes:          1 << 20,
+		FlushInterval:       time.Hour,
+		MaintenanceInterval: 10 * time.Millisecond,
+		ColdTierAfter:       time.Hour,
+		ObjStore:            failingObjStore{err: tierErr},
+		Now:                 func() time.Time { return now },
+		OnError: func(op string, err error) {
+			if err != nil {
+				select {
+				case errCh <- op:
+				default:
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer eng.Close()
+
+	oldSpan := makeTimedSpan(1, now.Add(-24*time.Hour), "payments")
+	if err := eng.WriteSpans(context.Background(), []model.Span{oldSpan}); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+	if err := eng.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	select {
+	case op := <-errCh:
+		if op != "tier" {
+			t.Fatalf("OnError op = %q, want %q", op, "tier")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for maintenance tier error callback")
+	}
+
+	st := eng.Stats()
+	if st.TierErrors < 1 {
+		t.Fatalf("TierErrors = %d, want >= 1", st.TierErrors)
+	}
+	if st.LastError == "" || !strings.Contains(st.LastError, "tier:") {
+		t.Fatalf("LastError = %q, want tier error message", st.LastError)
+	}
+}
+
+type flakyDeleteStore struct {
+	inner      objstore.Store
+	failDelete atomic.Bool
+	delErr     error
+	delCalls   atomic.Int64
+}
+
+func (f *flakyDeleteStore) Put(ctx context.Context, key string, r io.Reader, size int64) error {
+	return f.inner.Put(ctx, key, r, size)
+}
+
+func (f *flakyDeleteStore) Get(ctx context.Context, key string) (io.ReadCloser, error) {
+	return f.inner.Get(ctx, key)
+}
+
+func (f *flakyDeleteStore) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	return f.inner.GetRange(ctx, key, offset, length)
+}
+
+func (f *flakyDeleteStore) Delete(ctx context.Context, key string) error {
+	f.delCalls.Add(1)
+	if f.failDelete.Load() {
+		return f.delErr
+	}
+	return f.inner.Delete(ctx, key)
+}
+
+func (f *flakyDeleteStore) List(ctx context.Context, prefix string) ([]objstore.ObjectInfo, error) {
+	return f.inner.List(ctx, prefix)
+}
+
+func (f *flakyDeleteStore) Stat(ctx context.Context, key string) (objstore.ObjectInfo, error) {
+	return f.inner.Stat(ctx, key)
+}
+
+func TestColdRetentionDeleteErrorRetried(t *testing.T) {
+	dir := t.TempDir()
+	coldRoot := t.TempDir()
+	localObj, err := objstore.NewLocalStore(coldRoot)
+	if err != nil {
+		t.Fatalf("NewLocalStore: %v", err)
+	}
+	delErr := errors.New("objstore delete failed")
+	store := &flakyDeleteStore{inner: localObj, delErr: delErr}
+
+	errCh := make(chan string, 8)
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	eng, err := Open(dir, Options{
+		SyncMode:                    wal.SyncAlways,
+		FlushBytes:                  1 << 20,
+		FlushInterval:               time.Hour,
+		ColdTierAfter:               6 * time.Hour,
+		RetentionDuration:           72 * time.Hour,
+		ObjStore:                    store,
+		DisableBackgroundCompaction: true,
+		OnError: func(op string, err error) {
+			if err != nil {
+				select {
+				case errCh <- op:
+				default:
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer eng.Close()
+
+	ctx := context.Background()
+	coldSpan := makeTimedSpan(1, now.Add(-24*time.Hour), "payments")
+	if err := eng.WriteSpans(ctx, []model.Span{coldSpan}); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+	if err := eng.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	tiered, err := eng.TierColdSegments(ctx, now)
+	if err != nil || tiered != 1 {
+		t.Fatalf("TierColdSegments: tiered=%d err=%v", tiered, err)
+	}
+
+	objs, err := localObj.List(ctx, "stores/")
+	if err != nil || len(objs) != 1 {
+		t.Fatalf("List before retention: len=%d err=%v", len(objs), err)
+	}
+	objKey := objs[0].Key
+
+	store.failDelete.Store(true)
+	futureNow := now.Add(60 * time.Hour)
+	removed, err := eng.EnforceRetention(futureNow)
+	if err == nil || !errors.Is(err, delErr) {
+		t.Fatalf("EnforceRetention err = %v, want %v", err, delErr)
+	}
+	if removed != 1 {
+		t.Fatalf("removed = %d, want 1", removed)
+	}
+	if eng.ColdSegmentCount() != 0 {
+		t.Fatalf("ColdSegmentCount = %d, want 0", eng.ColdSegmentCount())
+	}
+
+	st := eng.Stats()
+	if st.RetentionErrors < 1 {
+		t.Fatalf("RetentionErrors = %d, want >= 1", st.RetentionErrors)
+	}
+	if !strings.HasPrefix(st.LastError, "retention: ") {
+		t.Fatalf("LastError = %q, want retention prefix", st.LastError)
+	}
+	select {
+	case op := <-errCh:
+		if op != "retention" {
+			t.Fatalf("OnError op = %q, want retention", op)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for retention OnError callback")
+	}
+	if _, err := localObj.Stat(ctx, objKey); err != nil {
+		t.Fatalf("expected cold object to still exist after failed delete: %v", err)
+	}
+
+	store.failDelete.Store(false)
+	removed2, err := eng.EnforceRetention(futureNow)
+	if err != nil {
+		t.Fatalf("retry EnforceRetention failed: %v", err)
+	}
+	if removed2 != 0 {
+		t.Fatalf("retry removed = %d, want 0", removed2)
+	}
+	if _, err := localObj.Stat(ctx, objKey); err == nil {
+		t.Fatalf("expected cold object %q to be deleted after retry", objKey)
+	}
+
+	callsAfterRetry := store.delCalls.Load()
+	if _, err := eng.EnforceRetention(futureNow); err != nil {
+		t.Fatalf("third EnforceRetention failed: %v", err)
+	}
+	if store.delCalls.Load() != callsAfterRetry {
+		t.Fatalf("expected no further delete calls once queue drained, got %d vs %d", store.delCalls.Load(), callsAfterRetry)
+	}
+}
+
+func TestManifestSyncErrorUnwrap(t *testing.T) {
+	base := errors.New("sync dir failed")
+	wrapped := &manifestSyncError{err: base}
+	if !isManifestSyncError(wrapped) {
+		t.Fatal("expected isManifestSyncError to be true")
+	}
+	if !errors.Is(wrapped, base) {
+		t.Fatal("expected errors.Is to unwrap base error")
+	}
+	if isManifestSyncError(base) {
+		t.Fatal("expected isManifestSyncError to be false for plain error")
+	}
+}
+
+func TestColdRetentionDeleteWaitsForManifestSync(t *testing.T) {
+	dir := t.TempDir()
+	coldRoot := t.TempDir()
+	localObj, err := objstore.NewLocalStore(coldRoot)
+	if err != nil {
+		t.Fatalf("NewLocalStore: %v", err)
+	}
+	store := &countingStore{inner: localObj}
+
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	eng, err := Open(dir, Options{
+		SyncMode:                    wal.SyncAlways,
+		FlushBytes:                  1 << 20,
+		FlushInterval:               time.Hour,
+		ColdTierAfter:               6 * time.Hour,
+		RetentionDuration:           72 * time.Hour,
+		ObjStore:                    store,
+		DisableBackgroundCompaction: true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer eng.Close()
+
+	ctx := context.Background()
+	if err := eng.WriteSpans(ctx, []model.Span{makeTimedSpan(1, now.Add(-24*time.Hour), "payments")}); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+	if err := eng.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	tiered, err := eng.TierColdSegments(ctx, now)
+	if err != nil || tiered != 1 {
+		t.Fatalf("TierColdSegments: tiered=%d err=%v", tiered, err)
+	}
+
+	objs, err := localObj.List(ctx, "stores/")
+	if err != nil || len(objs) != 1 {
+		t.Fatalf("List before retention: len=%d err=%v", len(objs), err)
+	}
+	objKey := objs[0].Key
+
+	origSync := syncManifestDir
+	defer func() { syncManifestDir = origSync }()
+
+	syncFailErr := errors.New("dir fsync failed")
+	var failSync atomic.Bool
+	failSync.Store(true)
+	syncManifestDir = func(d string) error {
+		if failSync.Load() {
+			return syncFailErr
+		}
+		return origSync(d)
+	}
+
+	futureNow := now.Add(60 * time.Hour)
+	removed, err := eng.EnforceRetention(futureNow)
+	if err == nil || !isManifestSyncError(err) {
+		t.Fatalf("first EnforceRetention err = %v, want manifestSyncError", err)
+	}
+	if removed != 1 {
+		t.Fatalf("first EnforceRetention removed = %d, want 1", removed)
+	}
+	if store.delCalls.Load() != 0 {
+		t.Fatalf("cold delete called %d times while manifest dir sync failed, want 0", store.delCalls.Load())
+	}
+	if _, err := localObj.Stat(ctx, objKey); err != nil {
+		t.Fatalf("cold object missing after manifest sync failure: %v", err)
+	}
+
+	removed2, err := eng.EnforceRetention(futureNow)
+	if err == nil || !isManifestSyncError(err) {
+		t.Fatalf("second EnforceRetention while sync still failing err = %v, want manifestSyncError", err)
+	}
+	if removed2 != 0 {
+		t.Fatalf("second EnforceRetention removed = %d, want 0", removed2)
+	}
+	if store.delCalls.Load() != 0 {
+		t.Fatalf("cold delete bypassed manifest durability barrier: delCalls = %d, want 0", store.delCalls.Load())
+	}
+	if _, err := localObj.Stat(ctx, objKey); err != nil {
+		t.Fatalf("cold object deleted before manifest dir sync succeeded: %v", err)
+	}
+
+	failSync.Store(false)
+	removed3, err := eng.EnforceRetention(futureNow)
+	if err != nil {
+		t.Fatalf("third EnforceRetention after sync recovery failed: %v", err)
+	}
+	if removed3 != 0 {
+		t.Fatalf("third EnforceRetention removed = %d, want 0", removed3)
+	}
+	if store.delCalls.Load() != 1 {
+		t.Fatalf("delCalls after sync recovery = %d, want 1", store.delCalls.Load())
+	}
+	if _, err := localObj.Stat(ctx, objKey); err == nil {
+		t.Fatalf("expected cold object %q to be deleted once manifest dir sync succeeded", objKey)
+	}
+}
+
+func TestColdTieringIsolatesIndependentEngines(t *testing.T) {
+	coldRoot := t.TempDir()
+	localObj, err := objstore.NewLocalStore(coldRoot)
+	if err != nil {
+		t.Fatalf("NewLocalStore: %v", err)
+	}
+
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	openEng := func(dir string) *Engine {
+		t.Helper()
+		eng, err := Open(dir, Options{
+			SyncMode:                    wal.SyncAlways,
+			FlushBytes:                  1 << 20,
+			FlushInterval:               time.Hour,
+			ColdTierAfter:               6 * time.Hour,
+			RetentionDuration:           72 * time.Hour,
+			ObjStore:                    localObj,
+			DisableBackgroundCompaction: true,
+		})
+		if err != nil {
+			t.Fatalf("Open(%s): %v", dir, err)
+		}
+		return eng
+	}
+
+	engA := openEng(t.TempDir())
+	defer engA.Close()
+	engB := openEng(t.TempDir())
+	defer engB.Close()
+
+	if engA.storeID == "" || engB.storeID == "" || engA.storeID == engB.storeID {
+		t.Fatalf("expected distinct non-empty store IDs, got A=%q B=%q", engA.storeID, engB.storeID)
+	}
+
+	ctx := context.Background()
+	spanA := makeTimedSpan(1, now.Add(-24*time.Hour), "svc-a")
+	spanB := makeTimedSpan(2, now.Add(-24*time.Hour), "svc-b")
+	if err := engA.WriteSpans(ctx, []model.Span{spanA}); err != nil {
+		t.Fatalf("engA WriteSpans: %v", err)
+	}
+	if err := engA.Flush(); err != nil {
+		t.Fatalf("engA Flush: %v", err)
+	}
+	if err := engB.WriteSpans(ctx, []model.Span{spanB}); err != nil {
+		t.Fatalf("engB WriteSpans: %v", err)
+	}
+	if err := engB.Flush(); err != nil {
+		t.Fatalf("engB Flush: %v", err)
+	}
+
+	if tiered, err := engA.TierColdSegments(ctx, now); err != nil || tiered != 1 {
+		t.Fatalf("engA TierColdSegments: tiered=%d err=%v", tiered, err)
+	}
+	if tiered, err := engB.TierColdSegments(ctx, now); err != nil || tiered != 1 {
+		t.Fatalf("engB TierColdSegments: tiered=%d err=%v", tiered, err)
+	}
+
+	objs, err := localObj.List(ctx, "stores/")
+	if err != nil || len(objs) != 2 {
+		t.Fatalf("expected 2 isolated cold objects, got len=%d err=%v", len(objs), err)
+	}
+
+	gotA, err := engA.FindTrace(spanA.TraceID)
+	if err != nil || len(gotA) != 1 || gotA[0].ServiceName != "svc-a" {
+		t.Fatalf("engA FindTrace mismatch: got=%+v err=%v", gotA, err)
+	}
+	gotB, err := engB.FindTrace(spanB.TraceID)
+	if err != nil || len(gotB) != 1 || gotB[0].ServiceName != "svc-b" {
+		t.Fatalf("engB FindTrace mismatch: got=%+v err=%v", gotB, err)
+	}
+
+	futureNow := now.Add(60 * time.Hour)
+	if removed, err := engA.EnforceRetention(futureNow); err != nil || removed != 1 {
+		t.Fatalf("engA EnforceRetention: removed=%d err=%v", removed, err)
+	}
+
+	gotBAfter, err := engB.FindTrace(spanB.TraceID)
+	if err != nil || len(gotBAfter) != 1 || gotBAfter[0].ServiceName != "svc-b" {
+		t.Fatalf("engB cold segment affected by engA retention: got=%+v err=%v", gotBAfter, err)
 	}
 }
