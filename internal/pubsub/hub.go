@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -14,69 +15,122 @@ import (
 	"github.com/pranav718/sabi/internal/wire"
 )
 
+type Stats struct {
+	Subscribers int
+	Dropped     uint64
+}
+
 type Hub struct {
-	mu       sync.Mutex
-	clients  map[*subscriber]context.CancelFunc
-	capacity int
-	active   sync.WaitGroup
+	mu          sync.RWMutex
+	clients     map[*subscriber]context.CancelFunc
+	closed      bool
+	capacity    int
+	active      sync.WaitGroup
+	clientCount atomic.Int64
+	dropped     atomic.Uint64
 }
 
 type subscriber struct {
-	filter     query.FilterNode
+	match      func(*model.Span) bool
 	ready      chan struct{}
+	mu         sync.Mutex
 	rows       []model.Span
 	head, size int
+	closed     bool
+}
+
+func (s *subscriber) close() {
+	s.mu.Lock()
+	if !s.closed {
+		s.closed = true
+		clear(s.rows)
+		s.rows = nil
+		s.head = 0
+		s.size = 0
+	}
+	s.mu.Unlock()
 }
 
 func New(capacity int) *Hub {
 	return &Hub{clients: make(map[*subscriber]context.CancelFunc), capacity: max(1, capacity)}
 }
 
+func (h *Hub) Stats() Stats {
+	return Stats{
+		Subscribers: int(h.clientCount.Load()),
+		Dropped:     h.dropped.Load(),
+	}
+}
+
 func (h *Hub) subscribe(filter query.FilterNode, cancel context.CancelFunc) *subscriber {
+	var match func(*model.Span) bool
+	if filter != nil {
+		match = query.PrepareFilter(filter)
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.clients == nil {
+	if h.closed {
 		return nil
 	}
-	s := &subscriber{filter: filter, ready: make(chan struct{}, 1), rows: make([]model.Span, h.capacity)}
+	s := &subscriber{match: match, ready: make(chan struct{}, 1), rows: make([]model.Span, h.capacity)}
 	h.clients[s] = cancel
+	h.clientCount.Store(int64(len(h.clients)))
 	h.active.Add(1)
 	return s
 }
 
 func (h *Hub) unsubscribe(s *subscriber) {
+	s.close()
 	h.mu.Lock()
-	delete(h.clients, s)
+	if _, ok := h.clients[s]; ok {
+		delete(h.clients, s)
+		h.clientCount.Store(int64(len(h.clients)))
+	}
 	h.mu.Unlock()
 	h.active.Done()
 }
 
 func (h *Hub) Publish(spans []model.Span) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if len(h.clients) == 0 {
+	if len(spans) == 0 || h.clientCount.Load() == 0 {
 		return
 	}
-	for _, span := range spans {
+	var buf [16]*subscriber
+	subs := buf[:0]
+	h.mu.RLock()
+	if len(h.clients) > len(buf) {
+		subs = make([]*subscriber, 0, len(h.clients))
+	}
+	for s := range h.clients {
+		subs = append(subs, s)
+	}
+	h.mu.RUnlock()
+	if len(subs) == 0 {
+		return
+	}
+	for i := range spans {
+		span := spans[i]
 		copied := false
-		for s := range h.clients {
-			if s.filter != nil && !query.MatchSpan(&span, s.filter) {
+		for _, s := range subs {
+			if s.match != nil && !s.match(&span) {
 				continue
 			}
 			if !copied {
 				span.Attributes = slices.Clone(span.Attributes)
 				copied = true
 			}
+			s.mu.Lock()
+			if s.closed {
+				s.mu.Unlock()
+				continue
+			}
 			s.rows[(s.head+s.size)%len(s.rows)] = span
 			if s.size == len(s.rows) {
 				s.head = (s.head + 1) % len(s.rows)
+				h.dropped.Add(1)
 			} else {
 				s.size++
 			}
-		}
-	}
-	for s := range h.clients {
-		if s.size > 0 {
+			s.mu.Unlock()
 			select {
 			case s.ready <- struct{}{}:
 			default:
@@ -86,9 +140,9 @@ func (h *Hub) Publish(spans []model.Span) {
 }
 
 func (h *Hub) pop(s *subscriber) (model.Span, bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if s.size == 0 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.size == 0 {
 		return model.Span{}, false
 	}
 	span := s.rows[s.head]
@@ -100,11 +154,20 @@ func (h *Hub) pop(s *subscriber) (model.Span, bool) {
 
 func (h *Hub) Close() {
 	h.mu.Lock()
-	for _, cancel := range h.clients {
+	var clients map[*subscriber]context.CancelFunc
+	if !h.closed {
+		h.closed = true
+		clients = h.clients
+		h.clients = nil
+		h.clientCount.Store(0)
+	}
+	h.mu.Unlock()
+	for s := range clients {
+		s.close()
+	}
+	for _, cancel := range clients {
 		cancel()
 	}
-	h.clients = nil
-	h.mu.Unlock()
 	h.active.Wait()
 }
 
