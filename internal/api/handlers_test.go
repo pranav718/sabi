@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -180,5 +182,165 @@ func TestTailOnlyPublishesAcceptedWrites(t *testing.T) {
 	}
 	if _, err := s.engine.FindTraceContext(stopped, model.TraceID{1}); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
+	}
+}
+
+func TestHealthzAndStats(t *testing.T) {
+	dir := t.TempDir()
+	segDir := filepath.Join(dir, "segments")
+	e, err := storage.Open(dir, storage.Options{SyncMode: wal.SyncOff, FlushInterval: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := New(e, 4)
+	t.Cleanup(func() {
+		_ = os.Chmod(segDir, 0o755)
+		s.Close()
+		if err := e.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	var health map[string]string
+	get(t, s, "/healthz", 200, &health)
+	if health["status"] != "ok" || len(health) != 1 {
+		t.Fatalf("unexpected healthz: %v", health)
+	}
+
+	if err := s.WriteSpans(t.Context(), []model.Span{{TraceID: model.TraceID{1}, SpanID: model.SpanID{1}, ServiceName: "web", Name: "GET", StartTime: 100, EndTime: 150}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	var st statsResponse
+	get(t, s, "/api/stats", 200, &st)
+	if st.LocalSegments < 1 || st.LocalBytes <= 0 || st.Degraded || st.WALErrors != 0 || st.TailSubscribers != 0 {
+		t.Fatalf("unexpected stats: %+v", st)
+	}
+
+	srv := httptest.NewServer(s)
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	c, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/ws/tail", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	get(t, s, "/api/stats", 200, &st)
+	if st.TailSubscribers != 1 {
+		c.CloseNow()
+		t.Fatalf("expected 1 tail subscriber, got %d", st.TailSubscribers)
+	}
+	c.CloseNow()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		get(t, s, "/api/stats", 200, &st)
+		if st.TailSubscribers == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("tail subscribers did not return to 0, got %d", st.TailSubscribers)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if os.Geteuid() == 0 {
+		return
+	}
+	if err := os.Chmod(segDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WriteSpans(t.Context(), []model.Span{{TraceID: model.TraceID{2}, SpanID: model.SpanID{2}, ServiceName: "web", Name: "POST", StartTime: 200, EndTime: 250}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Flush(); err == nil {
+		t.Fatal("expected flush failure on read-only segments dir")
+	}
+
+	health = nil
+	get(t, s, "/healthz", 503, &health)
+	if health["status"] != "degraded" || health["error"] == "" {
+		t.Fatalf("unexpected degraded healthz: %v", health)
+	}
+	st = statsResponse{}
+	get(t, s, "/api/stats", 200, &st)
+	if !st.Degraded || st.FlushErrors < 1 || st.LastError == "" {
+		t.Fatalf("unexpected degraded stats: %+v", st)
+	}
+
+	if err := os.Chmod(segDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	health = nil
+	get(t, s, "/healthz", 200, &health)
+	if health["status"] != "ok" || len(health) != 1 {
+		t.Fatalf("unexpected recovered healthz: %v", health)
+	}
+	st = statsResponse{}
+	get(t, s, "/api/stats", 200, &st)
+	if st.Degraded || st.WALErrors != 0 {
+		t.Fatalf("expected degraded=false after recovery: %+v", st)
+	}
+}
+
+func TestHealthzDegradedOnStickyWALError(t *testing.T) {
+	dir := t.TempDir()
+	e, err := storage.Open(dir, storage.Options{
+		SyncMode:                    wal.SyncAlways,
+		WALSegmentSize:              64,
+		FlushInterval:               time.Hour,
+		DisableBackgroundCompaction: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := New(e, 4)
+	t.Cleanup(func() {
+		s.Close()
+		_ = e.Close()
+	})
+
+	span1 := model.Span{
+		TraceID:     model.TraceID{1},
+		SpanID:      model.SpanID{1},
+		ServiceName: "web",
+		Name:        "GET /api/orders/1234567890",
+		StartTime:   100,
+		EndTime:     150,
+	}
+	if err := s.WriteSpans(t.Context(), []model.Span{span1}); err != nil {
+		t.Fatalf("initial WriteSpans failed: %v", err)
+	}
+
+	walDir := filepath.Join(dir, "wal")
+	if err := os.RemoveAll(walDir); err != nil {
+		t.Fatalf("RemoveAll wal dir: %v", err)
+	}
+	if err := os.WriteFile(walDir, []byte("block"), 0o644); err != nil {
+		t.Fatalf("write wal blocker: %v", err)
+	}
+
+	span2 := span1
+	span2.SpanID = model.SpanID{2}
+	if err := s.WriteSpans(t.Context(), []model.Span{span2}); err == nil {
+		t.Fatal("expected WriteSpans to fail on WAL segment rotation")
+	}
+
+	var health map[string]string
+	get(t, s, "/healthz", 503, &health)
+	if health["status"] != "degraded" || health["error"] == "" {
+		t.Fatalf("unexpected degraded healthz: %v", health)
+	}
+
+	var st statsResponse
+	get(t, s, "/api/stats", 200, &st)
+	if !st.Degraded || st.WALErrors < 1 || st.LastError == "" {
+		t.Fatalf("unexpected degraded stats on WAL error: %+v", st)
 	}
 }

@@ -20,6 +20,8 @@ type Server struct {
 
 func New(engine *storage.Engine, capacity int) *Server {
 	s := &Server{Sink: engine, engine: engine, tail: pubsub.New(capacity), mux: http.NewServeMux()}
+	s.mux.HandleFunc("GET /healthz", s.healthz)
+	s.mux.HandleFunc("GET /api/stats", s.stats)
 	s.mux.HandleFunc("GET /api/search", s.search)
 	s.mux.HandleFunc("GET /api/traces/{id}", s.getTrace)
 	s.mux.HandleFunc("GET /api/diff", s.diff)
