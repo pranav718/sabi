@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,8 +10,28 @@ import (
 	"time"
 )
 
-func coldObjectKey(segID uint64) string {
-	return fmt.Sprintf("segments/%s/%s", segmentDirName(segID), segmentDataFile)
+type coldDeleteError struct {
+	err error
+}
+
+func (e *coldDeleteError) Error() string {
+	return e.err.Error()
+}
+
+func (e *coldDeleteError) Unwrap() error {
+	return e.err
+}
+
+func isColdDeleteError(err error) bool {
+	var delErr *coldDeleteError
+	return errors.As(err, &delErr)
+}
+
+func coldObjectKey(storeID string, segID uint64) string {
+	if storeID == "" {
+		return fmt.Sprintf("segments/%s/%s", segmentDirName(segID), segmentDataFile)
+	}
+	return fmt.Sprintf("stores/%s/segments/%s/%s", storeID, segmentDirName(segID), segmentDataFile)
 }
 
 func (e *Engine) TierColdSegments(ctx context.Context, now time.Time) (int, error) {
@@ -47,7 +68,7 @@ func (e *Engine) TierColdSegments(ctx context.Context, now time.Time) (int, erro
 	var firstErr error
 	for _, sr := range cands {
 		id := sr.Meta().ID
-		objKey := coldObjectKey(id)
+		objKey := coldObjectKey(e.storeID, id)
 
 		dataPath := filepath.Join(sr.Dir(), segmentDataFile)
 		f, err := os.Open(dataPath)
@@ -95,14 +116,16 @@ func (e *Engine) TierColdSegments(ctx context.Context, now time.Time) (int, erro
 			e.releaseCompactingRef(sr)
 			continue
 		}
-		if err := saveManifest(e.dir, candidate); err != nil {
+		syncErr := saveManifest(e.dir, candidate)
+		if syncErr != nil && !isManifestSyncError(syncErr) {
 			e.manifestMu.Unlock()
 			e.releaseCompactingRef(sr)
 			if firstErr == nil {
-				firstErr = err
+				firstErr = syncErr
 			}
 			continue
 		}
+		e.manifestDirDirty = syncErr != nil
 
 		e.manifest = candidate
 		coldReader := NewColdSegmentReader(e.opts.ObjStore, coldEntry)
@@ -122,13 +145,25 @@ func (e *Engine) TierColdSegments(ctx context.Context, now time.Time) (int, erro
 		delete(e.segLevels, id)
 		delete(e.compacting, id)
 		e.tieredSegments.Add(1)
+		if syncErr == nil && isManifestSyncError(e.flushErr) {
+			e.flushErr = nil
+		}
 		e.mu.Unlock()
 		e.manifestMu.Unlock()
 
-		sr.MarkDeleteOnRelease()
+		if syncErr == nil {
+			sr.MarkDeleteOnRelease()
+		}
 		_ = sr.Close()
 		_ = sr.DecRef()
 		tiered++
+		if syncErr != nil {
+			e.tierErrors.Add(1)
+			e.recordError("manifest_sync", syncErr)
+			if firstErr == nil {
+				firstErr = syncErr
+			}
+		}
 	}
 
 	return tiered, firstErr
@@ -141,9 +176,55 @@ func (e *Engine) releaseCompactingRef(sr *SegmentReader) {
 	_ = sr.DecRef()
 }
 
+func (e *Engine) ensureManifestDurableLocked() error {
+	if !e.manifestDirDirty {
+		return nil
+	}
+	if err := syncManifestDir(e.dir); err != nil {
+		return &manifestSyncError{err: err}
+	}
+	e.manifestDirDirty = false
+	return nil
+}
+
+func (e *Engine) drainPendingColdDeletesLocked() ([]string, error) {
+	e.mu.RLock()
+	hasPending := len(e.pendingColdDeletes) > 0
+	e.mu.RUnlock()
+	if !hasPending {
+		return nil, nil
+	}
+	if err := e.ensureManifestDurableLocked(); err != nil {
+		return nil, err
+	}
+	e.mu.Lock()
+	pending := e.pendingColdDeletes
+	e.pendingColdDeletes = nil
+	if isManifestSyncError(e.flushErr) {
+		e.flushErr = nil
+	}
+	e.mu.Unlock()
+	return pending, nil
+}
+
 func (e *Engine) EnforceRetention(now time.Time) (int, error) {
 	if e.opts.RetentionDuration <= 0 && e.opts.MaxDiskBytes <= 0 {
-		return 0, nil
+		e.manifestMu.Lock()
+		e.mu.RLock()
+		closed := e.closed
+		e.mu.RUnlock()
+		if closed {
+			e.manifestMu.Unlock()
+			return 0, ErrEngineClosed
+		}
+		pending, err := e.drainPendingColdDeletesLocked()
+		e.manifestMu.Unlock()
+		if err != nil {
+			e.retentionErrors.Add(1)
+			e.recordError("manifest_sync", err)
+			return 0, err
+		}
+		return 0, e.deleteColdObjects(pending)
 	}
 
 	e.manifestMu.Lock()
@@ -209,8 +290,14 @@ func (e *Engine) EnforceRetention(now time.Time) (int, error) {
 
 	if len(dropLocal) == 0 && len(dropCold) == 0 {
 		e.mu.Unlock()
+		pending, err := e.drainPendingColdDeletesLocked()
 		e.manifestMu.Unlock()
-		return 0, nil
+		if err != nil {
+			e.retentionErrors.Add(1)
+			e.recordError("manifest_sync", err)
+			return 0, err
+		}
+		return 0, e.deleteColdObjects(pending)
 	}
 
 	for id := range dropLocal {
@@ -231,15 +318,17 @@ func (e *Engine) EnforceRetention(now time.Time) (int, error) {
 	}
 	candidate.Segments = keptMeta
 
-	if err := saveManifest(e.dir, candidate); err != nil {
+	syncErr := saveManifest(e.dir, candidate)
+	if syncErr != nil && !isManifestSyncError(syncErr) {
 		e.mu.Lock()
 		for id := range dropLocal {
 			delete(e.compacting, id)
 		}
 		e.mu.Unlock()
 		e.manifestMu.Unlock()
-		return 0, err
+		return 0, syncErr
 	}
+	e.manifestDirDirty = syncErr != nil
 
 	e.manifest = candidate
 	e.mu.Lock()
@@ -255,9 +344,17 @@ func (e *Engine) EnforceRetention(now time.Time) (int, error) {
 	}
 	e.segments = nextLocal
 
+	var coldKeys []string
+	if syncErr == nil {
+		coldKeys = e.pendingColdDeletes
+		e.pendingColdDeletes = nil
+	}
 	nextCold := make([]*ColdSegmentReader, 0, len(e.coldSegments))
 	for _, cr := range e.coldSegments {
 		if _, dropped := dropCold[cr.manifestSeg.ID]; dropped {
+			if cr.manifestSeg.ObjectKey != "" {
+				coldKeys = append(coldKeys, cr.manifestSeg.ObjectKey)
+			}
 			continue
 		}
 		nextCold = append(nextCold, cr)
@@ -266,18 +363,54 @@ func (e *Engine) EnforceRetention(now time.Time) (int, error) {
 
 	removedCount := len(dropLocal) + len(dropCold)
 	e.expiredSegments.Add(uint64(removedCount))
+	if syncErr == nil && isManifestSyncError(e.flushErr) {
+		e.flushErr = nil
+	}
+	if syncErr != nil && len(coldKeys) > 0 {
+		e.pendingColdDeletes = append(e.pendingColdDeletes, coldKeys...)
+	}
 	e.mu.Unlock()
 	e.manifestMu.Unlock()
 
 	for _, sr := range dropLocal {
-		sr.MarkDeleteOnRelease()
+		if syncErr == nil {
+			sr.MarkDeleteOnRelease()
+		}
 		_ = sr.Close()
 	}
-	if e.opts.ObjStore != nil {
-		ctx := context.Background()
-		for _, cr := range dropCold {
-			_ = e.opts.ObjStore.Delete(ctx, cr.manifestSeg.ObjectKey)
+	if syncErr != nil {
+		e.retentionErrors.Add(1)
+		e.recordError("manifest_sync", syncErr)
+		return removedCount, syncErr
+	}
+	return removedCount, e.deleteColdObjects(coldKeys)
+}
+
+func (e *Engine) deleteColdObjects(keys []string) error {
+	if e.opts.ObjStore == nil || len(keys) == 0 {
+		return nil
+	}
+	ctx := context.Background()
+	var failed []string
+	var firstErr error
+	for _, key := range keys {
+		if key == "" {
+			continue
+		}
+		if err := e.opts.ObjStore.Delete(ctx, key); err != nil {
+			e.retentionErrors.Add(1)
+			e.recordError("retention", err)
+			failed = append(failed, key)
+			if firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
-	return removedCount, nil
+	if len(failed) > 0 {
+		e.mu.Lock()
+		e.pendingColdDeletes = append(e.pendingColdDeletes, failed...)
+		e.mu.Unlock()
+		return &coldDeleteError{err: firstErr}
+	}
+	return nil
 }

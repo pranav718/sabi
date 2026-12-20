@@ -1,7 +1,9 @@
 package storage
 
 import (
+	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +22,25 @@ const (
 )
 
 var ErrCorruptManifest = errors.New("storage: corrupt manifest")
+
+var syncManifestDir = syncDir
+
+type manifestSyncError struct {
+	err error
+}
+
+func (e *manifestSyncError) Error() string {
+	return e.err.Error()
+}
+
+func (e *manifestSyncError) Unwrap() error {
+	return e.err
+}
+
+func isManifestSyncError(err error) bool {
+	var syncErr *manifestSyncError
+	return errors.As(err, &syncErr)
+}
 
 type SegmentTier string
 
@@ -45,21 +66,36 @@ type ManifestSegment struct {
 
 type Manifest struct {
 	Version   uint32            `json:"version"`
+	StoreID   string            `json:"store_id,omitempty"`
 	NextSegID uint64            `json:"next_seg_id"`
 	MaxLSN    uint64            `json:"max_lsn"`
 	Segments  []ManifestSegment `json:"segments"`
 }
 
-func newManifest() *Manifest {
+func newStoreID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+func newManifest() (*Manifest, error) {
+	id, err := newStoreID()
+	if err != nil {
+		return nil, err
+	}
 	return &Manifest{
 		Version:   manifestVersion,
+		StoreID:   id,
 		NextSegID: 1,
-	}
+	}, nil
 }
 
 func (m *Manifest) clone() *Manifest {
 	out := &Manifest{
 		Version:   m.Version,
+		StoreID:   m.StoreID,
 		NextSegID: m.NextSegID,
 		MaxLSN:    m.MaxLSN,
 		Segments:  make([]ManifestSegment, len(m.Segments)),
@@ -186,5 +222,8 @@ func saveManifest(dir string, m *Manifest) error {
 		return err
 	}
 	cleanup = false
-	return syncDir(dir)
+	if err := syncManifestDir(dir); err != nil {
+		return &manifestSyncError{err: err}
+	}
+	return nil
 }

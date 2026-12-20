@@ -153,7 +153,7 @@ func MatchSpan(s *model.Span, node FilterNode) bool {
 	}
 }
 
-func prepareFilter(node FilterNode) func(*model.Span) bool {
+func PrepareFilter(node FilterNode) func(*model.Span) bool {
 	switch n := node.(type) {
 	case *CompareExpr:
 		f := index.NormalizeTerm(n.Field)
@@ -188,7 +188,7 @@ func prepareFilter(node FilterNode) func(*model.Span) bool {
 		}
 		return func(s *model.Span) bool { return matchNumber(s, n, f) }
 	case *BinaryExpr:
-		left, right := prepareFilter(n.Left), prepareFilter(n.Right)
+		left, right := PrepareFilter(n.Left), PrepareFilter(n.Right)
 		switch n.Kind {
 		case FilterAnd:
 			return func(s *model.Span) bool { return left(s) && right(s) }
@@ -196,7 +196,7 @@ func prepareFilter(node FilterNode) func(*model.Span) bool {
 			return func(s *model.Span) bool { return left(s) || right(s) }
 		}
 	case *NotExpr:
-		child := prepareFilter(n.Child)
+		child := PrepareFilter(n.Child)
 		return func(s *model.Span) bool { return !child(s) }
 	}
 	return func(*model.Span) bool { return node == nil }

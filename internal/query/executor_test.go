@@ -217,7 +217,7 @@ func TestPreparedFilterParity(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		pred := prepareFilter(tree.Filter)
+		pred := PrepareFilter(tree.Filter)
 		for i := range spans {
 			if pred(&spans[i]) != MatchSpan(&spans[i], tree.Filter) {
 				t.Fatalf("query %s span %d", q, i)

@@ -24,7 +24,11 @@ func NewLocalStore(root string) (*LocalStore, error) {
 	if err := os.MkdirAll(abs, 0o755); err != nil {
 		return nil, err
 	}
-	return &LocalStore{root: abs}, nil
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return nil, err
+	}
+	return &LocalStore{root: resolved}, nil
 }
 
 func (l *LocalStore) resolve(key string) (string, error) {
@@ -36,6 +40,20 @@ func (l *LocalStore) resolve(key string) (string, error) {
 	rel, err := filepath.Rel(l.root, full)
 	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
 		return "", ErrInvalidKey
+	}
+	cur := l.root
+	for _, part := range strings.Split(cleaned, "/") {
+		cur = filepath.Join(cur, part)
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				break
+			}
+			return "", err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return "", ErrInvalidKey
+		}
 	}
 	return full, nil
 }
@@ -196,7 +214,7 @@ func (l *LocalStore) List(ctx context.Context, prefix string) ([]ObjectInfo, err
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if d.IsDir() {
+		if d.IsDir() || d.Type()&fs.ModeSymlink != 0 {
 			return nil
 		}
 		if strings.HasPrefix(d.Name(), ".put-") && strings.HasSuffix(d.Name(), ".tmp") {

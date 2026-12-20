@@ -4,11 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -644,5 +648,840 @@ func TestQueryDoesNotRetainFilteredSegment(t *testing.T) {
 	}
 	if cap(got) >= len(rows) {
 		t.Fatal("single result retains the whole segment")
+	}
+}
+
+func TestEngineGroupCommit(t *testing.T) {
+	eng, err := Open(t.TempDir(), Options{
+		SyncMode:                    wal.SyncAlways,
+		FlushBytes:                  16 << 20,
+		FlushInterval:               time.Hour,
+		DisableBackgroundCompaction: true,
+	})
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer eng.Close()
+
+	const workers = 32
+	var appended atomic.Int32
+	releaseSync := make(chan struct{})
+	eng.beforeWaitSync = func() {
+		if appended.Add(1) == workers {
+			close(releaseSync)
+		}
+		<-releaseSync
+	}
+
+	var ready sync.WaitGroup
+	ready.Add(workers)
+	start := make(chan struct{})
+	errCh := make(chan error, workers)
+	var done sync.WaitGroup
+	done.Add(workers)
+
+	ctx := context.Background()
+	for i := 0; i < workers; i++ {
+		seq := i + 1
+		go func() {
+			defer done.Done()
+			span := makeSpan(seq)
+			ready.Done()
+			<-start
+			errCh <- eng.WriteSpans(ctx, []model.Span{span})
+		}()
+	}
+
+	ready.Wait()
+	close(start)
+	done.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		if err != nil {
+			t.Fatalf("WriteSpans failed: %v", err)
+		}
+	}
+
+	st := eng.Stats()
+	if st.WALSyncs != 1 {
+		t.Fatalf("WALSyncs = %d, want 1", st.WALSyncs)
+	}
+
+	got, err := eng.QuerySpans(0, 0, nil)
+	if err != nil {
+		t.Fatalf("QuerySpans failed: %v", err)
+	}
+	if len(got) != workers {
+		t.Fatalf("QuerySpans len = %d, want %d", len(got), workers)
+	}
+	seen := make(map[int64]bool, workers)
+	for _, s := range got {
+		attr, ok := model.FindAttr(s.Attributes, "seq")
+		if !ok {
+			t.Fatalf("missing seq attr")
+		}
+		seen[attr.IntVal] = true
+	}
+	if len(seen) != workers {
+		t.Fatalf("unique spans = %d, want %d", len(seen), workers)
+	}
+}
+
+func TestEngineFlushFailureRecovers(t *testing.T) {
+	dir := t.TempDir()
+	var errMu sync.Mutex
+	var ops []string
+	var errs []error
+	errNotified := make(chan struct{}, 4)
+
+	eng, err := Open(dir, Options{
+		SyncMode:                    wal.SyncAlways,
+		FlushBytes:                  1 << 20,
+		FlushInterval:               time.Hour,
+		DisableBackgroundCompaction: true,
+		OnError: func(op string, err error) {
+			errMu.Lock()
+			ops = append(ops, op)
+			errs = append(errs, err)
+			errMu.Unlock()
+			select {
+			case errNotified <- struct{}{}:
+			default:
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+
+	ctx := context.Background()
+	firstBatch := []model.Span{makeSpan(1), makeSpan(2), makeSpan(3)}
+	if err := eng.WriteSpans(ctx, firstBatch); err != nil {
+		t.Fatalf("WriteSpans firstBatch failed: %v", err)
+	}
+
+	segDir := filepath.Join(dir, "segments")
+	if err := os.Remove(segDir); err != nil {
+		t.Fatalf("remove segments dir: %v", err)
+	}
+	if err := os.WriteFile(segDir, []byte("block"), 0o644); err != nil {
+		t.Fatalf("write blocker file: %v", err)
+	}
+
+	if err := eng.Flush(); err == nil {
+		t.Fatalf("expected Flush error when segments path is blocked")
+	}
+
+	st := eng.Stats()
+	if st.FlushErrors < 1 {
+		t.Fatalf("FlushErrors = %d, want >= 1", st.FlushErrors)
+	}
+	if !st.Degraded {
+		t.Fatalf("Degraded = false, want true")
+	}
+	if !strings.HasPrefix(st.LastError, "flush: ") {
+		t.Fatalf("LastError = %q, want flush prefix", st.LastError)
+	}
+	select {
+	case <-errNotified:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for async OnError callback")
+	}
+	errMu.Lock()
+	gotOps := append([]string(nil), ops...)
+	gotErrs := append([]error(nil), errs...)
+	errMu.Unlock()
+	if len(gotOps) == 0 || gotOps[0] != "flush" || gotErrs[0] == nil {
+		t.Fatalf("OnError got ops=%v errs=%v, want flush error", gotOps, gotErrs)
+	}
+
+	gotTrace, err := eng.FindTrace(firstBatch[0].TraceID)
+	if err != nil {
+		t.Fatalf("FindTrace while degraded failed: %v", err)
+	}
+	if len(gotTrace) == 0 {
+		t.Fatalf("FindTrace lost spans in flushing slot after flush failure")
+	}
+	gotAll, err := eng.QuerySpans(0, 0, nil)
+	if err != nil {
+		t.Fatalf("QuerySpans while degraded failed: %v", err)
+	}
+	if len(gotAll) != 3 {
+		t.Fatalf("QuerySpans while degraded = %d, want 3", len(gotAll))
+	}
+
+	secondBatch := []model.Span{makeSpan(4), makeSpan(5)}
+	if err := eng.WriteSpans(ctx, secondBatch); err != nil {
+		t.Fatalf("WriteSpans while degraded failed: %v", err)
+	}
+
+	if err := os.Remove(segDir); err != nil {
+		t.Fatalf("remove blocker file: %v", err)
+	}
+	if err := os.MkdirAll(segDir, 0o755); err != nil {
+		t.Fatalf("recreate segments dir: %v", err)
+	}
+
+	if err := eng.Flush(); err != nil {
+		t.Fatalf("recovery Flush failed: %v", err)
+	}
+
+	st = eng.Stats()
+	if st.Degraded {
+		t.Fatalf("Degraded = true after recovery flush, want false")
+	}
+	if eng.SegmentCount() < 2 {
+		t.Fatalf("SegmentCount = %d, want >= 2", eng.SegmentCount())
+	}
+
+	if err := eng.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	eng2, err := Open(dir, Options{
+		SyncMode:                    wal.SyncAlways,
+		FlushBytes:                  1 << 20,
+		FlushInterval:               time.Hour,
+		DisableBackgroundCompaction: true,
+	})
+	if err != nil {
+		t.Fatalf("reopen failed: %v", err)
+	}
+	defer eng2.Close()
+
+	reopened, err := eng2.QuerySpans(0, 0, nil)
+	if err != nil {
+		t.Fatalf("QuerySpans after reopen failed: %v", err)
+	}
+	if len(reopened) != 5 {
+		t.Fatalf("reopened span count = %d, want 5", len(reopened))
+	}
+	seen := make(map[int64]int, 5)
+	for _, s := range reopened {
+		attr, ok := model.FindAttr(s.Attributes, "seq")
+		if !ok {
+			t.Fatalf("missing seq attr")
+		}
+		seen[attr.IntVal]++
+	}
+	for seq := int64(1); seq <= 5; seq++ {
+		if seen[seq] != 1 {
+			t.Fatalf("seq %d count = %d, want 1", seq, seen[seq])
+		}
+	}
+}
+
+func TestEngineBackpressureReturnsFlushError(t *testing.T) {
+	dir := t.TempDir()
+	eng, err := Open(dir, Options{
+		SyncMode:                    wal.SyncAlways,
+		FlushBytes:                  512,
+		FlushInterval:               time.Hour,
+		DisableBackgroundCompaction: true,
+	})
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+
+	segDir := filepath.Join(dir, "segments")
+	if err := os.Remove(segDir); err != nil {
+		t.Fatalf("remove segments dir: %v", err)
+	}
+	if err := os.WriteFile(segDir, []byte("block"), 0o644); err != nil {
+		t.Fatalf("write blocker file: %v", err)
+	}
+
+	ctx := context.Background()
+	batch1 := make([]model.Span, 10)
+	for i := range batch1 {
+		batch1[i] = makeSpan(i + 1)
+	}
+	if err := eng.WriteSpans(ctx, batch1); err != nil {
+		t.Fatalf("first WriteSpans failed: %v", err)
+	}
+
+	batch2 := make([]model.Span, 20)
+	for i := range batch2 {
+		batch2[i] = makeSpan(100 + i)
+	}
+	if err := eng.WriteSpans(ctx, batch2); err != nil {
+		t.Fatalf("second WriteSpans failed: %v", err)
+	}
+
+	batch3 := make([]model.Span, 5)
+	for i := range batch3 {
+		batch3[i] = makeSpan(200 + i)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- eng.WriteSpans(ctx, batch3)
+	}()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatalf("expected backpressure WriteSpans to return flush error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("WriteSpans hung under backpressure after flush failure")
+	}
+
+	checkNoRejected := func(label string, spans []model.Span) {
+		t.Helper()
+		if len(spans) != len(batch1)+len(batch2) {
+			t.Fatalf("%s span count = %d, want %d", label, len(spans), len(batch1)+len(batch2))
+		}
+		for _, s := range spans {
+			attr, ok := model.FindAttr(s.Attributes, "seq")
+			if !ok {
+				t.Fatalf("%s missing seq attr", label)
+			}
+			if attr.IntVal >= 200 && attr.IntVal < 205 {
+				t.Fatalf("%s contains rejected span seq %d", label, attr.IntVal)
+			}
+		}
+	}
+
+	memSpans, err := eng.QuerySpans(0, 0, nil)
+	if err != nil {
+		t.Fatalf("QuerySpans before recovery failed: %v", err)
+	}
+	checkNoRejected("memory", memSpans)
+
+	walMem := NewMemtable()
+	if err := wal.Replay(filepath.Join(dir, "wal"), 1, func(lsn uint64, payload []byte) error {
+		return applyWALBatch(walMem, lsn, payload)
+	}); err != nil {
+		t.Fatalf("wal.Replay failed: %v", err)
+	}
+	checkNoRejected("wal", walMem.snapshot().spans)
+
+	if err := os.Remove(segDir); err != nil {
+		t.Fatalf("remove blocker file: %v", err)
+	}
+	if err := os.MkdirAll(segDir, 0o755); err != nil {
+		t.Fatalf("recreate segments dir: %v", err)
+	}
+	if err := eng.Flush(); err != nil {
+		t.Fatalf("recovery Flush failed: %v", err)
+	}
+	if err := eng.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	eng2, err := Open(dir, Options{
+		SyncMode:                    wal.SyncAlways,
+		FlushBytes:                  512,
+		FlushInterval:               time.Hour,
+		DisableBackgroundCompaction: true,
+	})
+	if err != nil {
+		t.Fatalf("reopen failed: %v", err)
+	}
+	defer eng2.Close()
+
+	reopened, err := eng2.QuerySpans(0, 0, nil)
+	if err != nil {
+		t.Fatalf("QuerySpans after reopen failed: %v", err)
+	}
+	checkNoRejected("reopened", reopened)
+}
+
+func TestEngineOnErrorCanCallFlush(t *testing.T) {
+	dir := t.TempDir()
+	var engPtr atomic.Pointer[Engine]
+	var once sync.Once
+	cbDone := make(chan error, 1)
+
+	eng, err := Open(dir, Options{
+		SyncMode:                    wal.SyncOff,
+		FlushBytes:                  1 << 20,
+		FlushInterval:               time.Hour,
+		DisableBackgroundCompaction: true,
+		OnError: func(op string, err error) {
+			if op != "flush" {
+				return
+			}
+			once.Do(func() {
+				e := engPtr.Load()
+				cbDone <- e.Flush()
+			})
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	engPtr.Store(eng)
+
+	segDir := filepath.Join(dir, "segments")
+	if err := os.Remove(segDir); err != nil {
+		t.Fatalf("remove segments dir: %v", err)
+	}
+	if err := os.WriteFile(segDir, []byte("block"), 0o644); err != nil {
+		t.Fatalf("write blocker file: %v", err)
+	}
+
+	if err := eng.WriteSpans(context.Background(), []model.Span{makeSpan(1)}); err != nil {
+		t.Fatalf("WriteSpans failed: %v", err)
+	}
+	if err := eng.Flush(); err == nil {
+		t.Fatal("expected initial Flush error")
+	}
+
+	select {
+	case cbErr := <-cbDone:
+		if cbErr == nil {
+			t.Fatal("expected nested Flush in OnError to return flush error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("OnError calling Flush deadlocked")
+	}
+
+	if err := os.Remove(segDir); err != nil {
+		t.Fatalf("remove blocker file: %v", err)
+	}
+	if err := os.MkdirAll(segDir, 0o755); err != nil {
+		t.Fatalf("recreate segments dir: %v", err)
+	}
+	if err := eng.Flush(); err != nil {
+		t.Fatalf("recovery Flush failed: %v", err)
+	}
+	if err := eng.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+}
+
+func TestEngineSyncAlwaysManifestDoesNotOutrunWAL(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+
+	eng, err := Open(dir, Options{
+		SyncMode:                    wal.SyncAlways,
+		FlushBytes:                  1 << 20,
+		FlushInterval:               time.Hour,
+		DisableBackgroundCompaction: true,
+	})
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+
+	for i := 1; i <= 10; i++ {
+		if err := eng.WriteSpans(ctx, []model.Span{makeSpan(i)}); err != nil {
+			t.Fatalf("WriteSpans %d failed: %v", i, err)
+		}
+	}
+	if err := eng.Flush(); err != nil {
+		t.Fatalf("Flush failed: %v", err)
+	}
+
+	beforeManifest, ok, err := loadManifest(dir)
+	if err != nil || !ok {
+		t.Fatalf("loadManifest failed: ok=%v err=%v", ok, err)
+	}
+	if beforeManifest.MaxLSN != 10 {
+		t.Fatalf("manifest MaxLSN = %d, want 10", beforeManifest.MaxLSN)
+	}
+
+	eng.writeMu.Lock()
+	eng.active.InsertSpans(eng.wal.LastLSN()+100, []model.Span{makeSpan(999)})
+	eng.writeMu.Unlock()
+
+	if err := eng.Flush(); err == nil {
+		t.Fatal("expected Flush to fail when memtable LSN exceeds durable WAL")
+	}
+	afterManifest, ok, err := loadManifest(dir)
+	if err != nil || !ok {
+		t.Fatalf("loadManifest after failed flush: ok=%v err=%v", ok, err)
+	}
+	if afterManifest.MaxLSN != 10 || len(afterManifest.Segments) != len(beforeManifest.Segments) {
+		t.Fatalf("manifest advanced past unsynced WAL: %+v", afterManifest)
+	}
+
+	_ = eng.Close()
+
+	walDir := filepath.Join(dir, "wal")
+	walEntries, err := os.ReadDir(walDir)
+	if err != nil {
+		t.Fatalf("ReadDir wal: %v", err)
+	}
+	for _, entry := range walEntries {
+		if err := os.Remove(filepath.Join(walDir, entry.Name())); err != nil {
+			t.Fatalf("remove wal file: %v", err)
+		}
+	}
+
+	eng2, err := Open(dir, Options{
+		SyncMode:                    wal.SyncAlways,
+		FlushBytes:                  1 << 20,
+		FlushInterval:               time.Hour,
+		DisableBackgroundCompaction: true,
+	})
+	if err != nil {
+		t.Fatalf("reopen after wal reset failed: %v", err)
+	}
+	if err := eng2.WriteSpans(ctx, []model.Span{makeSpan(11)}); err != nil {
+		t.Fatalf("WriteSpans 11 failed: %v", err)
+	}
+	if got := eng2.wal.LastLSN(); got <= 10 {
+		t.Fatalf("WAL reused LSN <= manifest MaxLSN: got %d, want > 10", got)
+	}
+	if err := eng2.Close(); err != nil {
+		t.Fatalf("Close eng2 failed: %v", err)
+	}
+
+	eng3, err := Open(dir, Options{
+		SyncMode:                    wal.SyncAlways,
+		FlushBytes:                  1 << 20,
+		FlushInterval:               time.Hour,
+		DisableBackgroundCompaction: true,
+	})
+	if err != nil {
+		t.Fatalf("reopen eng3 failed: %v", err)
+	}
+	defer eng3.Close()
+
+	gotSpans, err := eng3.QuerySpans(0, 0, nil)
+	if err != nil {
+		t.Fatalf("QuerySpans eng3 failed: %v", err)
+	}
+	if len(gotSpans) != 11 {
+		t.Fatalf("recovered span count = %d, want 11", len(gotSpans))
+	}
+}
+
+func TestEngineOnErrorCanCallClose(t *testing.T) {
+	dir := t.TempDir()
+	var engPtr atomic.Pointer[Engine]
+	var once sync.Once
+	closedCh := make(chan error, 1)
+
+	eng, err := Open(dir, Options{
+		SyncMode:                    wal.SyncOff,
+		FlushBytes:                  1 << 20,
+		FlushInterval:               time.Hour,
+		DisableBackgroundCompaction: true,
+		OnError: func(op string, err error) {
+			if op != "flush" {
+				return
+			}
+			once.Do(func() {
+				e := engPtr.Load()
+				closedCh <- e.Close()
+			})
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	engPtr.Store(eng)
+
+	segDir := filepath.Join(dir, "segments")
+	if err := os.Remove(segDir); err != nil {
+		t.Fatalf("remove segments dir: %v", err)
+	}
+	if err := os.WriteFile(segDir, []byte("block"), 0o644); err != nil {
+		t.Fatalf("write blocker file: %v", err)
+	}
+
+	if err := eng.WriteSpans(context.Background(), []model.Span{makeSpan(1)}); err != nil {
+		t.Fatalf("WriteSpans failed: %v", err)
+	}
+	if err := eng.Flush(); err == nil {
+		t.Fatal("expected initial Flush error")
+	}
+
+	select {
+	case <-closedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("OnError calling Close deadlocked")
+	}
+
+	if err := eng.WriteSpans(context.Background(), []model.Span{makeSpan(2)}); !errors.Is(err, ErrEngineClosed) {
+		t.Fatalf("WriteSpans after Close in OnError = %v, want ErrEngineClosed", err)
+	}
+}
+
+func TestEngineSplitBatchAtomicAdmission(t *testing.T) {
+	chunk512K := strings.Repeat("x", 512*1024)
+	makeLargeSpan := func(seq int, numChunks int) model.Span {
+		s := makeSpan(seq)
+		for i := 0; i < numChunks; i++ {
+			s.Attributes = append(s.Attributes, model.StringAttr(fmt.Sprintf("blob-%d", i), chunk512K))
+		}
+		return s
+	}
+
+	t.Run("oversized-batch-commits-atomically-across-threshold", func(t *testing.T) {
+		dir := t.TempDir()
+		eng, err := Open(dir, Options{
+			SyncMode:                    wal.SyncOff,
+			FlushBytes:                  1 << 20,
+			FlushInterval:               time.Hour,
+			DisableBackgroundCompaction: true,
+		})
+		if err != nil {
+			t.Fatalf("Open failed: %v", err)
+		}
+		defer eng.Close()
+
+		segDir := filepath.Join(dir, "segments")
+		if err := os.Remove(segDir); err != nil {
+			t.Fatalf("remove segments dir: %v", err)
+		}
+		if err := os.WriteFile(segDir, []byte("block"), 0o644); err != nil {
+			t.Fatalf("write blocker file: %v", err)
+		}
+
+		ctx := context.Background()
+		if err := eng.WriteSpans(ctx, []model.Span{makeSpan(1)}); err != nil {
+			t.Fatalf("seed WriteSpans failed: %v", err)
+		}
+		if err := eng.Flush(); err == nil {
+			t.Fatal("expected seed Flush to fail")
+		}
+
+		splitBatch := []model.Span{
+			makeLargeSpan(10, 18),
+			makeLargeSpan(11, 18),
+		}
+		if err := eng.WriteSpans(ctx, splitBatch); err != nil {
+			t.Fatalf("split WriteSpans below threshold should commit all chunks atomically, got: %v", err)
+		}
+
+		rejectedBatch := []model.Span{
+			makeLargeSpan(20, 18),
+			makeLargeSpan(21, 18),
+		}
+		if err := eng.WriteSpans(ctx, rejectedBatch); err == nil {
+			t.Fatal("expected split WriteSpans above backpressure threshold to fail")
+		}
+
+		got, err := eng.QuerySpans(0, 0, nil)
+		if err != nil {
+			t.Fatalf("QuerySpans failed: %v", err)
+		}
+		if len(got) != 3 {
+			t.Fatalf("span count = %d, want 3 (seed + 2 committed split spans)", len(got))
+		}
+		for _, s := range got {
+			attr, ok := model.FindAttr(s.Attributes, "seq")
+			if !ok {
+				t.Fatal("missing seq attr")
+			}
+			if attr.IntVal == 20 || attr.IntVal == 21 {
+				t.Fatalf("rejected split span seq %d leaked into memtable", attr.IntVal)
+			}
+		}
+
+		walMem := NewMemtable()
+		if err := wal.Replay(filepath.Join(dir, "wal"), 1, func(lsn uint64, payload []byte) error {
+			return applyWALBatch(walMem, lsn, payload)
+		}); err != nil {
+			t.Fatalf("wal.Replay failed: %v", err)
+		}
+		if len(walMem.snapshot().spans) != 3 {
+			t.Fatalf("WAL span count = %d, want 3", len(walMem.snapshot().spans))
+		}
+	})
+
+	t.Run("oversized-second-item-leaves-no-partial-commit", func(t *testing.T) {
+		dir := t.TempDir()
+		eng, err := Open(dir, Options{
+			SyncMode:                    wal.SyncOff,
+			FlushBytes:                  16 << 20,
+			FlushInterval:               time.Hour,
+			DisableBackgroundCompaction: true,
+		})
+		if err != nil {
+			t.Fatalf("Open failed: %v", err)
+		}
+		defer eng.Close()
+
+		badBatch := []model.Span{
+			makeSpan(1),
+			makeLargeSpan(2, 34),
+		}
+		if err := eng.WriteSpans(context.Background(), badBatch); !errors.Is(err, wal.ErrRecordTooLarge) {
+			t.Fatalf("WriteSpans err = %v, want ErrRecordTooLarge", err)
+		}
+		got, err := eng.QuerySpans(0, 0, nil)
+		if err != nil {
+			t.Fatalf("QuerySpans failed: %v", err)
+		}
+		if len(got) != 0 {
+			t.Fatalf("partial commit leaked %d spans into memtable", len(got))
+		}
+	})
+}
+
+func TestEngineWALFailureUpdatesStatsAndDegraded(t *testing.T) {
+	dir := t.TempDir()
+	errCh := make(chan string, 8)
+	eng, err := Open(dir, Options{
+		SyncMode:                    wal.SyncAlways,
+		WALSegmentSize:              1,
+		FlushBytes:                  1 << 20,
+		FlushInterval:               time.Hour,
+		DisableBackgroundCompaction: true,
+		OnError: func(op string, err error) {
+			if err != nil {
+				select {
+				case errCh <- op:
+				default:
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer eng.Close()
+
+	if err := eng.WriteSpans(context.Background(), []model.Span{makeSpan(1)}); err != nil {
+		t.Fatalf("first WriteSpans failed: %v", err)
+	}
+
+	walDir := filepath.Join(dir, "wal")
+	if err := os.RemoveAll(walDir); err != nil {
+		t.Fatalf("remove wal dir: %v", err)
+	}
+	if err := os.WriteFile(walDir, []byte("block"), 0o644); err != nil {
+		t.Fatalf("block wal dir: %v", err)
+	}
+
+	if err := eng.WriteSpans(context.Background(), []model.Span{makeSpan(2)}); err == nil {
+		t.Fatal("expected WriteSpans to fail on WAL rotation error")
+	}
+
+	st := eng.Stats()
+	if !st.Degraded {
+		t.Fatal("expected Degraded = true after WAL failure")
+	}
+	if st.WALErrors != 1 {
+		t.Fatalf("WALErrors = %d, want 1", st.WALErrors)
+	}
+	if !strings.HasPrefix(st.LastError, "wal: ") {
+		t.Fatalf("LastError = %q, want wal prefix", st.LastError)
+	}
+	select {
+	case op := <-errCh:
+		if op != "wal" {
+			t.Fatalf("OnError op = %q, want wal", op)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for wal OnError callback")
+	}
+}
+
+func TestEngineFlushRetriesManifestDirSyncWhenActiveEmpty(t *testing.T) {
+	dir := t.TempDir()
+	eng, err := Open(dir, Options{
+		SyncMode:                    wal.SyncAlways,
+		FlushBytes:                  1 << 20,
+		FlushInterval:               time.Hour,
+		DisableBackgroundCompaction: true,
+	})
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer eng.Close()
+
+	if err := eng.WriteSpans(context.Background(), []model.Span{makeSpan(1)}); err != nil {
+		t.Fatalf("WriteSpans failed: %v", err)
+	}
+
+	origSync := syncManifestDir
+	defer func() { syncManifestDir = origSync }()
+
+	var failSync atomic.Bool
+	failSync.Store(true)
+	syncManifestDir = func(d string) error {
+		if failSync.Load() {
+			return errors.New("manifest dir fsync failed")
+		}
+		return origSync(d)
+	}
+
+	if err := eng.Flush(); err == nil || !isManifestSyncError(err) {
+		t.Fatalf("first Flush err = %v, want manifestSyncError", err)
+	}
+	if !eng.Stats().Degraded {
+		t.Fatal("expected Degraded = true after manifest dir sync failure")
+	}
+
+	if err := eng.Flush(); err == nil || !isManifestSyncError(err) {
+		t.Fatalf("empty-active Flush while sync failing err = %v, want manifestSyncError", err)
+	}
+	if !eng.Stats().Degraded {
+		t.Fatal("expected Degraded = true while manifest dir sync still failing")
+	}
+
+	failSync.Store(false)
+	if err := eng.Flush(); err != nil {
+		t.Fatalf("empty-active Flush after sync recovery failed: %v", err)
+	}
+	if eng.Stats().Degraded {
+		t.Fatal("expected Degraded = false after empty-active Flush synced manifest dir")
+	}
+}
+
+func TestEngineMaintenanceRestoresManifestSyncDegradedState(t *testing.T) {
+	dir := t.TempDir()
+	eng, err := Open(dir, Options{
+		SyncMode:                    wal.SyncAlways,
+		FlushBytes:                  1 << 20,
+		FlushInterval:               time.Hour,
+		CompactionMinSegments:       2,
+		CompactionMaxBatch:          4,
+		DisableBackgroundCompaction: true,
+	})
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+
+	ctx := context.Background()
+	if err := eng.WriteSpans(ctx, []model.Span{makeSpan(1)}); err != nil {
+		t.Fatalf("WriteSpans 1 failed: %v", err)
+	}
+	if err := eng.Flush(); err != nil {
+		t.Fatalf("Flush 1 failed: %v", err)
+	}
+
+	origSync := syncManifestDir
+	defer func() { syncManifestDir = origSync }()
+
+	var failSync atomic.Bool
+	failSync.Store(true)
+	syncManifestDir = func(d string) error {
+		if failSync.Load() {
+			return errors.New("manifest dir fsync failed")
+		}
+		return origSync(d)
+	}
+
+	if err := eng.WriteSpans(ctx, []model.Span{makeSpan(2)}); err != nil {
+		t.Fatalf("WriteSpans 2 failed: %v", err)
+	}
+	if err := eng.Flush(); err == nil || !isManifestSyncError(err) {
+		t.Fatalf("Flush 2 err = %v, want manifestSyncError", err)
+	}
+	if !eng.Stats().Degraded {
+		t.Fatal("expected Degraded = true after failed flush manifest sync")
+	}
+
+	failSync.Store(false)
+	compacted, err := eng.CompactOnce()
+	if err != nil || !compacted {
+		t.Fatalf("CompactOnce = (%v, %v), want (true, nil)", compacted, err)
+	}
+	if eng.Stats().Degraded {
+		t.Fatal("expected Degraded = false once compaction restored manifest durability")
+	}
+	if err := eng.Flush(); err != nil {
+		t.Fatalf("empty Flush after compaction recovery failed: %v", err)
+	}
+	if err := eng.Close(); err != nil {
+		t.Fatalf("Close after compaction recovery returned stale error: %v", err)
 	}
 }

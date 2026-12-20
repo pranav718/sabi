@@ -48,51 +48,78 @@ type Options struct {
 	ColdTierAfter               time.Duration
 	ObjStore                    objstore.Store
 	Now                         func() time.Time
+	OnError                     func(op string, err error)
 }
 
 type EngineStats struct {
-	LocalSegments   int
-	ColdSegments    int
-	LocalBytes      int64
-	ColdBytes       int64
-	Compactions     uint64
-	ExpiredSegments uint64
-	TieredSegments  uint64
+	LocalSegments    int
+	ColdSegments     int
+	LocalBytes       int64
+	ColdBytes        int64
+	Compactions      uint64
+	ExpiredSegments  uint64
+	TieredSegments   uint64
+	WALSyncs         uint64
+	WALErrors        uint64
+	FlushErrors      uint64
+	CompactionErrors uint64
+	TierErrors       uint64
+	RetentionErrors  uint64
+	LastError        string
+	Degraded         bool
+}
+
+type engineError struct {
+	op  string
+	err error
 }
 
 type Engine struct {
 	dir         string
 	walDir      string
 	segmentsDir string
+	storeID     string
 	opts        Options
 	wal         *wal.WAL
 
-	writeMu    sync.Mutex
-	manifestMu sync.Mutex
-	manifest   *Manifest
+	writeMu          sync.Mutex
+	manifestMu       sync.Mutex
+	manifest         *Manifest
+	manifestDirDirty bool
 
-	mu           sync.RWMutex
-	flushCond    *sync.Cond
-	active       *Memtable
-	flushing     *Memtable
-	segments     []*SegmentReader
-	coldSegments []*ColdSegmentReader
-	segLevels    map[uint64]int
-	compacting   map[uint64]bool
-	nextSegID    uint64
-	closed       bool
-	flushErr     error
+	mu                 sync.RWMutex
+	flushCond          *sync.Cond
+	active             *Memtable
+	flushing           *Memtable
+	segments           []*SegmentReader
+	coldSegments       []*ColdSegmentReader
+	segLevels          map[uint64]int
+	compacting         map[uint64]bool
+	pendingColdDeletes []string
+	nextSegID          uint64
+	closed             bool
+	errChClosed        bool
+	flushErr           error
+	flushSeq           uint64
+	lastErr            string
 
-	compactions     atomic.Uint64
-	expiredSegments atomic.Uint64
-	tieredSegments  atomic.Uint64
+	compactions      atomic.Uint64
+	expiredSegments  atomic.Uint64
+	tieredSegments   atomic.Uint64
+	walPruneErrors   atomic.Uint64
+	flushErrors      atomic.Uint64
+	compactionErrors atomic.Uint64
+	tierErrors       atomic.Uint64
+	retentionErrors  atomic.Uint64
 
 	flushCh chan struct{}
 	stopCh  chan struct{}
+	errCh   chan engineError
 	wg      sync.WaitGroup
 
-	beforeFlush  func()
-	skipWALPrune bool
+	beforeFlush    func()
+	beforeWaitSync func()
+	skipWALPrune   bool
 }
 
 func Open(dir string, opts Options) (*Engine, error) {
@@ -206,8 +233,21 @@ func Open(dir string, opts Options) (*Engine, error) {
 		if m.NextSegID > maxSegID+1 {
 			maxSegID = m.NextSegID - 1
 		}
+		if m.StoreID == "" {
+			id, err := newStoreID()
+			if err != nil {
+				closeSegments()
+				return nil, err
+			}
+			m.StoreID = id
+		}
 	} else {
-		m = newManifest()
+		var err error
+		m, err = newManifest()
+		if err != nil {
+			closeSegments()
+			return nil, err
+		}
 		for _, entry := range entries {
 			sr, err := OpenSegment(entry.dir)
 			if err != nil {
@@ -234,33 +274,13 @@ func Open(dir string, opts Options) (*Engine, error) {
 		}
 	}
 
-	w, err := wal.Open(walDir, wal.Options{
-		SyncMode:     opts.SyncMode,
-		SyncInterval: opts.SyncInterval,
-		SegmentSize:  opts.WALSegmentSize,
-	})
-	if err != nil {
-		closeSegments()
-		return nil, err
-	}
-
 	active := NewMemtable()
-	replayFrom := maxSegLSN + 1
-	err = wal.Replay(walDir, replayFrom, func(lsn uint64, payload []byte) error {
-		return applyWALBatch(active, lsn, payload)
-	})
-	if err != nil {
-		_ = w.Close()
-		closeSegments()
-		return nil, err
-	}
-
 	e := &Engine{
 		dir:          dir,
 		walDir:       walDir,
 		segmentsDir:  segmentsDir,
+		storeID:      m.StoreID,
 		opts:         opts,
-		wal:          w,
 		manifest:     m,
 		active:       active,
 		segments:     segments,
@@ -272,6 +292,38 @@ func Open(dir string, opts Options) (*Engine, error) {
 		stopCh:       make(chan struct{}),
 	}
 	e.flushCond = sync.NewCond(&e.mu)
+	if opts.OnError != nil {
+		e.errCh = make(chan engineError, 64)
+	}
+
+	w, err := wal.Open(walDir, wal.Options{
+		SyncMode:     opts.SyncMode,
+		SyncInterval: opts.SyncInterval,
+		SegmentSize:  opts.WALSegmentSize,
+		MinNextLSN:   maxSegLSN + 1,
+		OnError: func(err error) {
+			e.recordError("wal", err)
+		},
+	})
+	if err != nil {
+		closeSegments()
+		return nil, err
+	}
+	e.wal = w
+
+	replayFrom := maxSegLSN + 1
+	err = wal.Replay(walDir, replayFrom, func(lsn uint64, payload []byte) error {
+		return applyWALBatch(active, lsn, payload)
+	})
+	if err != nil {
+		_ = w.Close()
+		closeSegments()
+		return nil, err
+	}
+
+	if opts.OnError != nil {
+		go e.errorLoop(opts.OnError)
+	}
 
 	e.wg.Add(1)
 	go e.flushLoop()
@@ -280,6 +332,74 @@ func Open(dir string, opts Options) (*Engine, error) {
 		go e.maintenanceLoop()
 	}
 	return e, nil
+}
+
+type encodedChunk[T any] struct {
+	payload []byte
+	items   []T
+}
+
+func splitEncodedChunks[T any](items []T, encode func([]byte, []T) ([]byte, error)) ([]encodedChunk[T], error) {
+	buf, err := encode(nil, items)
+	if err != nil {
+		return nil, err
+	}
+	if len(buf) <= wal.MaxRecordSize {
+		return []encodedChunk[T]{{payload: buf, items: items}}, nil
+	}
+	if len(items) == 1 {
+		return nil, wal.ErrRecordTooLarge
+	}
+	mid := len(items) / 2
+	left, err := splitEncodedChunks(items[:mid], encode)
+	if err != nil {
+		return nil, err
+	}
+	right, err := splitEncodedChunks(items[mid:], encode)
+	if err != nil {
+		return nil, err
+	}
+	return append(left, right...), nil
+}
+
+func writeEncodedChunks[T any](e *Engine, chunks []encodedChunk[T], insert func(*Memtable, uint64, []T)) error {
+	active, err := e.acquireWriteSlot()
+	if err != nil {
+		return err
+	}
+
+	var lastLSN uint64
+	for _, ch := range chunks {
+		lsn, err := e.wal.AppendNoSync(ch.payload)
+		if err != nil {
+			e.writeMu.Unlock()
+			if !errors.Is(err, wal.ErrClosed) {
+				e.recordError("wal", err)
+			}
+			return err
+		}
+		insert(active, lsn, ch.items)
+		lastLSN = lsn
+	}
+	needsRotate := active.ApproxBytes() >= e.opts.FlushBytes
+	e.writeMu.Unlock()
+
+	if e.opts.SyncMode == wal.SyncAlways && lastLSN > 0 {
+		if e.beforeWaitSync != nil {
+			e.beforeWaitSync()
+		}
+		if err := e.wal.WaitSynced(lastLSN); err != nil {
+			if !errors.Is(err, wal.ErrClosed) {
+				e.recordError("wal", err)
+			}
+			return err
+		}
+	}
+
+	if needsRotate {
+		e.tryRotate()
+	}
+	return nil
 }
 
 func (e *Engine) WriteSpans(ctx context.Context, spans []model.Span) error {
@@ -300,40 +420,47 @@ func (e *Engine) WriteSpans(ctx context.Context, spans []model.Span) error {
 	*p = buf
 	if len(buf) > wal.MaxRecordSize {
 		encoding.PutScratchBuf(p)
-		if len(spans) == 1 {
-			return wal.ErrRecordTooLarge
-		}
-		mid := len(spans) / 2
-		if err := e.WriteSpans(ctx, spans[:mid]); err != nil {
+		chunks, err := splitEncodedChunks(spans, encodeSpanBatch)
+		if err != nil {
 			return err
 		}
-		return e.WriteSpans(ctx, spans[mid:])
+		return writeEncodedChunks(e, chunks, (*Memtable).InsertSpans)
 	}
 
-	e.writeMu.Lock()
-	if err := e.checkWritable(); err != nil {
-		e.writeMu.Unlock()
+	active, err := e.acquireWriteSlot()
+	if err != nil {
 		encoding.PutScratchBuf(p)
 		return err
 	}
 
-	lsn, err := e.wal.Append(buf)
+	lsn, err := e.wal.AppendNoSync(buf)
 	encoding.PutScratchBuf(p)
 	if err != nil {
 		e.writeMu.Unlock()
+		if !errors.Is(err, wal.ErrClosed) {
+			e.recordError("wal", err)
+		}
 		return err
 	}
-
-	e.mu.RLock()
-	active := e.active
-	e.mu.RUnlock()
 
 	active.InsertSpans(lsn, spans)
 	needsRotate := active.ApproxBytes() >= e.opts.FlushBytes
 	e.writeMu.Unlock()
 
+	if e.opts.SyncMode == wal.SyncAlways {
+		if e.beforeWaitSync != nil {
+			e.beforeWaitSync()
+		}
+		if err := e.wal.WaitSynced(lsn); err != nil {
+			if !errors.Is(err, wal.ErrClosed) {
+				e.recordError("wal", err)
+			}
+			return err
+		}
+	}
+
 	if needsRotate {
-		e.maybeRotate()
+		e.tryRotate()
 	}
 	return nil
 }
@@ -356,40 +483,47 @@ func (e *Engine) WriteLogs(ctx context.Context, logs []model.LogRecord) error {
 	*p = buf
 	if len(buf) > wal.MaxRecordSize {
 		encoding.PutScratchBuf(p)
-		if len(logs) == 1 {
-			return wal.ErrRecordTooLarge
-		}
-		mid := len(logs) / 2
-		if err := e.WriteLogs(ctx, logs[:mid]); err != nil {
+		chunks, err := splitEncodedChunks(logs, encodeLogBatch)
+		if err != nil {
 			return err
 		}
-		return e.WriteLogs(ctx, logs[mid:])
+		return writeEncodedChunks(e, chunks, (*Memtable).InsertLogs)
 	}
 
-	e.writeMu.Lock()
-	if err := e.checkWritable(); err != nil {
-		e.writeMu.Unlock()
+	active, err := e.acquireWriteSlot()
+	if err != nil {
 		encoding.PutScratchBuf(p)
 		return err
 	}
 
-	lsn, err := e.wal.Append(buf)
+	lsn, err := e.wal.AppendNoSync(buf)
 	encoding.PutScratchBuf(p)
 	if err != nil {
 		e.writeMu.Unlock()
+		if !errors.Is(err, wal.ErrClosed) {
+			e.recordError("wal", err)
+		}
 		return err
 	}
-
-	e.mu.RLock()
-	active := e.active
-	e.mu.RUnlock()
 
 	active.InsertLogs(lsn, logs)
 	needsRotate := active.ApproxBytes() >= e.opts.FlushBytes
 	e.writeMu.Unlock()
 
+	if e.opts.SyncMode == wal.SyncAlways {
+		if e.beforeWaitSync != nil {
+			e.beforeWaitSync()
+		}
+		if err := e.wal.WaitSynced(lsn); err != nil {
+			if !errors.Is(err, wal.ErrClosed) {
+				e.recordError("wal", err)
+			}
+			return err
+		}
+	}
+
 	if needsRotate {
-		e.maybeRotate()
+		e.tryRotate()
 	}
 	return nil
 }
@@ -412,40 +546,47 @@ func (e *Engine) WriteMetrics(ctx context.Context, metrics []model.MetricPoint) 
 	*p = buf
 	if len(buf) > wal.MaxRecordSize {
 		encoding.PutScratchBuf(p)
-		if len(metrics) == 1 {
-			return wal.ErrRecordTooLarge
-		}
-		mid := len(metrics) / 2
-		if err := e.WriteMetrics(ctx, metrics[:mid]); err != nil {
+		chunks, err := splitEncodedChunks(metrics, encodeMetricBatch)
+		if err != nil {
 			return err
 		}
-		return e.WriteMetrics(ctx, metrics[mid:])
+		return writeEncodedChunks(e, chunks, (*Memtable).InsertMetrics)
 	}
 
-	e.writeMu.Lock()
-	if err := e.checkWritable(); err != nil {
-		e.writeMu.Unlock()
+	active, err := e.acquireWriteSlot()
+	if err != nil {
 		encoding.PutScratchBuf(p)
 		return err
 	}
 
-	lsn, err := e.wal.Append(buf)
+	lsn, err := e.wal.AppendNoSync(buf)
 	encoding.PutScratchBuf(p)
 	if err != nil {
 		e.writeMu.Unlock()
+		if !errors.Is(err, wal.ErrClosed) {
+			e.recordError("wal", err)
+		}
 		return err
 	}
-
-	e.mu.RLock()
-	active := e.active
-	e.mu.RUnlock()
 
 	active.InsertMetrics(lsn, metrics)
 	needsRotate := active.ApproxBytes() >= e.opts.FlushBytes
 	e.writeMu.Unlock()
 
+	if e.opts.SyncMode == wal.SyncAlways {
+		if e.beforeWaitSync != nil {
+			e.beforeWaitSync()
+		}
+		if err := e.wal.WaitSynced(lsn); err != nil {
+			if !errors.Is(err, wal.ErrClosed) {
+				e.recordError("wal", err)
+			}
+			return err
+		}
+	}
+
 	if needsRotate {
-		e.maybeRotate()
+		e.tryRotate()
 	}
 	return nil
 }
@@ -459,39 +600,71 @@ func (e *Engine) Flush() error {
 			e.writeMu.Unlock()
 			return ErrEngineClosed
 		}
-		if e.flushErr != nil {
-			err := e.flushErr
-			e.mu.Unlock()
-			e.writeMu.Unlock()
-			return err
-		}
 		if e.flushing == nil {
 			if e.active.Count() == 0 {
 				e.mu.Unlock()
 				e.writeMu.Unlock()
+				e.manifestMu.Lock()
+				if !e.manifestDirDirty {
+					e.manifestMu.Unlock()
+					return nil
+				}
+				syncErr := e.ensureManifestDurableLocked()
+				e.mu.Lock()
+				closed := e.closed
+				if syncErr == nil {
+					if isManifestSyncError(e.flushErr) {
+						e.flushErr = nil
+					}
+				} else {
+					e.flushErr = syncErr
+					e.lastErr = "manifest_sync: " + syncErr.Error()
+				}
+				e.mu.Unlock()
+				e.manifestMu.Unlock()
+				if syncErr != nil {
+					e.flushErrors.Add(1)
+					e.recordError("manifest_sync", syncErr)
+					return syncErr
+				}
+				if closed {
+					return ErrEngineClosed
+				}
 				return nil
 			}
 			e.flushing = e.active
 			e.active = NewMemtable()
-			e.mu.Unlock()
+			seq := e.flushSeq
 			e.writeMu.Unlock()
-			break
+			e.signalFlush()
+			for e.flushSeq == seq && !e.closed {
+				e.flushCond.Wait()
+			}
+			if e.flushSeq == seq {
+				e.mu.Unlock()
+				return ErrEngineClosed
+			}
+			err := e.flushErr
+			e.mu.Unlock()
+			return err
 		}
+		seq := e.flushSeq
 		e.writeMu.Unlock()
-		for e.flushing != nil && !e.closed && e.flushErr == nil {
+		e.signalFlush()
+		for e.flushSeq == seq && !e.closed {
 			e.flushCond.Wait()
+		}
+		if e.flushSeq == seq {
+			e.mu.Unlock()
+			return ErrEngineClosed
+		}
+		if e.flushErr != nil {
+			err := e.flushErr
+			e.mu.Unlock()
+			return err
 		}
 		e.mu.Unlock()
 	}
-
-	e.signalFlush()
-
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	for e.flushing != nil && !e.closed && e.flushErr == nil {
-		e.flushCond.Wait()
-	}
-	return e.flushErr
 }
 
 func (e *Engine) FindTrace(traceID model.TraceID) ([]model.Span, error) {
@@ -764,8 +937,8 @@ func (e *Engine) ColdSegmentCount() int {
 }
 
 func (e *Engine) Stats() EngineStats {
+	walErr := e.wal.Err()
 	e.mu.RLock()
-	defer e.mu.RUnlock()
 	var localBytes int64
 	for _, sr := range e.segments {
 		localBytes += sr.SizeBytes()
@@ -774,14 +947,32 @@ func (e *Engine) Stats() EngineStats {
 	for _, cr := range e.coldSegments {
 		coldBytes += cr.SizeBytes()
 	}
+	localSegments := len(e.segments)
+	coldSegments := len(e.coldSegments)
+	lastErr := e.lastErr
+	degraded := e.flushErr != nil || walErr != nil
+	e.mu.RUnlock()
+
+	if lastErr == "" && walErr != nil {
+		lastErr = "wal: " + walErr.Error()
+	}
+
 	return EngineStats{
-		LocalSegments:   len(e.segments),
-		ColdSegments:    len(e.coldSegments),
-		LocalBytes:      localBytes,
-		ColdBytes:       coldBytes,
-		Compactions:     e.compactions.Load(),
-		ExpiredSegments: e.expiredSegments.Load(),
-		TieredSegments:  e.tieredSegments.Load(),
+		LocalSegments:    localSegments,
+		ColdSegments:     coldSegments,
+		LocalBytes:       localBytes,
+		ColdBytes:        coldBytes,
+		Compactions:      e.compactions.Load(),
+		ExpiredSegments:  e.expiredSegments.Load(),
+		TieredSegments:   e.tieredSegments.Load(),
+		WALSyncs:         e.wal.SyncCount(),
+		WALErrors:        e.wal.ErrCount() + e.walPruneErrors.Load(),
+		FlushErrors:      e.flushErrors.Load(),
+		CompactionErrors: e.compactionErrors.Load(),
+		TierErrors:       e.tierErrors.Load(),
+		RetentionErrors:  e.retentionErrors.Load(),
+		LastError:        lastErr,
+		Degraded:         degraded,
 	}
 }
 
@@ -800,6 +991,12 @@ func (e *Engine) Close() error {
 
 	close(e.stopCh)
 	e.wg.Wait()
+	if e.errCh != nil {
+		e.mu.Lock()
+		e.errChClosed = true
+		close(e.errCh)
+		e.mu.Unlock()
+	}
 
 	var firstErr error
 	if err := e.wal.Close(); err != nil {
@@ -826,42 +1023,73 @@ func (e *Engine) Close() error {
 	return firstErr
 }
 
-func (e *Engine) checkWritable() error {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	if e.closed {
-		return ErrEngineClosed
-	}
-	return e.flushErr
-}
-
-func (e *Engine) maybeRotate() {
+func (e *Engine) acquireWriteSlot() (*Memtable, error) {
 	for {
 		e.writeMu.Lock()
 		e.mu.Lock()
-		if e.closed || e.flushErr != nil || e.active.ApproxBytes() < e.opts.FlushBytes {
+		if e.closed {
 			e.mu.Unlock()
 			e.writeMu.Unlock()
-			return
+			return nil, ErrEngineClosed
 		}
-		if e.flushing == nil {
-			e.flushing = e.active
-			e.active = NewMemtable()
-			e.mu.Unlock()
+		if e.active.ApproxBytes() >= e.opts.FlushBytes*2 && e.flushing != nil {
+			seq := e.flushSeq
 			e.writeMu.Unlock()
 			e.signalFlush()
-			return
-		}
-		if e.active.ApproxBytes() < e.opts.FlushBytes*2 {
+			for e.flushSeq == seq && e.flushing != nil && !e.closed {
+				e.flushCond.Wait()
+			}
+			if e.closed {
+				e.mu.Unlock()
+				return nil, ErrEngineClosed
+			}
+			if e.flushErr != nil {
+				err := e.flushErr
+				e.mu.Unlock()
+				return nil, err
+			}
 			e.mu.Unlock()
-			e.writeMu.Unlock()
-			return
+			continue
 		}
-		e.writeMu.Unlock()
-		for e.flushing != nil && !e.closed && e.flushErr == nil {
-			e.flushCond.Wait()
-		}
+		active := e.active
 		e.mu.Unlock()
+		return active, nil
+	}
+}
+
+func (e *Engine) tryRotate() {
+	e.writeMu.Lock()
+	e.mu.Lock()
+	rotate := !e.closed && e.flushing == nil && e.active.ApproxBytes() >= e.opts.FlushBytes
+	if rotate {
+		e.flushing = e.active
+		e.active = NewMemtable()
+	}
+	e.mu.Unlock()
+	e.writeMu.Unlock()
+	if rotate {
+		e.signalFlush()
+	}
+}
+
+func (e *Engine) recordError(op string, err error) {
+	if err == nil {
+		return
+	}
+	e.mu.Lock()
+	e.lastErr = op + ": " + err.Error()
+	if e.errCh != nil && !e.errChClosed {
+		select {
+		case e.errCh <- engineError{op: op, err: err}:
+		default:
+		}
+	}
+	e.mu.Unlock()
+}
+
+func (e *Engine) errorLoop(fn func(string, error)) {
+	for ev := range e.errCh {
+		fn(ev.op, ev.err)
 	}
 }
 
@@ -882,10 +1110,19 @@ func (e *Engine) maintenanceLoop() {
 		case <-e.stopCh:
 			return
 		case <-ticker.C:
-			_, _ = e.CompactOnce()
+			if _, err := e.CompactOnce(); err != nil && !errors.Is(err, ErrEngineClosed) && !isManifestSyncError(err) {
+				e.compactionErrors.Add(1)
+				e.recordError("compact", err)
+			}
 			now := e.opts.Now()
-			_, _ = e.TierColdSegments(context.Background(), now)
-			_, _ = e.EnforceRetention(now)
+			if _, err := e.TierColdSegments(context.Background(), now); err != nil && !errors.Is(err, ErrEngineClosed) && !isManifestSyncError(err) {
+				e.tierErrors.Add(1)
+				e.recordError("tier", err)
+			}
+			if _, err := e.EnforceRetention(now); err != nil && !errors.Is(err, ErrEngineClosed) && !isManifestSyncError(err) && !isColdDeleteError(err) {
+				e.retentionErrors.Add(1)
+				e.recordError("retention", err)
+			}
 		}
 	}
 }
@@ -912,7 +1149,7 @@ func (e *Engine) flushLoop() {
 func (e *Engine) tryRotateForPeriodicFlush() {
 	e.writeMu.Lock()
 	e.mu.Lock()
-	if !e.closed && e.flushErr == nil && e.flushing == nil && e.active.Count() > 0 {
+	if !e.closed && e.flushing == nil && e.active.Count() > 0 {
 		e.flushing = e.active
 		e.active = NewMemtable()
 	}
@@ -923,7 +1160,7 @@ func (e *Engine) tryRotateForPeriodicFlush() {
 func (e *Engine) drainFlushingSlot() {
 	e.mu.Lock()
 	slot := e.flushing
-	if slot == nil || e.flushErr != nil {
+	if slot == nil {
 		e.mu.Unlock()
 		return
 	}
@@ -938,8 +1175,15 @@ func (e *Engine) drainFlushingSlot() {
 	}
 
 	snap := slot.snapshot()
-	segDir, _, err := writeSegment(e.segmentsDir, segID, snap)
+	var segDir string
 	var sr *SegmentReader
+	var err error
+	if e.opts.SyncMode == wal.SyncAlways && snap.maxLSN > 0 {
+		err = e.wal.WaitSynced(snap.maxLSN)
+	}
+	if err == nil {
+		segDir, _, err = writeSegment(e.segmentsDir, segID, snap)
+	}
 	if err == nil {
 		sr, err = OpenSegment(segDir)
 	}
@@ -955,32 +1199,52 @@ func (e *Engine) drainFlushingSlot() {
 			candidate.MaxLSN = snap.maxLSN
 		}
 		err = saveManifest(e.dir, candidate)
-		if err == nil {
+		if err == nil || isManifestSyncError(err) {
+			syncErr := err
+			e.manifestDirDirty = syncErr != nil
 			e.manifest = candidate
 			e.mu.Lock()
 			e.segments = append(e.segments, sr)
 			e.segLevels[segID] = 0
 			e.flushing = nil
+			e.flushErr = syncErr
+			if syncErr != nil {
+				e.lastErr = "manifest_sync: " + syncErr.Error()
+			}
+			e.flushSeq++
 			e.flushCond.Broadcast()
 			e.mu.Unlock()
 			e.manifestMu.Unlock()
+			if syncErr != nil {
+				e.flushErrors.Add(1)
+				e.recordError("manifest_sync", syncErr)
+				return
+			}
 			if !skipPrune && snap.maxLSN > 0 {
-				_ = e.wal.DeleteBefore(snap.maxLSN)
+				if perr := e.wal.DeleteBefore(snap.maxLSN); perr != nil && !errors.Is(perr, wal.ErrClosed) {
+					e.walPruneErrors.Add(1)
+					e.recordError("wal_prune", perr)
+				}
 			}
 			return
 		}
 		e.manifestMu.Unlock()
 	}
 
-	e.mu.Lock()
 	if sr != nil {
 		sr.MarkDeleteOnRelease()
 		_ = sr.Close()
+	} else if segDir != "" {
+		_ = os.RemoveAll(segDir)
 	}
+	e.flushErrors.Add(1)
+	e.mu.Lock()
 	e.flushErr = err
-	e.flushing = nil
+	e.lastErr = "flush: " + err.Error()
+	e.flushSeq++
 	e.flushCond.Broadcast()
 	e.mu.Unlock()
+	e.recordError("flush", err)
 }
 
 func (e *Engine) acquireReadView() ([]*SegmentReader, []*ColdSegmentReader, *Memtable, *Memtable, error) {

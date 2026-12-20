@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -83,6 +85,63 @@ func TestLocalStoreCRUDAndRange(t *testing.T) {
 		if err := store.Put(ctx, bad, bytes.NewReader([]byte("x")), 1); !errors.Is(err, ErrInvalidKey) {
 			t.Fatalf("expected ErrInvalidKey for %q, got %v", bad, err)
 		}
+	}
+}
+
+func TestLocalStoreRejectsSymlinks(t *testing.T) {
+	ctx := context.Background()
+	outside := t.TempDir()
+	outsideSegs := filepath.Join(outside, "segments")
+	if err := os.MkdirAll(outsideSegs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outsideFile := filepath.Join(outside, "secret.col")
+	if err := os.WriteFile(outsideFile, []byte("keep-me"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	root := t.TempDir()
+	if err := os.Symlink(outsideSegs, filepath.Join(root, "segments")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(root, "leaf.col")); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := NewLocalStore(root)
+	if err != nil {
+		t.Fatalf("NewLocalStore: %v", err)
+	}
+
+	for _, key := range []string{"segments/seg-001/data.col", "leaf.col"} {
+		if err := store.Put(ctx, key, bytes.NewReader([]byte("overwrite")), 9); !errors.Is(err, ErrInvalidKey) {
+			t.Fatalf("Put(%q) = %v, want ErrInvalidKey", key, err)
+		}
+		if _, err := store.Get(ctx, key); !errors.Is(err, ErrInvalidKey) {
+			t.Fatalf("Get(%q) = %v, want ErrInvalidKey", key, err)
+		}
+		if _, err := store.GetRange(ctx, key, 0, 4); !errors.Is(err, ErrInvalidKey) {
+			t.Fatalf("GetRange(%q) = %v, want ErrInvalidKey", key, err)
+		}
+		if _, err := store.Stat(ctx, key); !errors.Is(err, ErrInvalidKey) {
+			t.Fatalf("Stat(%q) = %v, want ErrInvalidKey", key, err)
+		}
+		if err := store.Delete(ctx, key); !errors.Is(err, ErrInvalidKey) {
+			t.Fatalf("Delete(%q) = %v, want ErrInvalidKey", key, err)
+		}
+	}
+
+	data, err := os.ReadFile(outsideFile)
+	if err != nil || string(data) != "keep-me" {
+		t.Fatalf("outside file modified: data=%q err=%v", data, err)
+	}
+
+	listed, err := store.List(ctx, "")
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(listed) != 0 {
+		t.Fatalf("List returned symlink entries: %+v", listed)
 	}
 }
 

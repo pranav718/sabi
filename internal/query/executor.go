@@ -91,7 +91,7 @@ func (e *Executor) ExecutePlan(plan *ExecutionPlan, opts ExecOptions) (*Result, 
 	}
 	matched := len(spans)
 	if plan.NeedsPostFilter && plan.Query.Filter != nil {
-		match := prepareFilter(plan.Query.Filter)
+		match := PrepareFilter(plan.Query.Filter)
 		matched = 0
 		for i := range spans {
 			if !match(&spans[i]) {

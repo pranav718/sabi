@@ -197,3 +197,56 @@ func (s *Server) services(w http.ResponseWriter, r *http.Request) {
 	slices.Sort(services)
 	respond(w, 200, map[string]any{"services": services})
 }
+
+type statsResponse struct {
+	LocalSegments    int    `json:"local_segments"`
+	ColdSegments     int    `json:"cold_segments"`
+	LocalBytes       int64  `json:"local_bytes"`
+	ColdBytes        int64  `json:"cold_bytes"`
+	Compactions      uint64 `json:"compactions"`
+	ExpiredSegments  uint64 `json:"expired_segments"`
+	TieredSegments   uint64 `json:"tiered_segments"`
+	WALSyncs         uint64 `json:"wal_syncs"`
+	WALErrors        uint64 `json:"wal_errors"`
+	FlushErrors      uint64 `json:"flush_errors"`
+	CompactionErrors uint64 `json:"compaction_errors"`
+	TierErrors       uint64 `json:"tier_errors"`
+	RetentionErrors  uint64 `json:"retention_errors"`
+	LastError        string `json:"last_error,omitempty"`
+	Degraded         bool   `json:"degraded"`
+	TailSubscribers  int    `json:"tail_subscribers"`
+	TailDropped      uint64 `json:"tail_dropped"`
+}
+
+func (s *Server) healthz(w http.ResponseWriter, r *http.Request) {
+	st := s.engine.Stats()
+	if st.Degraded {
+		respond(w, http.StatusServiceUnavailable, map[string]string{"status": "degraded", "error": st.LastError})
+		return
+	}
+	respond(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
+	es := s.engine.Stats()
+	ts := s.tail.Stats()
+	respond(w, http.StatusOK, statsResponse{
+		LocalSegments:    es.LocalSegments,
+		ColdSegments:     es.ColdSegments,
+		LocalBytes:       es.LocalBytes,
+		ColdBytes:        es.ColdBytes,
+		Compactions:      es.Compactions,
+		ExpiredSegments:  es.ExpiredSegments,
+		TieredSegments:   es.TieredSegments,
+		WALSyncs:         es.WALSyncs,
+		WALErrors:        es.WALErrors,
+		FlushErrors:      es.FlushErrors,
+		CompactionErrors: es.CompactionErrors,
+		TierErrors:       es.TierErrors,
+		RetentionErrors:  es.RetentionErrors,
+		LastError:        es.LastError,
+		Degraded:         es.Degraded,
+		TailSubscribers:  ts.Subscribers,
+		TailDropped:      ts.Dropped,
+	})
+}

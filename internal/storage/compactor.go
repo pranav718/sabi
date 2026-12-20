@@ -176,13 +176,15 @@ func (e *Engine) CompactOnce() (bool, error) {
 	if maxLSN > candidate.MaxLSN {
 		candidate.MaxLSN = maxLSN
 	}
-	if err := saveManifest(e.dir, candidate); err != nil {
+	syncErr := saveManifest(e.dir, candidate)
+	if syncErr != nil && !isManifestSyncError(syncErr) {
 		e.manifestMu.Unlock()
 		newSR.MarkDeleteOnRelease()
 		_ = newSR.Close()
 		e.abortCompactionPlan(plan)
-		return false, err
+		return false, syncErr
 	}
+	e.manifestDirDirty = syncErr != nil
 
 	e.manifest = candidate
 	e.mu.Lock()
@@ -203,13 +205,23 @@ func (e *Engine) CompactOnce() (bool, error) {
 	}
 	e.segLevels[plan.newID] = plan.targetLevel
 	e.compactions.Add(1)
+	if syncErr == nil && isManifestSyncError(e.flushErr) {
+		e.flushErr = nil
+	}
 	e.mu.Unlock()
 	e.manifestMu.Unlock()
 
 	for _, sr := range plan.inputs {
-		sr.MarkDeleteOnRelease()
+		if syncErr == nil {
+			sr.MarkDeleteOnRelease()
+		}
 		_ = sr.Close()
 		_ = sr.DecRef()
+	}
+	if syncErr != nil {
+		e.compactionErrors.Add(1)
+		e.recordError("manifest_sync", syncErr)
+		return true, syncErr
 	}
 	return true, nil
 }

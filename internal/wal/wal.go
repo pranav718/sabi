@@ -27,30 +27,38 @@ const (
 var (
 	ErrClosed         = errors.New("wal: closed")
 	ErrRecordTooLarge = errors.New("wal: record too large")
+	ErrInvalidLSN     = errors.New("wal: lsn not written")
 )
 
 type Options struct {
 	SyncMode     SyncMode
 	SyncInterval time.Duration
 	SegmentSize  int64
+	MinNextLSN   uint64
+	OnError      func(error)
 }
 
 type WAL struct {
 	dir  string
 	opts Options
 
-	mu         sync.Mutex
-	cond       *sync.Cond
-	f          *os.File
-	segSize    int64
-	nextLSN    uint64
-	writtenLSN uint64
-	syncedLSN  uint64
-	syncing    bool
-	closed     bool
-	err        error
-	buf        []byte
-	syncCount  uint64
+	pruneMu sync.Mutex
+
+	mu             sync.Mutex
+	cond           *sync.Cond
+	f              *os.File
+	segSize        int64
+	activeFirstLSN uint64
+	nextLSN        uint64
+	writtenLSN     uint64
+	syncedLSN      uint64
+	syncing        bool
+	closed         bool
+	err            error
+	errCount       uint64
+	buf            []byte
+	syncCount      uint64
+	beforeSync     func()
 
 	done chan struct{}
 	wg   sync.WaitGroup
@@ -75,12 +83,14 @@ func Open(dir string, opts Options) (*WAL, error) {
 	w.cond = sync.NewCond(&w.mu)
 
 	if len(segs) == 0 {
-		f, err := createSegment(dir, 1)
+		first := max(uint64(1), opts.MinNextLSN)
+		f, err := createSegment(dir, first)
 		if err != nil {
 			return nil, err
 		}
 		w.f = f
-		w.nextLSN = 1
+		w.activeFirstLSN = first
+		w.nextLSN = first
 	} else {
 		last := segs[len(segs)-1]
 		res, err := scanSegment(last, true, 0, nil)
@@ -103,9 +113,23 @@ func Open(dir string, opts Options) (*WAL, error) {
 		}
 		w.f = f
 		w.segSize = res.validEnd
+		w.activeFirstLSN = last.firstLSN
 		w.nextLSN = last.firstLSN
 		if res.lastLSN != 0 {
 			w.nextLSN = res.lastLSN + 1
+		}
+		if opts.MinNextLSN > w.nextLSN {
+			if err := f.Close(); err != nil {
+				return nil, err
+			}
+			nf, err := createSegment(dir, opts.MinNextLSN)
+			if err != nil {
+				return nil, err
+			}
+			w.f = nf
+			w.segSize = 0
+			w.activeFirstLSN = opts.MinNextLSN
+			w.nextLSN = opts.MinNextLSN
 		}
 	}
 
@@ -120,6 +144,14 @@ func Open(dir string, opts Options) (*WAL, error) {
 }
 
 func (w *WAL) Append(payload []byte) (uint64, error) {
+	return w.appendRecord(payload, w.opts.SyncMode == SyncAlways)
+}
+
+func (w *WAL) AppendNoSync(payload []byte) (uint64, error) {
+	return w.appendRecord(payload, false)
+}
+
+func (w *WAL) appendRecord(payload []byte, sync bool) (uint64, error) {
 	if len(payload) > MaxRecordSize {
 		return 0, ErrRecordTooLarge
 	}
@@ -148,6 +180,7 @@ func (w *WAL) Append(payload []byte) (uint64, error) {
 	w.buf = appendFrame(w.buf[:0], lsn, payload)
 	if _, err := w.f.Write(w.buf); err != nil {
 		w.err = fmt.Errorf("wal: write: %w", err)
+		w.errCount++
 		return 0, w.err
 	}
 	if cap(w.buf) > maxRetainedBuf {
@@ -157,13 +190,43 @@ func (w *WAL) Append(payload []byte) (uint64, error) {
 	w.writtenLSN = lsn
 	w.segSize += frameLen
 
-	if w.opts.SyncMode != SyncAlways {
+	if !sync {
 		return lsn, nil
 	}
 	if err := w.waitSyncedLocked(lsn); err != nil {
 		return 0, err
 	}
 	return lsn, nil
+}
+
+func (w *WAL) WaitSynced(lsn uint64) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.syncedLSN >= lsn {
+		return nil
+	}
+	if w.err != nil {
+		return w.err
+	}
+	if w.closed {
+		return ErrClosed
+	}
+	if lsn > w.writtenLSN {
+		return ErrInvalidLSN
+	}
+	return w.waitSyncedLocked(lsn)
+}
+
+func (w *WAL) Err() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.err
+}
+
+func (w *WAL) ErrCount() uint64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.errCount
 }
 
 func (w *WAL) Sync() error {
@@ -175,6 +238,12 @@ func (w *WAL) Sync() error {
 	return w.waitSyncedLocked(w.writtenLSN)
 }
 
+func (w *WAL) SyncCount() uint64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.syncCount
+}
+
 func (w *WAL) LastLSN() uint64 {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -182,18 +251,25 @@ func (w *WAL) LastLSN() uint64 {
 }
 
 func (w *WAL) DeleteBefore(upToLSN uint64) error {
+	w.pruneMu.Lock()
+	defer w.pruneMu.Unlock()
+
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	if err := w.usableLocked(); err != nil {
+		w.mu.Unlock()
 		return err
 	}
+	activeFirst := w.activeFirstLSN
+	w.mu.Unlock()
+
 	segs, err := listSegments(w.dir)
 	if err != nil {
 		return err
 	}
 	removed := false
 	for i := 0; i < len(segs)-1; i++ {
-		if segs[i+1].firstLSN-1 <= upToLSN {
+		nextFirst := segs[i+1].firstLSN
+		if nextFirst <= activeFirst && nextFirst-1 <= upToLSN {
 			if err := os.Remove(segs[i].path); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
@@ -221,6 +297,7 @@ func (w *WAL) Close() error {
 		if serr := w.f.Sync(); serr != nil {
 			err = fmt.Errorf("wal: fsync: %w", serr)
 			w.err = err
+			w.errCount++
 		} else {
 			w.syncedLSN = w.writtenLSN
 		}
@@ -262,13 +339,17 @@ func (w *WAL) waitSyncedLocked(lsn uint64) error {
 
 func (w *WAL) syncLocked() {
 	w.syncing = true
-	f, target := w.f, w.writtenLSN
+	f, target, beforeSync := w.f, w.writtenLSN, w.beforeSync
 	w.mu.Unlock()
+	if beforeSync != nil {
+		beforeSync()
+	}
 	err := f.Sync()
 	w.mu.Lock()
 	w.syncing = false
 	w.syncCount++
 	if err != nil {
+		w.errCount++
 		if w.err == nil {
 			w.err = fmt.Errorf("wal: fsync: %w", err)
 		}
@@ -281,6 +362,7 @@ func (w *WAL) syncLocked() {
 func (w *WAL) rotateLocked() error {
 	if err := w.f.Sync(); err != nil {
 		w.err = fmt.Errorf("wal: fsync: %w", err)
+		w.errCount++
 		return w.err
 	}
 	w.syncCount++
@@ -288,14 +370,17 @@ func (w *WAL) rotateLocked() error {
 	w.cond.Broadcast()
 	if err := w.f.Close(); err != nil {
 		w.err = fmt.Errorf("wal: close segment: %w", err)
+		w.errCount++
 		return w.err
 	}
 	f, err := createSegment(w.dir, w.nextLSN)
 	if err != nil {
 		w.err = fmt.Errorf("wal: create segment: %w", err)
+		w.errCount++
 		return w.err
 	}
 	w.f = f
+	w.activeFirstLSN = w.nextLSN
 	w.segSize = 0
 	return nil
 }
@@ -310,11 +395,20 @@ func (w *WAL) syncLoop() {
 			return
 		case <-t.C:
 		}
+		var bgErr error
+		var onErr func(error)
 		w.mu.Lock()
 		if !w.closed && w.err == nil && !w.syncing && w.writtenLSN > w.syncedLSN {
 			w.syncLocked()
+			if w.err != nil {
+				bgErr = w.err
+				onErr = w.opts.OnError
+			}
 		}
 		w.mu.Unlock()
+		if bgErr != nil && onErr != nil {
+			go onErr(bgErr)
+		}
 	}
 }
 
