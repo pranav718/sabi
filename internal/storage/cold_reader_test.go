@@ -156,6 +156,12 @@ func TestColdLegacySpanLayout(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(all, want) || counted.rngCalls.Load()-calls != 1 {
 		t.Fatalf("legacy scan: %v, %d ranges, %v", all, counted.rngCalls.Load()-calls, err)
 	}
+	e := &Engine{coldSegments: []*ColdSegmentReader{reader}, active: NewMemtable()}
+	checkProjection(t, e, 0, 0, nil)
+	projected, err := e.TopologySpansContext(ctx, 0, 0)
+	if err != nil || len(projected) != len(want) || projected[2].ParentSpanID != want[2].ParentSpanID || projected[2].ServiceName != "db" {
+		t.Fatalf("legacy topology: %v, %v", projected, err)
+	}
 	trace := []model.Span{want[0], want[2]}
 	calls = counted.rngCalls.Load()
 	rows, err := reader.ReadSpansByRows(ctx, []uint32{0, 2})

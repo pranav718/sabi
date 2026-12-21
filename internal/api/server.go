@@ -58,3 +58,11 @@ func (s requestStore) FindTrace(id model.TraceID) ([]model.Span, error) {
 func (s requestStore) QuerySpans(start, end int64, expr *index.Expr) ([]model.Span, error) {
 	return s.engine.QuerySpansContext(s.ctx, start, end, expr)
 }
+
+func (s requestStore) CountSpans(start, end int64, expr *index.Expr) (int, error) {
+	return s.engine.CountSpansContext(s.ctx, start, end, expr)
+}
+
+func (s requestStore) SpanDurations(start, end int64, expr *index.Expr) ([]float64, error) {
+	return s.engine.SpanDurationsContext(s.ctx, start, end, expr)
+}

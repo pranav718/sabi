@@ -95,6 +95,20 @@ func TestSearchHandler(t *testing.T) {
 	if agg.Matched != 3 || len(agg.Groups) != 1 || agg.Groups[0].Group != "web" || agg.Groups[0].Value != 2 {
 		t.Fatal(agg)
 	}
+	for _, tc := range []struct {
+		query string
+		n     int
+		value float64
+	}{
+		{"service=web | count()", 1, 1},
+		{"| p50(duration)", 2, 32.5},
+		{"service=db | p99(duration)", 1, 15},
+	} {
+		get(t, s, "/api/search?start=120&end=120&q="+url.QueryEscape(tc.query), 200, &agg)
+		if agg.Matched != tc.n || len(agg.Groups) != 1 || agg.Groups[0].Count != tc.n || agg.Groups[0].Value != tc.value {
+			t.Fatalf("%s: %+v", tc.query, agg)
+		}
+	}
 	for _, p := range []string{"q=service%3D", "limit=0", "limit=10001", "start=2&end=1", "end=-1", "start=now"} {
 		get(t, s, "/api/search?"+p, 400, nil)
 	}
@@ -141,6 +155,10 @@ func TestServiceGraph(t *testing.T) {
 	}
 	get(t, s, "/api/services?start=200", 200, &list)
 	if !slices.Equal(list.Services, []string{"web"}) {
+		t.Fatal(list)
+	}
+	get(t, s, "/api/services?start=301", 200, &list)
+	if list.Services == nil || len(list.Services) != 0 {
 		t.Fatal(list)
 	}
 	var g topology.Graph
@@ -342,5 +360,18 @@ func TestHealthzDegradedOnStickyWALError(t *testing.T) {
 	get(t, s, "/api/stats", 200, &st)
 	if !st.Degraded || st.WALErrors < 1 || st.LastError == "" {
 		t.Fatalf("unexpected degraded stats on WAL error: %+v", st)
+	}
+}
+
+func TestProjectedRequestCancellation(t *testing.T) {
+	s := fixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, path := range []string{"/api/services", "/api/topology", "/api/search?q=%7Ccount()", "/api/search?q=%7Cp99(duration)"} {
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodGet, path, nil))
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("%s: %d", path, w.Code)
+		}
 	}
 }

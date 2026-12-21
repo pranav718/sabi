@@ -20,6 +20,14 @@ type SpanStore interface {
 	QuerySpans(minTime, maxTime int64, expr *index.Expr) ([]model.Span, error)
 }
 
+type spanCounter interface {
+	CountSpans(minTime, maxTime int64, expr *index.Expr) (int, error)
+}
+
+type spanDurationReader interface {
+	SpanDurations(minTime, maxTime int64, expr *index.Expr) ([]float64, error)
+}
+
 type ExecOptions struct {
 	MinTime   int64
 	MaxTime   int64
@@ -63,6 +71,27 @@ func (e *Executor) ExecutePlan(plan *ExecutionPlan, opts ExecOptions) (*Result, 
 		maxGroups = DefaultMaxGroups
 	}
 
+	agg := plan.Query.Agg
+	ungrouped := agg != nil && index.NormalizeTerm(agg.GroupBy) == ""
+	countOnly := ungrouped && agg.Func == AggCount
+	if ungrouped && plan.TraceID == nil && !plan.NeedsPostFilter {
+		if c, ok := e.store.(spanCounter); ok && countOnly {
+			n, err := c.CountSpans(opts.MinTime, opts.MaxTime, plan.IndexExpr)
+			if err != nil {
+				return nil, err
+			}
+			return countResult(n), nil
+		}
+		if d, ok := e.store.(spanDurationReader); ok && agg.Func >= AggP50 && agg.Func <= AggP99 && index.NormalizeTerm(agg.Field) == "duration" {
+			vals, err := d.SpanDurations(opts.MinTime, opts.MaxTime, plan.IndexExpr)
+			if err != nil {
+				return nil, err
+			}
+			b := aggBucket{count: len(vals), vals: vals}
+			return b.ungroupedResult(agg.Func), nil
+		}
+	}
+
 	var spans []model.Span
 	var err error
 
@@ -81,9 +110,7 @@ func (e *Executor) ExecutePlan(plan *ExecutionPlan, opts ExecOptions) (*Result, 
 		}
 	}
 
-	agg := plan.Query.Agg
 	keep := len(spans)
-	countOnly := agg != nil && agg.Func == AggCount && index.NormalizeTerm(agg.GroupBy) == ""
 	if countOnly {
 		keep = 0
 	} else if agg == nil && plan.Query.Limit > 0 {
@@ -104,11 +131,7 @@ func (e *Executor) ExecutePlan(plan *ExecutionPlan, opts ExecOptions) (*Result, 
 		}
 	}
 	if countOnly {
-		groups := []GroupResult{}
-		if matched != 0 {
-			groups = append(groups, GroupResult{Count: matched, Value: float64(matched)})
-		}
-		return &Result{Groups: groups, Matched: matched}, nil
+		return countResult(matched), nil
 	}
 	spans = spans[:min(keep, matched)]
 	if agg == nil {
@@ -132,6 +155,19 @@ func (e *Executor) ExecutePlan(plan *ExecutionPlan, opts ExecOptions) (*Result, 
 		Groups:  groups,
 		Matched: matched,
 	}, nil
+}
+
+func countResult(n int) *Result {
+	b := aggBucket{count: n, value: float64(n)}
+	return b.ungroupedResult(AggCount)
+}
+
+func (b *aggBucket) ungroupedResult(fn AggFunc) *Result {
+	groups := []GroupResult{}
+	if b.count > 0 {
+		groups = append(groups, b.result(fn, ""))
+	}
+	return &Result{Matched: b.count, Groups: groups}
 }
 
 type aggBucket struct {

@@ -634,44 +634,9 @@ func (cr *ColdSegmentReader) ReadSpans(ctx context.Context) ([]model.Span, error
 
 		base := len(out)
 		out = out[:base+n]
-		traceIDs, err := read(colSpanTraceID)
-		if err != nil {
+		if err := readSpanIDsAndStatus(read, out[base:]); err != nil {
 			return nil, err
 		}
-		if len(traceIDs) != n*16 {
-			return nil, fmt.Errorf("%w: bad cold span trace ids", ErrCorruptSegment)
-		}
-		for i := 0; i < n; i++ {
-			copy(out[base+i].TraceID[:], traceIDs[i*16:(i+1)*16])
-		}
-		spanIDs, err := read(colSpanSpanID)
-		if err != nil {
-			return nil, err
-		}
-		if len(spanIDs) != n*8 {
-			return nil, fmt.Errorf("%w: bad cold span ids", ErrCorruptSegment)
-		}
-		for i := 0; i < n; i++ {
-			copy(out[base+i].SpanID[:], spanIDs[i*8:(i+1)*8])
-		}
-		parentIDs, err := read(colSpanParentID)
-		if err != nil {
-			return nil, err
-		}
-		if len(parentIDs) != n*8 {
-			return nil, fmt.Errorf("%w: bad cold span parent ids", ErrCorruptSegment)
-		}
-		for i := 0; i < n; i++ {
-			copy(out[base+i].ParentSpanID[:], parentIDs[i*8:(i+1)*8])
-		}
-		kindStatus, err := read(colSpanKindStatus)
-		if err != nil {
-			return nil, err
-		}
-		if len(kindStatus) != n*2 {
-			return nil, fmt.Errorf("%w: bad cold span kind/status", ErrCorruptSegment)
-		}
-
 		for i := 0; i < n; i++ {
 			s := &out[base+i]
 			s.StartTime = starts[i]
@@ -679,12 +644,57 @@ func (cr *ColdSegmentReader) ReadSpans(ctx context.Context) ([]model.Span, error
 			s.ServiceName = services[i]
 			s.Name = names[i]
 			s.StatusMsg = msgs[i]
-			s.Kind = model.SpanKind(kindStatus[i*2])
-			s.Status = model.StatusCode(kindStatus[i*2+1])
 			s.Attributes = attrs[i]
 		}
 	}
 	return out, nil
+}
+
+func readSpanIDsAndStatus(read func(string) ([]byte, error), out []model.Span) error {
+	n := len(out)
+	traceIDs, err := read(colSpanTraceID)
+	if err != nil {
+		return err
+	}
+	if len(traceIDs) != n*16 {
+		return fmt.Errorf("%w: bad span trace ids", ErrCorruptSegment)
+	}
+	for i := 0; i < n; i++ {
+		copy(out[i].TraceID[:], traceIDs[i*16:(i+1)*16])
+	}
+	spanIDs, err := read(colSpanSpanID)
+	if err != nil {
+		return err
+	}
+	if len(spanIDs) != n*8 {
+		return fmt.Errorf("%w: bad span ids", ErrCorruptSegment)
+	}
+	for i := 0; i < n; i++ {
+		copy(out[i].SpanID[:], spanIDs[i*8:(i+1)*8])
+	}
+	parentIDs, err := read(colSpanParentID)
+	if err != nil {
+		return err
+	}
+	if len(parentIDs) != n*8 {
+		return fmt.Errorf("%w: bad span parent ids", ErrCorruptSegment)
+	}
+	for i := 0; i < n; i++ {
+		copy(out[i].ParentSpanID[:], parentIDs[i*8:(i+1)*8])
+	}
+	kindStatus, err := read(colSpanKindStatus)
+	if err != nil {
+		return err
+	}
+	if len(kindStatus) != n*2 {
+		return fmt.Errorf("%w: bad span kind/status", ErrCorruptSegment)
+	}
+
+	for i := range out {
+		out[i].Kind = model.SpanKind(kindStatus[i*2])
+		out[i].Status = model.StatusCode(kindStatus[i*2+1])
+	}
+	return nil
 }
 
 func (cr *ColdSegmentReader) ReadLogs(ctx context.Context) ([]model.LogRecord, error) {

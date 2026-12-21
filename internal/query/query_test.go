@@ -402,7 +402,7 @@ func TestSpanFieldRouting(t *testing.T) {
 	defer eng.Close()
 	spans := []model.Span{
 		{Name: "first", ServiceName: "checkout", StatusMsg: "DB Timeout", StartTime: 1, EndTime: 2, Attributes: []model.Attribute{model.StringAttr("severity", "warning")}},
-		{Name: "second", ServiceName: "checkout", StatusMsg: "upstream DB timeout", StartTime: 3, EndTime: 4, Attributes: []model.Attribute{model.StringAttr("status_msg", "db timeout")}},
+		{Name: "second", ServiceName: "checkout", StatusMsg: "upstream DB timeout", StartTime: 3, EndTime: 7, Attributes: []model.Attribute{model.StringAttr("status_msg", "db timeout")}},
 		{Name: "third", ServiceName: "billing", StartTime: 5, EndTime: 6},
 	}
 	if err := eng.WriteSpans(t.Context(), spans); err != nil {
@@ -434,7 +434,13 @@ func TestSpanFieldRouting(t *testing.T) {
 				for _, s := range got.Spans {
 					names = append(names, s.Name)
 				}
-				t.Errorf("%s %s: got %v, want [%s]", tier, tc.query, names, tc.want)
+				t.Fatalf("%s %s: got %v, want [%s]", tier, tc.query, names, tc.want)
+			}
+			for suffix, want := range map[string]float64{" | count()": 1, " | p99(duration)": float64(got.Spans[0].DurationNanos())} {
+				agg, err := exec.Execute(tc.query+suffix, ExecOptions{})
+				if err != nil || agg.Matched != 1 || len(agg.Groups) != 1 || agg.Groups[0].Value != want {
+					t.Fatalf("%s %s%s: got %+v, %v want %v", tier, tc.query, suffix, agg, err, want)
+				}
 			}
 		}
 	}

@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"slices"
 	"strconv"
 
 	"github.com/pranav718/sabi/internal/model"
@@ -166,7 +165,7 @@ func (s *Server) topology(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	spans, err := s.engine.QuerySpansContext(r.Context(), start, end, nil)
+	spans, err := s.engine.TopologySpansContext(r.Context(), start, end)
 	if err != nil {
 		fail(w, 500, "topology lookup failed")
 		return
@@ -179,22 +178,11 @@ func (s *Server) services(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	spans, err := s.engine.QuerySpansContext(r.Context(), start, end, nil)
+	services, err := s.engine.ServiceNamesContext(r.Context(), start, end)
 	if err != nil {
 		fail(w, 500, "service lookup failed")
 		return
 	}
-	names := make(map[string]struct{})
-	for i := range spans {
-		if name := spans[i].ServiceName; name != "" {
-			names[name] = struct{}{}
-		}
-	}
-	services := make([]string, 0, len(names))
-	for name := range names {
-		services = append(services, name)
-	}
-	slices.Sort(services)
 	respond(w, 200, map[string]any{"services": services})
 }
 

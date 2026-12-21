@@ -173,6 +173,10 @@ func (sr *SegmentReader) Close() error {
 }
 
 func (sr *SegmentReader) readBlock(name string) ([]byte, error) {
+	return sr.readBlockInto(name, nil)
+}
+
+func (sr *SegmentReader) readBlockInto(name string, dst []byte) ([]byte, error) {
 	br, ok := sr.meta.Blocks[name]
 	if !ok {
 		return nil, fmt.Errorf("%w: missing block %s", ErrCorruptSegment, name)
@@ -181,7 +185,7 @@ func (sr *SegmentReader) readBlock(name string) ([]byte, error) {
 	if crc32.Checksum(comp, segCastagnoli) != br.CRC32 {
 		return nil, fmt.Errorf("%w: checksum mismatch in block %s", ErrCorruptSegment, name)
 	}
-	raw, err := encoding.DecompressBlock(nil, comp, int(br.UncompressedLen))
+	raw, err := encoding.DecompressBlock(dst[:0], comp, int(br.UncompressedLen))
 	if err != nil {
 		return nil, fmt.Errorf("%w: decompress %s: %v", ErrCorruptSegment, name, err)
 	}
