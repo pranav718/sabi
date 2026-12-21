@@ -93,13 +93,21 @@ func TestColdTracePlacement(t *testing.T) {
 					t.Fatalf("granule %d has %d matching spans, want %d", g, matches, len(want)/groups)
 				}
 			}
-			reader, _ := coldReaderFor(t, spans, nil, nil)
+			reader, store := coldReaderFor(t, spans, nil, nil)
+			calls, bytes := store.rngCalls.Load(), store.rngBytes.Load()
 			got, err := reader.FindSpansByTraceID(t.Context(), want[0].TraceID)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if !reflect.DeepEqual(got, want) {
 				t.Fatal("cold lookup changed trace contents or order")
+			}
+			if n := store.rngCalls.Load() - calls; n != int64(2*groups) {
+				t.Fatalf("trace ranges: got %d, want %d", n, 2*groups)
+			}
+			wantBytes := reader.meta.Blocks[colSpanIndex].Offset - uint64(len(segmentHeaderMagic))
+			if n := store.rngBytes.Load() - bytes; n != int64(wantBytes) {
+				t.Fatalf("trace bytes: got %d, want %d", n, wantBytes)
 			}
 		})
 	}

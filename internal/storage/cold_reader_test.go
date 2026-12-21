@@ -95,7 +95,7 @@ func TestColdColumnRanges(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(trace, spans[55:56]) {
 		t.Fatalf("trace mismatch: %v %v", trace, err)
 	}
-	if got := store.rngCalls.Load() - calls; got != 3 {
+	if got := store.rngCalls.Load() - calls; got != 2 {
 		t.Fatalf("trace ranges: %d", got)
 	}
 	size := store.rngBytes.Load() - bytes
@@ -107,8 +107,9 @@ func TestColdColumnRanges(t *testing.T) {
 	if store.rngCalls.Load()-calls != 1 || store.rngBytes.Load()-bytes != size {
 		t.Fatal("expected one range and the same bytes as the trace lookup")
 	}
+	calls = store.rngCalls.Load()
 	cross, err := reader.ReadSpansByRows(ctx, []uint32{SpanGranuleRows - 1, SpanGranuleRows, SpanGranuleRows + 1})
-	if err != nil || !reflect.DeepEqual(cross, spans[SpanGranuleRows-1:SpanGranuleRows+2]) {
+	if err != nil || store.rngCalls.Load()-calls != 2 || !reflect.DeepEqual(cross, spans[SpanGranuleRows-1:SpanGranuleRows+2]) {
 		t.Fatalf("cross-granule mismatch: %v", err)
 	}
 	calls = store.rngCalls.Load()
@@ -129,6 +130,42 @@ func TestColdColumnRanges(t *testing.T) {
 	}
 	if !reflect.DeepEqual(trace, spans[55:56]) || !reflect.DeepEqual(rows, spans[55:57]) {
 		t.Fatal("subsequent reads changed earlier results")
+	}
+}
+
+func TestColdLegacySpanLayout(t *testing.T) {
+	const dir = "testdata/segment-7c53ef9"
+	store, err := objstore.NewLocalStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counted := &countingStore{inner: store}
+	reader := NewColdSegmentReader(counted, ManifestSegment{ObjectKey: segmentDataFile, SpanCount: 3, Tier: TierCold})
+	ctx := t.Context()
+	if _, err := reader.SpanIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	want := []model.Span{
+		{TraceID: model.TraceID{1}, SpanID: model.SpanID{1}, ServiceName: "cart", Name: "checkout", StartTime: 100, EndTime: 112},
+		{TraceID: model.TraceID{2}, SpanID: model.SpanID{2}, ServiceName: "api", Name: "list", StartTime: 102, EndTime: 105},
+		{TraceID: model.TraceID{1}, SpanID: model.SpanID{3}, ParentSpanID: model.SpanID{1}, ServiceName: "db", Name: "select", StartTime: 104, EndTime: 109, Attributes: []model.Attribute{model.IntAttr("rows", 4)}},
+	}
+	calls := counted.rngCalls.Load()
+	all, err := reader.ReadSpans(ctx)
+	if err != nil || !reflect.DeepEqual(all, want) || counted.rngCalls.Load()-calls != 1 {
+		t.Fatalf("legacy scan: %v, %d ranges, %v", all, counted.rngCalls.Load()-calls, err)
+	}
+	trace := []model.Span{want[0], want[2]}
+	calls = counted.rngCalls.Load()
+	rows, err := reader.ReadSpansByRows(ctx, []uint32{0, 2})
+	if err != nil || !reflect.DeepEqual(rows, trace) || counted.rngCalls.Load()-calls != 1 {
+		t.Fatalf("legacy rows: %v, %d ranges, %v", rows, counted.rngCalls.Load()-calls, err)
+	}
+	calls = counted.rngCalls.Load()
+	got, err := reader.FindSpansByTraceID(ctx, trace[0].TraceID)
+	if err != nil || !reflect.DeepEqual(got, trace) || counted.rngCalls.Load()-calls != 3 {
+		t.Fatalf("legacy trace: %v, %d ranges, %v", got, counted.rngCalls.Load()-calls, err)
 	}
 }
 
@@ -166,7 +203,7 @@ func TestColdFallbackReadError(t *testing.T) {
 }
 
 func TestColdRangeErrors(t *testing.T) {
-	reader, store, _ := coldFixture(t)
+	reader, store, spans := coldFixture(t)
 	for _, tc := range []struct {
 		name   string
 		want   error
@@ -180,6 +217,19 @@ func TestColdRangeErrors(t *testing.T) {
 			reader.store = rangeHook{store, tc.change}
 			if _, err := reader.ReadSpansByRows(t.Context(), []uint32{1}); !errors.Is(err, tc.want) {
 				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+			calls := store.rngCalls.Load()
+			reader.store = rangeHook{store, func(b []byte) ([]byte, error) {
+				if store.rngCalls.Load()-calls == 2 {
+					return tc.change(b)
+				}
+				return b, nil
+			}}
+			if _, err := reader.FindSpansByTraceID(t.Context(), spans[55].TraceID); !errors.Is(err, tc.want) {
+				t.Fatalf("trace second read: got %v, want %v", err, tc.want)
+			}
+			if got := store.rngCalls.Load() - calls; got != 2 {
+				t.Fatalf("trace second read ranges: %d", got)
 			}
 		})
 	}
