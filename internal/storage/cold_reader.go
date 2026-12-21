@@ -359,12 +359,15 @@ func (cr *ColdSegmentReader) ReadSpansByRows(ctx context.Context, rows []uint32)
 }
 
 func (cr *ColdSegmentReader) spanBlocks(ctx context.Context, meta *SegmentMeta, g int, knownTrace bool, scratch *[]byte) (func(string) ([]byte, error), error) {
-	traceCol := colSpanTraceID
+	suffix := cr.spanColBlockName(meta, "", g)
+	cols := [...]string{colSpanTraceID, colSpanStartTS, colSpanDuration, colSpanSpanID, colSpanParentID, colSpanService, colSpanName, colSpanStatusMsg, colSpanKindStatus, colSpanAttrs}
 	if knownTrace {
-		traceCol = ""
+		return cr.columnReader(ctx, meta, scratch, suffix, cols[1:]...)
 	}
-	cols := [...]string{colSpanStartTS, colSpanDuration, traceCol, colSpanSpanID, colSpanParentID, colSpanService, colSpanName, colSpanStatusMsg, colSpanKindStatus, colSpanAttrs}
-	return cr.columnReader(ctx, meta, scratch, cr.spanColBlockName(meta, "", g), cols[:]...)
+	if meta.Blocks[colSpanTraceID+suffix].Offset > meta.Blocks[colSpanStartTS+suffix].Offset {
+		cols[0], cols[1], cols[2] = colSpanStartTS, colSpanDuration, colSpanTraceID
+	}
+	return cr.columnReader(ctx, meta, scratch, suffix, cols[:]...)
 }
 
 func (cr *ColdSegmentReader) columnReader(ctx context.Context, meta *SegmentMeta, scratch *[]byte, suffix string, cols ...string) (func(string) ([]byte, error), error) {
@@ -376,9 +379,6 @@ func (cr *ColdSegmentReader) columnReader(ctx context.Context, meta *SegmentMeta
 	}
 	var ranges []batch
 	for _, col := range cols {
-		if col == "" {
-			continue
-		}
 		name := col + suffix
 		br, ok := meta.Blocks[name]
 		if !ok {

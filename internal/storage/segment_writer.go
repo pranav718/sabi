@@ -283,6 +283,9 @@ func writeSpanColumns(spans []model.Span, writeBlock func(string, []byte) error)
 			attrs[i] = s.Attributes
 		}
 
+		if err := writeBlock(granuleBlockName(colSpanTraceID, g), traceIDs[:n*16]); err != nil {
+			return err
+		}
 		var err error
 		if buf, err = encoding.EncodeTimestamps(buf[:0], starts[:n]); err != nil {
 			return err
@@ -294,9 +297,6 @@ func writeSpanColumns(spans []model.Span, writeBlock func(string, []byte) error)
 			return err
 		}
 		if err := writeBlock(granuleBlockName(colSpanDuration, g), buf); err != nil {
-			return err
-		}
-		if err := writeBlock(granuleBlockName(colSpanTraceID, g), traceIDs[:n*16]); err != nil {
 			return err
 		}
 		if err := writeBlock(granuleBlockName(colSpanSpanID, g), spanIDs[:n*8]); err != nil {
