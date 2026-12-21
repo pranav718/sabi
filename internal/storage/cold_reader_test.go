@@ -12,7 +12,28 @@ import (
 	"github.com/pranav718/sabi/internal/objstore"
 )
 
+func coldSpans(n int) []model.Span {
+	spans := make([]model.Span, n)
+	for i := range spans {
+		spans[i] = makeTimedSpan(i+1, time.Unix(1234, int64(i)), "gateway")
+	}
+	return spans
+}
+
 func coldFixture(t testing.TB) (*ColdSegmentReader, *countingStore, []model.Span) {
+	t.Helper()
+	spans := coldSpans(SpanGranuleRows + 13)
+	logs := make([]model.LogRecord, 128)
+	metrics := make([]model.MetricPoint, len(logs))
+	for i := range logs {
+		logs[i] = makeTimedLog(i, time.Unix(1234, int64(i)), "gateway")
+		metrics[i] = makeTimedMetric(i, time.Unix(1234, int64(i)), "gateway")
+	}
+	reader, store := coldReaderFor(t, spans, logs, metrics)
+	return reader, store, spans
+}
+
+func coldReaderFor(t testing.TB, spans []model.Span, logs []model.LogRecord, metrics []model.MetricPoint) (*ColdSegmentReader, *countingStore) {
 	t.Helper()
 	root := t.TempDir()
 	store, err := objstore.NewLocalStore(root)
@@ -20,26 +41,16 @@ func coldFixture(t testing.TB) (*ColdSegmentReader, *countingStore, []model.Span
 		t.Fatal(err)
 	}
 	counted := &countingStore{inner: store}
-	spans := make([]model.Span, SpanGranuleRows+13)
-	for i := range spans {
-		spans[i] = makeTimedSpan(i+1, time.Unix(1234, int64(i)), "gateway")
-	}
-	logs := make([]model.LogRecord, 128)
-	metrics := make([]model.MetricPoint, len(logs))
-	for i := range logs {
-		logs[i] = makeTimedLog(i, time.Unix(1234, int64(i)), "gateway")
-		metrics[i] = makeTimedMetric(i, time.Unix(1234, int64(i)), "gateway")
-	}
 	dir, meta, err := WriteSegmentData(root, 1, spans, logs, metrics, 1, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
 	key := filepath.Join(filepath.Base(dir), segmentDataFile)
 	reader := NewColdSegmentReader(counted, ManifestSegment{ObjectKey: key, SpanCount: meta.SpanCount, LogCount: meta.LogCount, MetricCount: meta.MetricCount, Tier: TierCold})
-	if _, err = reader.SpanIndex(context.Background()); err != nil {
+	if _, err = reader.SpanIndex(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	return reader, counted, spans
+	return reader, counted
 }
 
 func BenchmarkColdRanges(b *testing.B) {

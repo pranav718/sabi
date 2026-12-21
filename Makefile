@@ -4,13 +4,16 @@ COMMIT  := $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
 DATE    := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.date=$(DATE)
 
-.PHONY: build test vet clean
+.PHONY: build test bench-cold vet clean
 
 build:
 	CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o bin/$(BINARY) ./cmd/sabi
 
 test:
 	go test -race -count=1 ./...
+
+bench-cold:
+	go test ./internal/storage -run '^$$' -bench '^BenchmarkColdTrace' -benchmem -count=3
 
 vet:
 	go vet ./...
