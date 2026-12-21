@@ -11,7 +11,18 @@ import (
 	"github.com/pranav718/sabi/internal/model"
 )
 
+const (
+	interleavedBaseTime = int64(1_733_400_000_000_000_000)
+	interleavedSpacing  = int64(40 * time.Microsecond)
+)
+
 func interleavedSpans(requests int) []model.Span {
+	return interleavedSpansAt(requests, func(i int) int64 {
+		return interleavedBaseTime + int64(i)*interleavedSpacing
+	})
+}
+
+func interleavedSpansAt(requests int, baseAt func(int) int64) []model.Span {
 	steps := [...]struct {
 		service, route     string
 		parent, start, end int
@@ -39,7 +50,7 @@ func interleavedSpans(requests int) []model.Span {
 		var trace model.TraceID
 		fillRandBytes(rng, trace[:])
 		req := trace.String()
-		base := int64(1_733_400_000_000_000_000) + int64(i)*int64(40*time.Microsecond)
+		base := baseAt(i)
 		tick := int64(time.Millisecond) + rng.Int64N(int64(time.Millisecond))
 		first := len(spans)
 		for _, step := range steps {

@@ -55,3 +55,64 @@ and timing reproducible. Spans are ordered by start time. The benchmark
 reads the first checkout one lookup at a time. Its 16 spans crossed four
 granules. Fetching them took 12 ranges on the old layout and 8 on the
 new one, totaling 895,918 bytes in both cases.
+
+## Span order during compaction
+
+Run all three layouts with the same checkout traffic.
+
+```sh
+go test ./internal/storage -run '^$' -bench '^BenchmarkSpanLayout$' -benchmem -count=3
+```
+
+The fixture sends 12 bursts of 384 checkouts, 55 seconds apart. The first
+burst starts 100 ms before a minute boundary. Only its traces cross buckets.
+The segment holds 73,728 spans in 18 granules.
+
+All three layouts use the compactor's time sort and duplicate removal.
+`time` keeps that order. `trace` then groups spans by trace ID across the
+whole segment. `minute-trace` groups by trace ID within each start minute.
+Both extra sorts preserve time order within each trace.
+
+The cold reads look up the first checkout in the second burst (`trace`) and
+the first burst (`boundary`), find error spans overlapping the last five
+minutes and fetch all spans from the payments service.
+Each result is checked against the input rows in storage order.
+
+To simulate arrivals, the fixture orders spans by end time and splits
+them into four local segments. `compact` reads those segments, sorts and
+deduplicates their spans, then writes one indexed segment. It includes
+the extra sort where used.
+Input creation, output cleanup and manifest updates are outside the timing.
+`segment-B` includes the index and footer. `compression-ratio` divides the
+size of the binary-encoded input spans by that file size.
+
+### Results on an Apple M2 with Go 1.27.4
+
+Three runs returned identical range counts and byte counts. Each cell
+shows range requests / bytes fetched from the local object store.
+
+| Query | Time | Trace ID | Minute then trace ID |
+| --- | ---: | ---: | ---: |
+| One checkout | 4 / 415,096 | 2 / 167,636 | 2 / 178,046 |
+| Checkout crossing a minute | 4 / 412,050 | 2 / 167,963 | 4 / 358,400 |
+| Errors in the last five minutes | 12 / 2,483,860 | 18 / 3,016,656 | 17 / 2,868,805 |
+| Payments service | 18 / 3,649,618 | 18 / 3,016,656 | 18 / 3,048,007 |
+
+| Order | Segment bytes | Compression | Median spans/s |
+| --- | ---: | ---: | ---: |
+| Time | 4,428,329 | 11.76x | 255,043 |
+| Trace ID | 3,605,320 | 14.44x | 219,722 |
+| Minute then trace ID | 3,659,868 | 14.22x | 223,811 |
+
+In time order, each of the 4,608 traces spanned two granules. Grouping by
+trace ID kept every trace in one granule. Grouping within each minute kept
+4,246 traces in one granule and split the other 362.
+
+Trace ID order spread error spans across all 18 granules. The reader finds rows
+by status and applies the time filter after reading them, so even older
+errors cost a read. Every granule held payment spans in all three layouts.
+
+The current time order was fastest to compact and read the least data for
+the error search. These results cover one synthetic workload and two
+individual traces. They don't measure network latency or the cost of a
+single-pass replacement for the current sort.

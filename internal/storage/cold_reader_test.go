@@ -46,7 +46,10 @@ func coldReaderFor(t testing.TB, spans []model.Span, logs []model.LogRecord, met
 		t.Fatal(err)
 	}
 	key := filepath.Join(filepath.Base(dir), segmentDataFile)
-	reader := NewColdSegmentReader(counted, ManifestSegment{ObjectKey: key, SpanCount: meta.SpanCount, LogCount: meta.LogCount, MetricCount: meta.MetricCount, Tier: TierCold})
+	reader := NewColdSegmentReader(counted, ManifestSegment{
+		ObjectKey: key, Tier: TierCold, MinTime: meta.MinTime, MaxTime: meta.MaxTime,
+		SpanCount: meta.SpanCount, LogCount: meta.LogCount, MetricCount: meta.MetricCount,
+	})
 	if _, err = reader.SpanIndex(t.Context()); err != nil {
 		t.Fatal(err)
 	}
