@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/pranav718/sabi/internal/alerts"
 	"github.com/pranav718/sabi/internal/wire"
 	"github.com/spf13/cobra"
 )
@@ -51,38 +52,46 @@ func wsEndpoint(baseURL, pathAndQuery string) string {
 	return u + pathAndQuery
 }
 
-func fetchAPIBytes(ctx context.Context, baseURL, pathAndQuery string) ([]byte, error) {
+func fetchAPIBytesAllowStatus(ctx context.Context, baseURL, pathAndQuery string) (int, []byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, normalizeBaseURL(baseURL)+pathAndQuery, nil)
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 	client := &http.Client{Timeout: 30 * time.Second}
 	defer client.CloseIdleConnections()
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes+1))
 	if err != nil {
-		return nil, err
+		return resp.StatusCode, nil, err
 	}
 	if len(body) > maxAPIResponseBytes {
-		return nil, fmt.Errorf("response exceeds %d MiB limit", maxAPIResponseBytes>>20)
+		return resp.StatusCode, nil, fmt.Errorf("response exceeds %d MiB limit", maxAPIResponseBytes>>20)
 	}
-	if resp.StatusCode >= http.StatusBadRequest {
+	return resp.StatusCode, body, nil
+}
+
+func fetchAPIBytes(ctx context.Context, baseURL, pathAndQuery string) ([]byte, error) {
+	status, body, err := fetchAPIBytesAllowStatus(ctx, baseURL, pathAndQuery)
+	if err != nil {
+		return nil, err
+	}
+	if status >= http.StatusBadRequest {
 		var apiErr struct {
 			Error string `json:"error"`
 		}
 		if json.Unmarshal(body, &apiErr) == nil && apiErr.Error != "" {
-			return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, apiErr.Error)
+			return nil, fmt.Errorf("HTTP %d: %s", status, apiErr.Error)
 		}
 		if msg := strings.TrimSpace(string(body)); msg != "" {
-			return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, msg)
+			return nil, fmt.Errorf("HTTP %d: %s", status, msg)
 		}
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("HTTP %d", status)
 	}
 	return body, nil
 }
@@ -239,10 +248,7 @@ func runQuery(ctx context.Context, out io.Writer, addr, q string, since time.Dur
 		params.Set("limit", strconv.Itoa(limit))
 	}
 	if since > 0 {
-		now := time.Now().UnixNano()
-		start := max(int64(0), now-since.Nanoseconds())
-		params.Set("start", strconv.FormatInt(start, 10))
-		params.Set("end", strconv.FormatInt(now, 10))
+		addSinceParams(params, since)
 	}
 
 	raw, err := fetchAPIBytes(ctx, addr, "/api/search?"+params.Encode())
@@ -446,4 +452,279 @@ func renderASCIIBar(startOff, endOff, total int64, width int) string {
 		cells[i] = '#'
 	}
 	return string(cells)
+}
+
+func newStatusCmd() *cobra.Command {
+	var addr string
+	var jsonOut bool
+	cmd := &cobra.Command{
+		Use:   "status",
+		Short: "Show server health and storage statistics",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runStatus(cmd.Context(), cmd.OutOrStdout(), addr, jsonOut)
+		},
+	}
+	cmd.Flags().StringVar(&addr, "addr", defaultCLIAddr, "Sabi HTTP API base URL")
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "Print raw JSON response")
+	return cmd
+}
+
+func runStatus(ctx context.Context, out io.Writer, addr string, jsonOut bool) error {
+	healthCode, healthRaw, err := fetchAPIBytesAllowStatus(ctx, addr, "/healthz")
+	if err != nil {
+		return err
+	}
+	statsRaw, err := fetchAPIBytes(ctx, addr, "/api/stats")
+	if err != nil {
+		return err
+	}
+	if jsonOut {
+		combined := struct {
+			HealthCode int             `json:"health_http_status"`
+			Health     json.RawMessage `json:"health"`
+			Stats      json.RawMessage `json:"stats"`
+		}{
+			HealthCode: healthCode,
+			Health:     healthRaw,
+			Stats:      statsRaw,
+		}
+		enc, err := json.MarshalIndent(combined, "", "  ")
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(out, "%s\n", enc)
+		return err
+	}
+
+	var health map[string]string
+	_ = json.Unmarshal(healthRaw, &health)
+	var st struct {
+		LocalSegments   int    `json:"local_segments"`
+		ColdSegments    int    `json:"cold_segments"`
+		LocalBytes      int64  `json:"local_bytes"`
+		ColdBytes       int64  `json:"cold_bytes"`
+		Compactions     uint64 `json:"compactions"`
+		TieredSegments  uint64 `json:"tiered_segments"`
+		ExpiredSegments uint64 `json:"expired_segments"`
+		WALSyncs        uint64 `json:"wal_syncs"`
+		TailSubscribers int    `json:"tail_subscribers"`
+		LastError       string `json:"last_error"`
+	}
+	if err := json.Unmarshal(statsRaw, &st); err != nil {
+		return err
+	}
+
+	state := health["status"]
+	if state == "" {
+		state = fmt.Sprintf("http-%d", healthCode)
+	}
+	if _, err := fmt.Fprintf(out, "health=%s local=%d (%dB) cold=%d (%dB) compactions=%d tiered=%d expired=%d wal_syncs=%d tail=%d\n",
+		state, st.LocalSegments, st.LocalBytes, st.ColdSegments, st.ColdBytes,
+		st.Compactions, st.TieredSegments, st.ExpiredSegments, st.WALSyncs, st.TailSubscribers); err != nil {
+		return err
+	}
+	if st.LastError != "" {
+		if _, err := fmt.Fprintf(out, "last_error=%s\n", st.LastError); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func newAlertsCmd() *cobra.Command {
+	var addr string
+	var jsonOut bool
+	cmd := &cobra.Command{
+		Use:   "alerts",
+		Short: "List configured alert rules and their evaluation state",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runAlerts(cmd.Context(), cmd.OutOrStdout(), addr, jsonOut)
+		},
+	}
+	cmd.Flags().StringVar(&addr, "addr", defaultCLIAddr, "Sabi HTTP API base URL")
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "Print raw JSON response")
+	return cmd
+}
+
+func runAlerts(ctx context.Context, out io.Writer, addr string, jsonOut bool) error {
+	raw, err := fetchAPIBytes(ctx, addr, "/api/alerts")
+	if err != nil {
+		return err
+	}
+	if jsonOut {
+		return writeIndentedJSON(out, raw)
+	}
+	var resp struct {
+		Rules []alerts.RuleStatus `json:"rules"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&resp); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(out, "rules=%d\n", len(resp.Rules)); err != nil {
+		return err
+	}
+	if len(resp.Rules) == 0 {
+		return nil
+	}
+	tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "RULE\tSTATE\tVALUE\tGROUP\tFIRES\tQUERY")
+	for _, r := range resp.Rules {
+		fmt.Fprintf(tw, "%s\t%s\t%v\t%s\t%d\t%s\n", r.Name, r.State, r.LastValue, r.MatchingGroup, r.Fires, r.Query)
+	}
+	return tw.Flush()
+}
+
+func addSinceParams(params url.Values, since time.Duration) {
+	now := time.Now().UnixNano()
+	start := max(int64(0), now-since.Nanoseconds())
+	params.Set("start", strconv.FormatInt(start, 10))
+	params.Set("end", strconv.FormatInt(now, 10))
+}
+
+func newServicesCmd() *cobra.Command {
+	var addr string
+	var since time.Duration
+	var jsonOut bool
+	cmd := &cobra.Command{
+		Use:   "services",
+		Short: "List distinct services seen by sabi",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runServices(cmd.Context(), cmd.OutOrStdout(), addr, since, jsonOut)
+		},
+	}
+	cmd.Flags().StringVar(&addr, "addr", defaultCLIAddr, "Sabi HTTP API base URL")
+	cmd.Flags().DurationVar(&since, "since", 0, "Look back duration from now (e.g. 15m, 1h)")
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "Print raw JSON response")
+	return cmd
+}
+
+func runServices(ctx context.Context, out io.Writer, addr string, since time.Duration, jsonOut bool) error {
+	if since < 0 {
+		return errors.New("--since must not be negative")
+	}
+	path := "/api/services"
+	if since > 0 {
+		params := url.Values{}
+		addSinceParams(params, since)
+		path += "?" + params.Encode()
+	}
+	raw, err := fetchAPIBytes(ctx, addr, path)
+	if err != nil {
+		return err
+	}
+	if jsonOut {
+		return writeIndentedJSON(out, raw)
+	}
+	var resp struct {
+		Services []string `json:"services"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return err
+	}
+	for _, svc := range resp.Services {
+		if _, err := fmt.Fprintln(out, svc); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type cliDiffNode struct {
+	Service      string        `json:"service"`
+	Name         string        `json:"name"`
+	Depth        int           `json:"depth"`
+	BaseCount    int           `json:"base_count"`
+	TargetCount  int           `json:"target_count"`
+	BaseAvgNS    int64         `json:"base_avg_ns"`
+	TargetAvgNS  int64         `json:"target_avg_ns"`
+	TotalDeltaNS int64         `json:"total_delta_ns"`
+	BaseErrors   int           `json:"base_errors"`
+	TargetErrors int           `json:"target_errors"`
+	Children     []cliDiffNode `json:"children"`
+}
+
+func flattenCLIDiffNodes(nodes []cliDiffNode, out *[]cliDiffNode) {
+	for i := range nodes {
+		*out = append(*out, nodes[i])
+		flattenCLIDiffNodes(nodes[i].Children, out)
+	}
+}
+
+func newDiffCmd() *cobra.Command {
+	var addr string
+	var jsonOut bool
+	cmd := &cobra.Command{
+		Use:   "diff <base-trace-id> <target-trace-id>",
+		Short: "Compare two traces structurally and report latency deltas",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runDiff(cmd.Context(), cmd.OutOrStdout(), addr, args[0], args[1], jsonOut)
+		},
+	}
+	cmd.Flags().StringVar(&addr, "addr", defaultCLIAddr, "Sabi HTTP API base URL")
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "Print raw JSON response")
+	return cmd
+}
+
+func runDiff(ctx context.Context, out io.Writer, addr, baseID, targetID string, jsonOut bool) error {
+	baseTrim := strings.TrimSpace(baseID)
+	targetTrim := strings.TrimSpace(targetID)
+	if baseTrim == "" || targetTrim == "" {
+		return errors.New("both base and target trace IDs are required")
+	}
+	params := url.Values{}
+	params.Set("base", baseTrim)
+	params.Set("target", targetTrim)
+	raw, err := fetchAPIBytes(ctx, addr, "/api/diff?"+params.Encode())
+	if err != nil {
+		return err
+	}
+	if jsonOut {
+		return writeIndentedJSON(out, raw)
+	}
+	var resp struct {
+		BaseDurationNS   int64         `json:"base_duration_ns"`
+		TargetDurationNS int64         `json:"target_duration_ns"`
+		DurationDeltaNS  int64         `json:"duration_delta_ns"`
+		Regressions      int           `json:"regressions"`
+		AddedCount       int           `json:"added_count"`
+		RemovedCount     int           `json:"removed_count"`
+		Roots            []cliDiffNode `json:"roots"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return err
+	}
+	sign := ""
+	if resp.DurationDeltaNS > 0 {
+		sign = "+"
+	}
+	if _, err := fmt.Fprintf(out, "base=%s target=%s delta=%s%s regressions=%d added=%d removed=%d\n",
+		formatDurationNS(resp.BaseDurationNS), formatDurationNS(resp.TargetDurationNS),
+		sign, formatDurationNS(resp.DurationDeltaNS), resp.Regressions, resp.AddedCount, resp.RemovedCount); err != nil {
+		return err
+	}
+	var flat []cliDiffNode
+	flattenCLIDiffNodes(resp.Roots, &flat)
+	if len(flat) == 0 {
+		return nil
+	}
+	tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "OPERATION\tCOUNT\tAVG\tDELTA\tERRORS")
+	for _, n := range flat {
+		indent := strings.Repeat("  ", min(n.Depth, 16))
+		dSign := ""
+		if n.TotalDeltaNS > 0 {
+			dSign = "+"
+		}
+		fmt.Fprintf(tw, "%s%s / %s\t%d->%d\t%s->%s\t%s%s\t%d->%d\n",
+			indent, n.Service, n.Name, n.BaseCount, n.TargetCount,
+			formatDurationNS(n.BaseAvgNS), formatDurationNS(n.TargetAvgNS),
+			dSign, formatDurationNS(n.TotalDeltaNS), n.BaseErrors, n.TargetErrors)
+	}
+	return tw.Flush()
 }

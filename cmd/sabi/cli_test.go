@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pranav718/sabi/internal/alerts"
 	"github.com/pranav718/sabi/internal/api"
 	"github.com/pranav718/sabi/internal/model"
 	"github.com/pranav718/sabi/internal/storage"
@@ -290,5 +291,94 @@ func TestCLITail(t *testing.T) {
 	cancelTail()
 	if err := <-doneCancel; err != nil {
 		t.Fatalf("expected nil on canceled tail, got %v", err)
+	}
+}
+
+func TestCLIStatusAlertsDiffAndServices(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+	srv, hs, baseTID := cliTestServer(t)
+
+	// status (text & json)
+	stOut, err := runCLICmd(t.Context(), "status", "--addr", hs.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stOut, "health=ok") || !strings.Contains(stOut, "local=") {
+		t.Fatalf("unexpected status output: %s", stOut)
+	}
+	stJSON, err := runCLICmd(t.Context(), "status", "--addr", hs.URL, "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stJSON, `"health_http_status": 200`) {
+		t.Fatalf("unexpected status json: %s", stJSON)
+	}
+
+	// services (text & invalid --since)
+	svcOut, err := runCLICmd(t.Context(), "services", "--addr", hs.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(svcOut, "gateway") || !strings.Contains(svcOut, "payments") {
+		t.Fatalf("unexpected services output: %s", svcOut)
+	}
+	if _, err := runCLICmd(t.Context(), "services", "--addr", hs.URL, "--since", "-5s"); err == nil {
+		t.Fatal("expected error for negative --since")
+	}
+
+	// alerts (empty & firing)
+	emptyAlerts, err := runCLICmd(t.Context(), "alerts", "--addr", hs.URL)
+	if err != nil || !strings.Contains(emptyAlerts, "rules=0") {
+		t.Fatalf("unexpected empty alerts: %v %s", err, emptyAlerts)
+	}
+	rules, err := alerts.ParseConfig([]byte(`{"rules":[{"name":"err-spike","query":"status=error | count() by service","condition":"gte","threshold":1}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := storage.Open(t.TempDir(), storage.Options{SyncMode: wal.SyncOff, FlushInterval: time.Hour, DisableBackgroundCompaction: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = e.Close() })
+	_ = e.WriteSpans(t.Context(), []model.Span{{TraceID: model.TraceID{7}, SpanID: model.SpanID{7}, ServiceName: "payments", Name: "charge", Status: model.StatusError, StartTime: time.Now().Add(-time.Second).UnixNano(), EndTime: time.Now().UnixNano()}})
+	mgr := alerts.NewManager(e, rules)
+	mgr.EvaluateOnce(t.Context(), time.Now())
+	srv.SetAlertStatuses(mgr.Statuses)
+
+	alertsOut, err := runCLICmd(t.Context(), "alerts", "--addr", hs.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(alertsOut, "err-spike") || !strings.Contains(alertsOut, "firing") || !strings.Contains(alertsOut, "payments") {
+		t.Fatalf("unexpected alerts output:\n%s", alertsOut)
+	}
+
+	// diff (text, json, and blank-ID error)
+	targetTID := model.TraceID{0xdd}
+	if err := srv.WriteSpans(t.Context(), []model.Span{{
+		TraceID:     targetTID,
+		SpanID:      model.SpanID{1},
+		ServiceName: "gateway",
+		Name:        "POST /checkout",
+		StartTime:   2_000_000_000,
+		EndTime:     2_090_000_000,
+		Kind:        model.SpanKindServer,
+		Status:      model.StatusOk,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	diffOut, err := runCLICmd(t.Context(), "diff", "--addr", hs.URL, baseTID.String(), targetTID.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(diffOut, "delta=") || !strings.Contains(diffOut, "gateway / POST /checkout") {
+		t.Fatalf("unexpected diff output:\n%s", diffOut)
+	}
+	diffJSON, err := runCLICmd(t.Context(), "diff", "--addr", hs.URL, "--json", baseTID.String(), targetTID.String())
+	if err != nil || !strings.Contains(diffJSON, `"duration_delta_ns"`) {
+		t.Fatalf("unexpected diff json: %v %s", err, diffJSON)
+	}
+	if _, err := runCLICmd(t.Context(), "diff", "--addr", hs.URL, " ", targetTID.String()); err == nil {
+		t.Fatal("expected error for blank diff trace ID")
 	}
 }
