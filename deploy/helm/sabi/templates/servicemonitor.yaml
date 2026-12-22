@@ -15,6 +15,16 @@ spec:
   endpoints:
     - port: http
       path: /metrics
+      {{- if .Values.tls.existingSecret }}
+      scheme: https
+      {{- end }}
+      {{- if .Values.auth.existingSecret }}
+      authorization:
+        type: Bearer
+        credentials:
+          name: {{ .Values.auth.existingSecret | quote }}
+          key: {{ .Values.auth.tokenKey | quote }}
+      {{- end }}
       {{- if .Values.metrics.serviceMonitor.interval }}
       interval: {{ .Values.metrics.serviceMonitor.interval | quote }}
       {{- end }}
