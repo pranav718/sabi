@@ -191,14 +191,14 @@ func decodeColdBlock(name string, br BlockRange, comp []byte, scratch *[]byte) (
 }
 
 func (cr *ColdSegmentReader) SpanIndex(ctx context.Context) (*index.SegmentIndex, error) {
-	return cr.loadIndex(ctx, cr.manifestSeg.SpanCount, colSpanIndex, &cr.spanIdxLoaded, &cr.spanIdx)
+	return cr.loadIndex(ctx, cr.manifestSeg.SpanCount, colSpanIndex, func(m *SegmentMeta) uint32 { return m.SpanCount }, &cr.spanIdxLoaded, &cr.spanIdx)
 }
 
 func (cr *ColdSegmentReader) LogIndex(ctx context.Context) (*index.SegmentIndex, error) {
-	return cr.loadIndex(ctx, cr.manifestSeg.LogCount, colLogIndex, &cr.logIdxLoaded, &cr.logIdx)
+	return cr.loadIndex(ctx, cr.manifestSeg.LogCount, colLogIndex, func(m *SegmentMeta) uint32 { return m.LogCount }, &cr.logIdxLoaded, &cr.logIdx)
 }
 
-func (cr *ColdSegmentReader) loadIndex(ctx context.Context, count uint32, blockName string, loaded *bool, dst **index.SegmentIndex) (*index.SegmentIndex, error) {
+func (cr *ColdSegmentReader) loadIndex(ctx context.Context, count uint32, blockName string, metaCount func(*SegmentMeta) uint32, loaded *bool, dst **index.SegmentIndex) (*index.SegmentIndex, error) {
 	if count == 0 {
 		return nil, nil
 	}
@@ -214,6 +214,10 @@ func (cr *ColdSegmentReader) loadIndex(ctx context.Context, count uint32, blockN
 	if err != nil {
 		return nil, err
 	}
+	wantCount := metaCount(meta)
+	if wantCount != count {
+		return nil, fmt.Errorf("%w: manifest/footer count mismatch %d != %d", ErrCorruptSegment, count, wantCount)
+	}
 	if _, ok := meta.Blocks[blockName]; !ok {
 		cr.mu.Lock()
 		*loaded = true
@@ -228,8 +232,8 @@ func (cr *ColdSegmentReader) loadIndex(ctx context.Context, count uint32, blockN
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrCorruptSegment, err)
 	}
-	if idx.RowCount != count {
-		return nil, fmt.Errorf("%w: index row count %d != %d", ErrCorruptSegment, idx.RowCount, count)
+	if idx.RowCount != wantCount {
+		return nil, fmt.Errorf("%w: index row count %d != %d", ErrCorruptSegment, idx.RowCount, wantCount)
 	}
 
 	cr.mu.Lock()

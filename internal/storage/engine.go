@@ -923,10 +923,14 @@ func (e *Engine) Close() error {
 	}
 
 	e.manifestMu.Lock()
-	if err := e.ensureManifestDurableLocked(); err != nil && firstErr == nil {
-		firstErr = err
+	syncErr := e.ensureManifestDurableLocked()
+	if syncErr != nil && firstErr == nil {
+		firstErr = syncErr
 	}
 	e.mu.Lock()
+	if syncErr == nil && isManifestSyncError(e.flushErr) {
+		e.flushErr = nil
+	}
 	segs := e.segments
 	e.segments = nil
 	e.coldSegments = nil

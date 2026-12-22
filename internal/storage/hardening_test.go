@@ -79,25 +79,11 @@ func TestTierColdSegmentsReleasesRemainingRefsOnClose(t *testing.T) {
 	}()
 
 	<-store.started
-	closeDone := make(chan error, 1)
-	go func() {
-		closeDone <- eng.Close()
-	}()
-	// Wait until Close sets e.closed before releasing Put.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		eng.mu.RLock()
-		closed := eng.closed
-		eng.mu.RUnlock()
-		if closed {
-			break
-		}
-		time.Sleep(time.Millisecond)
-	}
+	closeErr := eng.Close()
 	close(store.release)
 
-	if err := <-closeDone; err != nil {
-		t.Fatalf("Close: %v", err)
+	if closeErr != nil {
+		t.Fatalf("Close: %v", closeErr)
 	}
 	if err := <-tierDone; !errors.Is(err, ErrEngineClosed) {
 		t.Fatalf("TierColdSegments err = %v, want ErrEngineClosed", err)
@@ -174,6 +160,18 @@ func TestValidateSegmentBlocksRejectsCorruptFooterGeometry(t *testing.T) {
 			meta: SegmentMeta{
 				MetricCount: 4,
 				Blocks:      map[string]BlockRange{colMetricType: validBlock(2)},
+			},
+		},
+		{
+			name: "overlapping block ranges",
+			meta: SegmentMeta{
+				SpanCount:       2,
+				SpanGranules:    2,
+				SpanGranuleRows: 1,
+				Blocks: map[string]BlockRange{
+					granuleBlockName(colSpanTraceID, 0): validBlock(16),
+					granuleBlockName(colSpanTraceID, 1): validBlock(16),
+				},
 			},
 		},
 	}

@@ -114,12 +114,26 @@ func OpenSegment(dir string) (*SegmentReader, error) {
 }
 
 func validateSegmentBlocks(meta *SegmentMeta, footerStart int64) string {
+	type byteSpan struct{ start, end uint64 }
+	spans := make([]byteSpan, 0, len(meta.Blocks))
 	for name, br := range meta.Blocks {
 		if br.Offset < uint64(len(segmentHeaderMagic)) || br.Offset+br.Length > uint64(footerStart) || br.Offset+br.Length < br.Offset {
 			return "block out of bounds: " + name
 		}
 		if br.UncompressedLen > uint64(encoding.DefaultMaxDecompressSize) {
 			return "block uncompressed size exceeds limit: " + name
+		}
+		spans = append(spans, byteSpan{start: br.Offset, end: br.Offset + br.Length})
+	}
+	sort.Slice(spans, func(i, j int) bool {
+		if spans[i].start != spans[j].start {
+			return spans[i].start < spans[j].start
+		}
+		return spans[i].end < spans[j].end
+	})
+	for i := 1; i < len(spans); i++ {
+		if spans[i].start < spans[i-1].end {
+			return "overlapping block ranges"
 		}
 	}
 	if meta.SpanCount > 0 {
