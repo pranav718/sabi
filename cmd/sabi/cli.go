@@ -20,6 +20,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/pranav718/sabi/internal/alerts"
+	"github.com/pranav718/sabi/internal/model"
 	"github.com/pranav718/sabi/internal/wire"
 	"github.com/spf13/cobra"
 )
@@ -725,6 +726,181 @@ func runDiff(ctx context.Context, out io.Writer, addr, baseID, targetID string, 
 			indent, n.Service, n.Name, n.BaseCount, n.TargetCount,
 			formatDurationNS(n.BaseAvgNS), formatDurationNS(n.TargetAvgNS),
 			dSign, formatDurationNS(n.TotalDeltaNS), n.BaseErrors, n.TargetErrors)
+	}
+	return tw.Flush()
+}
+
+func formatTimestampNS(ts int64) string {
+	if ts <= 0 {
+		return "-"
+	}
+	return time.Unix(0, ts).UTC().Format("2006-01-02T15:04:05.000Z")
+}
+
+func newLogsCmd() *cobra.Command {
+	var (
+		addr, service, severity, body, traceID string
+		since                                  time.Duration
+		limit                                  int
+		jsonOut                                bool
+	)
+	cmd := &cobra.Command{
+		Use:   "logs",
+		Short: "Query logs stored in sabi",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runLogs(cmd.Context(), cmd.OutOrStdout(), addr, service, severity, body, traceID, since, limit, jsonOut)
+		},
+	}
+	f := cmd.Flags()
+	f.StringVar(&addr, "addr", defaultCLIAddr, "Sabi HTTP API base URL")
+	f.StringVar(&service, "service", "", "Filter by service name")
+	f.StringVar(&severity, "severity", "", "Filter by severity (trace, debug, info, warn, error, fatal)")
+	f.StringVarP(&body, "q", "q", "", "Filter by log body substring")
+	f.StringVar(&traceID, "trace", "", "Filter by 32-hex trace ID")
+	f.DurationVar(&since, "since", 0, "Lookback window ending now (e.g. 15m, 1h)")
+	f.IntVar(&limit, "limit", 100, "Maximum number of log records (1-10000)")
+	f.BoolVar(&jsonOut, "json", false, "Print raw JSON response")
+	return cmd
+}
+
+func runLogs(ctx context.Context, out io.Writer, addr, service, severity, body, traceID string, since time.Duration, limit int, jsonOut bool) error {
+	if limit < 1 || limit > 10000 {
+		return errors.New("limit must be between 1 and 10000")
+	}
+	if since < 0 {
+		return errors.New("since must not be negative")
+	}
+	params := url.Values{}
+	params.Set("limit", strconv.Itoa(limit))
+	if svc := strings.TrimSpace(service); svc != "" {
+		params.Set("service", svc)
+	}
+	if sev := strings.TrimSpace(severity); sev != "" {
+		params.Set("severity", sev)
+	}
+	if body != "" {
+		params.Set("q", body)
+	}
+	if tid := strings.TrimSpace(traceID); tid != "" {
+		parsed, err := model.ParseTraceID(tid)
+		if err != nil || parsed.IsZero() {
+			return errors.New("trace must be a nonzero 32-digit hexadecimal trace ID")
+		}
+		params.Set("trace_id", parsed.String())
+	}
+	if since > 0 {
+		addSinceParams(params, since)
+	}
+	raw, err := fetchAPIBytes(ctx, addr, "/api/logs?"+params.Encode())
+	if err != nil {
+		return err
+	}
+	if jsonOut {
+		return writeIndentedJSON(out, raw)
+	}
+	var resp struct {
+		Matched int            `json:"matched"`
+		Logs    []wire.LogData `json:"logs"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(out, "matched=%d showing=%d\n", resp.Matched, len(resp.Logs)); err != nil {
+		return err
+	}
+	if len(resp.Logs) == 0 {
+		return nil
+	}
+	tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "TIME\tSEVERITY\tSERVICE\tTRACE_ID\tBODY")
+	for _, l := range resp.Logs {
+		ts := l.Timestamp
+		if ts == 0 {
+			ts = l.ObservedTime
+		}
+		sev := l.SeverityText
+		if sev == "" {
+			sev = l.Severity
+		}
+		tid := l.TraceID
+		if tid == "" {
+			tid = "-"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", formatTimestampNS(ts), sev, l.Service, tid, l.Body)
+	}
+	return tw.Flush()
+}
+
+func newMetricsCmd() *cobra.Command {
+	var (
+		addr, name, service string
+		since               time.Duration
+		limit               int
+		jsonOut             bool
+	)
+	cmd := &cobra.Command{
+		Use:   "metrics",
+		Short: "Query metrics stored in sabi",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runMetrics(cmd.Context(), cmd.OutOrStdout(), addr, name, service, since, limit, jsonOut)
+		},
+	}
+	f := cmd.Flags()
+	f.StringVar(&addr, "addr", defaultCLIAddr, "Sabi HTTP API base URL")
+	f.StringVar(&name, "name", "", "Filter by exact metric name")
+	f.StringVar(&service, "service", "", "Filter by service name")
+	f.DurationVar(&since, "since", 0, "Lookback window ending now (e.g. 15m, 1h)")
+	f.IntVar(&limit, "limit", 100, "Maximum number of metric points (1-10000)")
+	f.BoolVar(&jsonOut, "json", false, "Print raw JSON response")
+	return cmd
+}
+
+func runMetrics(ctx context.Context, out io.Writer, addr, name, service string, since time.Duration, limit int, jsonOut bool) error {
+	if limit < 1 || limit > 10000 {
+		return errors.New("limit must be between 1 and 10000")
+	}
+	if since < 0 {
+		return errors.New("since must not be negative")
+	}
+	params := url.Values{}
+	params.Set("limit", strconv.Itoa(limit))
+	if n := strings.TrimSpace(name); n != "" {
+		params.Set("name", n)
+	}
+	if svc := strings.TrimSpace(service); svc != "" {
+		params.Set("service", svc)
+	}
+	if since > 0 {
+		addSinceParams(params, since)
+	}
+	raw, err := fetchAPIBytes(ctx, addr, "/api/metrics?"+params.Encode())
+	if err != nil {
+		return err
+	}
+	if jsonOut {
+		return writeIndentedJSON(out, raw)
+	}
+	var resp struct {
+		Matched int               `json:"matched"`
+		Metrics []wire.MetricData `json:"metrics"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&resp); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(out, "matched=%d showing=%d\n", resp.Matched, len(resp.Metrics)); err != nil {
+		return err
+	}
+	if len(resp.Metrics) == 0 {
+		return nil
+	}
+	tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "TIME\tNAME\tSERVICE\tTYPE\tVALUE")
+	for _, m := range resp.Metrics {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%v\n", formatTimestampNS(m.Timestamp), m.Name, m.Service, m.Type, m.Value)
 	}
 	return tw.Flush()
 }
