@@ -72,6 +72,8 @@ Pass `--alerts-config <path.json>` to `sabi serve` (see [deploy/alerts.example.j
 - `GET /api/search?q=...&start=...&end=...&limit=...` — SabiQL search & aggregations
 - `GET /api/traces/{id}` — reconstructed trace tree (`?logs=1` or `?include_logs=1` attaches correlated logs)
 - `GET /api/traces/{id}/logs` — trace-correlated logs across memtable, local, and cold tiers
+- `GET /api/logs?service=...&severity=...&q=...&trace_id=...&start=...&end=...&limit=...` — indexed log search across memtable, local, and cold tiers
+- `GET /api/metrics?name=...&service=...&start=...&end=...&limit=...` — metric point search across memtable, local, and cold tiers
 - `GET /api/diff?base=...&target=...` — structural trace comparison
 - `GET /api/topology?start=...&end=...` — service dependency graph with error rates and p50/p95/p99 latencies
 - `GET /api/services` — distinct service names (column-projected)
