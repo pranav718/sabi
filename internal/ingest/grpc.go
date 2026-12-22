@@ -4,12 +4,14 @@ import (
 	"context"
 	"net"
 
+	"github.com/pranav718/sabi/internal/auth"
 	collectorlogsv1 "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	collectormetricsv1 "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	collectortracev1 "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	_ "google.golang.org/grpc/encoding/gzip"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -21,6 +23,16 @@ const (
 type GRPCServer struct {
 	sink   Sink
 	server *grpc.Server
+}
+
+// WithBearerAuth guards all three unary OTLP Export methods.
+func WithBearerAuth(bearer auth.Bearer) grpc.ServerOption {
+	return grpc.ChainUnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+		if !bearer.Valid(metadata.ValueFromIncomingContext(ctx, "authorization")) {
+			return nil, status.Error(codes.Unauthenticated, "unauthorized")
+		}
+		return next(ctx, req)
+	})
 }
 
 func NewGRPCServer(sink Sink, opts ...grpc.ServerOption) *GRPCServer {

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/pranav718/sabi/internal/alerts"
 	"github.com/pranav718/sabi/internal/api"
 	"github.com/pranav718/sabi/internal/model"
@@ -476,5 +477,93 @@ func TestCLIAuditRegressions(t *testing.T) {
 	}
 	if !strings.Contains(out, `"health": "OK"`) {
 		t.Fatalf("unexpected status --json output:\n%s", out)
+	}
+}
+
+func TestCLIAuth(t *testing.T) {
+	t.Setenv("SABI_AUTH_TOKEN", "env-secret")
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+	const tid = "01000000000000000000000000000000"
+	for _, tc := range []struct {
+		name  string
+		flags []string
+		want  string
+	}{
+		{"environment", nil, "Bearer env-secret"},
+		{"override", []string{"--auth-token", "flag-secret"}, "Bearer flag-secret"},
+		{"disabled", []string{"--auth-token="}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != tc.want || strings.Contains(r.RequestURI, "secret") {
+					t.Errorf("incorrect authorization for %s", r.URL.Path)
+				}
+				if r.URL.Path == "/ws/tail" {
+					conn, err := websocket.Accept(w, r, nil)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					defer conn.CloseNow()
+					if err := conn.Write(r.Context(), websocket.MessageText, []byte("{}")); err != nil {
+						t.Error(err)
+					}
+					conn.Close(websocket.StatusNormalClosure, "")
+					return
+				}
+				_, _ = w.Write([]byte("{}"))
+			}))
+			defer srv.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			for _, args := range [][]string{
+				{"query"}, {"trace", tid}, {"logs"}, {"metrics"}, {"diff", tid, tid}, {"tail", "-n", "1"},
+				{"topology"}, {"services"}, {"alerts"}, {"status"},
+			} {
+				args = append(args, "--addr", srv.URL, "--json")
+				out, err := runCLICmd(ctx, append(args, tc.flags...)...)
+				if err != nil || out == "" || strings.Contains(out, "secret") {
+					t.Errorf("%s: unexpected output or error: %v", args[0], err)
+				}
+			}
+		})
+	}
+}
+
+func TestCLIAuthErrors(t *testing.T) {
+	const token = "env-secret"
+	t.Setenv("SABI_AUTH_TOKEN", token)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, r.Header.Get("Authorization"), http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	for _, command := range []string{"tail", "query"} {
+		_, err := runCLICmd(t.Context(), command, "--addr", srv.URL)
+		if err == nil || !strings.Contains(err.Error(), "401") || strings.Contains(err.Error(), token) {
+			t.Errorf("%s: expected a redacted 401 error, got %v", command, err)
+		}
+	}
+	for _, command := range []string{"serve", "query", "tail"} {
+		out, err := runCLICmd(t.Context(), command, "--help")
+		if err != nil || !strings.Contains(out, "--auth-token") || strings.Contains(out, token) {
+			t.Errorf("%s: unexpected help output", command)
+		}
+	}
+}
+
+func TestCLIAuthRejectsCrossOriginRedirects(t *testing.T) {
+	t.Setenv("SABI_AUTH_TOKEN", "env-secret")
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("followed authenticated redirect to another origin")
+	}))
+	defer target.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	defer srv.Close()
+	for _, command := range []string{"query", "tail"} {
+		if _, err := runCLICmd(t.Context(), command, "--addr", srv.URL); err == nil {
+			t.Errorf("%s: expected redirect error", command)
+		}
 	}
 }

@@ -24,6 +24,19 @@ func newRootCmd() *cobra.Command {
 	return root
 }
 
+func addAuthTokenFlag(cmd *cobra.Command) {
+	// Keep the secret out of Cobra's default value and generated help.
+	cmd.Flags().String("auth-token", "", "Bearer token (defaults to SABI_AUTH_TOKEN, empty disables authentication)")
+}
+
+func authToken(cmd *cobra.Command) string {
+	if cmd.Flags().Changed("auth-token") {
+		token, _ := cmd.Flags().GetString("auth-token")
+		return token
+	}
+	return os.Getenv("SABI_AUTH_TOKEN")
+}
+
 func newVersionCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "version",

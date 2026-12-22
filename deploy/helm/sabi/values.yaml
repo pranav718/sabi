@@ -17,6 +17,15 @@ service:
   otlpGrpcPort: 4317
   otlpHttpPort: 4318
 
+auth:
+  # Secret containing the shared bearer token. Leave blank to disable auth.
+  existingSecret: ""
+  tokenKey: SABI_AUTH_TOKEN
+
+tls:
+  # Kubernetes TLS Secret containing tls.crt and tls.key for all listeners.
+  existingSecret: ""
+
 persistence:
   enabled: true
   storageClassName: ""
@@ -45,12 +54,14 @@ alerts:
   rules: []
 
 metrics:
+  # With auth, annotation-based scrapers must supply the bearer token separately.
   scrapeAnnotations: true
   serviceMonitor:
     enabled: false
     interval: 30s
     scrapeTimeout: 10s
     labels: {}
+    tlsConfig: {}
 
 resources:
   requests:

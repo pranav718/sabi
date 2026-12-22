@@ -91,7 +91,7 @@ body {
   margin-bottom: 10px;
 }
 
-input[type="text"], select {
+input[type="text"], input[type="password"], select {
   background: var(--surface);
   border: 1px solid var(--border);
   color: var(--text);

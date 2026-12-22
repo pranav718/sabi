@@ -54,12 +54,62 @@ func wsEndpoint(baseURL, pathAndQuery string) string {
 	return u + pathAndQuery
 }
 
-func fetchAPIBytesAllowStatus(ctx context.Context, baseURL, pathAndQuery string) (int, []byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, normalizeBaseURL(baseURL)+pathAndQuery, nil)
+type apiClient struct {
+	addr  string
+	token string
+}
+
+func addClientFlags(cmd *cobra.Command) {
+	cmd.Flags().String("addr", defaultCLIAddr, "Sabi HTTP API base URL")
+	addAuthTokenFlag(cmd)
+}
+
+func clientFor(cmd *cobra.Command) apiClient {
+	addr, _ := cmd.Flags().GetString("addr")
+	return apiClient{addr: addr, token: authToken(cmd)}
+}
+
+func (c apiClient) headers() http.Header {
+	h := make(http.Header)
+	if c.token != "" {
+		h.Set("Authorization", "Bearer "+c.token)
+	}
+	return h
+}
+
+func (c apiClient) httpClient() *http.Client {
+	client := &http.Client{}
+	if c.token != "" {
+		// Never forward credentials to another origin, including a different port.
+		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			origin := via[0].URL
+			if req.URL.Scheme != origin.Scheme || req.URL.Host != origin.Host {
+				return errors.New("refusing authenticated redirect to another origin")
+			}
+			if len(via) >= 10 {
+				return errors.New("too many redirects")
+			}
+			return nil
+		}
+	}
+	return client
+}
+
+func (c apiClient) redact(msg string) string {
+	if c.token == "" {
+		return msg
+	}
+	return strings.ReplaceAll(msg, c.token, "[redacted]")
+}
+
+func (c apiClient) fetchAllowStatus(ctx context.Context, pathAndQuery string) (int, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, normalizeBaseURL(c.addr)+pathAndQuery, nil)
 	if err != nil {
 		return 0, nil, err
 	}
-	client := &http.Client{Timeout: 30 * time.Second}
+	req.Header = c.headers()
+	client := c.httpClient()
+	client.Timeout = 30 * time.Second
 	defer client.CloseIdleConnections()
 
 	resp, err := client.Do(req)
@@ -78,8 +128,8 @@ func fetchAPIBytesAllowStatus(ctx context.Context, baseURL, pathAndQuery string)
 	return resp.StatusCode, body, nil
 }
 
-func fetchAPIBytes(ctx context.Context, baseURL, pathAndQuery string) ([]byte, error) {
-	status, body, err := fetchAPIBytesAllowStatus(ctx, baseURL, pathAndQuery)
+func (c apiClient) fetch(ctx context.Context, pathAndQuery string) ([]byte, error) {
+	status, body, err := c.fetchAllowStatus(ctx, pathAndQuery)
 	if err != nil {
 		return nil, err
 	}
@@ -88,10 +138,10 @@ func fetchAPIBytes(ctx context.Context, baseURL, pathAndQuery string) ([]byte, e
 			Error string `json:"error"`
 		}
 		if json.Unmarshal(body, &apiErr) == nil && apiErr.Error != "" {
-			return nil, fmt.Errorf("HTTP %d: %s", status, apiErr.Error)
+			return nil, fmt.Errorf("HTTP %d: %s", status, c.redact(apiErr.Error))
 		}
 		if msg := strings.TrimSpace(string(body)); msg != "" {
-			return nil, fmt.Errorf("HTTP %d: %s", status, msg)
+			return nil, fmt.Errorf("HTTP %d: %s", status, c.redact(msg))
 		}
 		return nil, fmt.Errorf("HTTP %d", status)
 	}
@@ -128,7 +178,7 @@ func writeIndentedJSON(w io.Writer, raw []byte) error {
 }
 
 func newTailCmd() *cobra.Command {
-	var addr, queryStr string
+	var queryStr string
 	var jsonOut bool
 	var count int
 	cmd := &cobra.Command{
@@ -138,17 +188,17 @@ func newTailCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			sigCtx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
-			return runTail(sigCtx, cmd.OutOrStdout(), addr, queryStr, jsonOut, count)
+			return runTail(sigCtx, cmd.OutOrStdout(), clientFor(cmd), queryStr, jsonOut, count)
 		},
 	}
-	cmd.Flags().StringVar(&addr, "addr", defaultCLIAddr, "Sabi HTTP API base URL")
+	addClientFlags(cmd)
 	cmd.Flags().StringVarP(&queryStr, "query", "q", "", "SabiQL filter expression")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Emit one JSON object per line")
 	cmd.Flags().IntVarP(&count, "count", "n", 0, "Stop after printing N spans (0 streams indefinitely)")
 	return cmd
 }
 
-func runTail(ctx context.Context, out io.Writer, addr, queryStr string, jsonOut bool, maxSpans int) error {
+func runTail(ctx context.Context, out io.Writer, client apiClient, queryStr string, jsonOut bool, maxSpans int) error {
 	if maxSpans < 0 {
 		return errors.New("--count must not be negative")
 	}
@@ -156,12 +206,17 @@ func runTail(ctx context.Context, out io.Writer, addr, queryStr string, jsonOut 
 	if queryStr != "" {
 		path += "?q=" + url.QueryEscape(queryStr)
 	}
-	conn, resp, err := websocket.Dial(ctx, wsEndpoint(addr, path), nil)
+	httpClient := client.httpClient()
+	defer httpClient.CloseIdleConnections()
+	conn, resp, err := websocket.Dial(ctx, wsEndpoint(client.addr, path), &websocket.DialOptions{
+		HTTPClient: httpClient,
+		HTTPHeader: client.headers(),
+	})
 	if err != nil {
 		if resp != nil && resp.Body != nil {
 			defer resp.Body.Close()
 			if msg, readErr := io.ReadAll(io.LimitReader(resp.Body, 4096)); readErr == nil && len(bytes.TrimSpace(msg)) > 0 {
-				return fmt.Errorf("connect %s (HTTP %d): %s", path, resp.StatusCode, strings.TrimSpace(string(msg)))
+				return fmt.Errorf("connect %s (HTTP %d): %s", path, resp.StatusCode, client.redact(strings.TrimSpace(string(msg))))
 			}
 		}
 		if ctx.Err() != nil {
@@ -212,7 +267,6 @@ func runTail(ctx context.Context, out io.Writer, addr, queryStr string, jsonOut 
 }
 
 func newQueryCmd() *cobra.Command {
-	var addr string
 	var since time.Duration
 	var limit int
 	var jsonOut bool
@@ -225,17 +279,17 @@ func newQueryCmd() *cobra.Command {
 			if len(args) == 1 {
 				q = args[0]
 			}
-			return runQuery(cmd.Context(), cmd.OutOrStdout(), addr, q, since, limit, jsonOut)
+			return runQuery(cmd.Context(), cmd.OutOrStdout(), clientFor(cmd), q, since, limit, jsonOut)
 		},
 	}
-	cmd.Flags().StringVar(&addr, "addr", defaultCLIAddr, "Sabi HTTP API base URL")
+	addClientFlags(cmd)
 	cmd.Flags().DurationVar(&since, "since", 0, "Look back duration from now (e.g. 15m, 1h)")
 	cmd.Flags().IntVar(&limit, "limit", 0, "Maximum spans to return (0 uses server/query limit)")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Print raw JSON response")
 	return cmd
 }
 
-func runQuery(ctx context.Context, out io.Writer, addr, q string, since time.Duration, limit int, jsonOut bool) error {
+func runQuery(ctx context.Context, out io.Writer, client apiClient, q string, since time.Duration, limit int, jsonOut bool) error {
 	if since < 0 {
 		return errors.New("--since must not be negative")
 	}
@@ -253,7 +307,7 @@ func runQuery(ctx context.Context, out io.Writer, addr, q string, since time.Dur
 		addSinceParams(params, since)
 	}
 
-	raw, err := fetchAPIBytes(ctx, addr, "/api/search?"+params.Encode())
+	raw, err := client.fetch(ctx, "/api/search?"+params.Encode())
 	if err != nil {
 		return err
 	}
@@ -321,23 +375,22 @@ func flattenCLITraceNodes(nodes []cliTraceNode, out *[]cliTraceNode) {
 }
 
 func newTraceCmd() *cobra.Command {
-	var addr string
 	var includeLogs, jsonOut bool
 	cmd := &cobra.Command{
 		Use:   "trace <trace-id>",
 		Short: "Inspect a trace waterfall and optional correlated logs",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runTrace(cmd.Context(), cmd.OutOrStdout(), addr, args[0], includeLogs, jsonOut)
+			return runTrace(cmd.Context(), cmd.OutOrStdout(), clientFor(cmd), args[0], includeLogs, jsonOut)
 		},
 	}
-	cmd.Flags().StringVar(&addr, "addr", defaultCLIAddr, "Sabi HTTP API base URL")
+	addClientFlags(cmd)
 	cmd.Flags().BoolVar(&includeLogs, "logs", false, "Include trace-correlated logs")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Print raw JSON response")
 	return cmd
 }
 
-func runTrace(ctx context.Context, out io.Writer, addr, traceID string, includeLogs, jsonOut bool) error {
+func runTrace(ctx context.Context, out io.Writer, client apiClient, traceID string, includeLogs, jsonOut bool) error {
 	trimmedID := strings.TrimSpace(traceID)
 	if trimmedID == "" {
 		return errors.New("trace ID is required")
@@ -350,7 +403,7 @@ func runTrace(ctx context.Context, out io.Writer, addr, traceID string, includeL
 	if includeLogs {
 		path += "?logs=1"
 	}
-	raw, err := fetchAPIBytes(ctx, addr, path)
+	raw, err := client.fetch(ctx, path)
 	if err != nil {
 		return err
 	}
@@ -461,27 +514,26 @@ func renderASCIIBar(startOff, endOff, total int64, width int) string {
 }
 
 func newStatusCmd() *cobra.Command {
-	var addr string
 	var jsonOut bool
 	cmd := &cobra.Command{
 		Use:   "status",
 		Short: "Show server health and storage statistics",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runStatus(cmd.Context(), cmd.OutOrStdout(), addr, jsonOut)
+			return runStatus(cmd.Context(), cmd.OutOrStdout(), clientFor(cmd), jsonOut)
 		},
 	}
-	cmd.Flags().StringVar(&addr, "addr", defaultCLIAddr, "Sabi HTTP API base URL")
+	addClientFlags(cmd)
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Print raw JSON response")
 	return cmd
 }
 
-func runStatus(ctx context.Context, out io.Writer, addr string, jsonOut bool) error {
-	healthCode, healthRaw, err := fetchAPIBytesAllowStatus(ctx, addr, "/healthz")
+func runStatus(ctx context.Context, out io.Writer, client apiClient, jsonOut bool) error {
+	healthCode, healthRaw, err := client.fetchAllowStatus(ctx, "/healthz")
 	if err != nil {
 		return err
 	}
-	statsRaw, err := fetchAPIBytes(ctx, addr, "/api/stats")
+	statsRaw, err := client.fetch(ctx, "/api/stats")
 	if err != nil {
 		return err
 	}
@@ -547,23 +599,22 @@ func runStatus(ctx context.Context, out io.Writer, addr string, jsonOut bool) er
 }
 
 func newAlertsCmd() *cobra.Command {
-	var addr string
 	var jsonOut bool
 	cmd := &cobra.Command{
 		Use:   "alerts",
 		Short: "List configured alert rules and their evaluation state",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runAlerts(cmd.Context(), cmd.OutOrStdout(), addr, jsonOut)
+			return runAlerts(cmd.Context(), cmd.OutOrStdout(), clientFor(cmd), jsonOut)
 		},
 	}
-	cmd.Flags().StringVar(&addr, "addr", defaultCLIAddr, "Sabi HTTP API base URL")
+	addClientFlags(cmd)
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Print raw JSON response")
 	return cmd
 }
 
-func runAlerts(ctx context.Context, out io.Writer, addr string, jsonOut bool) error {
-	raw, err := fetchAPIBytes(ctx, addr, "/api/alerts")
+func runAlerts(ctx context.Context, out io.Writer, client apiClient, jsonOut bool) error {
+	raw, err := client.fetch(ctx, "/api/alerts")
 	if err != nil {
 		return err
 	}
@@ -600,7 +651,6 @@ func addSinceParams(params url.Values, since time.Duration) {
 }
 
 func newServicesCmd() *cobra.Command {
-	var addr string
 	var since time.Duration
 	var jsonOut bool
 	cmd := &cobra.Command{
@@ -608,16 +658,16 @@ func newServicesCmd() *cobra.Command {
 		Short: "List distinct services seen by sabi",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runServices(cmd.Context(), cmd.OutOrStdout(), addr, since, jsonOut)
+			return runServices(cmd.Context(), cmd.OutOrStdout(), clientFor(cmd), since, jsonOut)
 		},
 	}
-	cmd.Flags().StringVar(&addr, "addr", defaultCLIAddr, "Sabi HTTP API base URL")
+	addClientFlags(cmd)
 	cmd.Flags().DurationVar(&since, "since", 0, "Look back duration from now (e.g. 15m, 1h)")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Print raw JSON response")
 	return cmd
 }
 
-func runServices(ctx context.Context, out io.Writer, addr string, since time.Duration, jsonOut bool) error {
+func runServices(ctx context.Context, out io.Writer, client apiClient, since time.Duration, jsonOut bool) error {
 	if since < 0 {
 		return errors.New("--since must not be negative")
 	}
@@ -627,7 +677,7 @@ func runServices(ctx context.Context, out io.Writer, addr string, since time.Dur
 		addSinceParams(params, since)
 		path += "?" + params.Encode()
 	}
-	raw, err := fetchAPIBytes(ctx, addr, path)
+	raw, err := client.fetch(ctx, path)
 	if err != nil {
 		return err
 	}
@@ -670,22 +720,21 @@ func flattenCLIDiffNodes(nodes []cliDiffNode, out *[]cliDiffNode) {
 }
 
 func newDiffCmd() *cobra.Command {
-	var addr string
 	var jsonOut bool
 	cmd := &cobra.Command{
 		Use:   "diff <base-trace-id> <target-trace-id>",
 		Short: "Compare two traces structurally and report latency deltas",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runDiff(cmd.Context(), cmd.OutOrStdout(), addr, args[0], args[1], jsonOut)
+			return runDiff(cmd.Context(), cmd.OutOrStdout(), clientFor(cmd), args[0], args[1], jsonOut)
 		},
 	}
-	cmd.Flags().StringVar(&addr, "addr", defaultCLIAddr, "Sabi HTTP API base URL")
+	addClientFlags(cmd)
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Print raw JSON response")
 	return cmd
 }
 
-func runDiff(ctx context.Context, out io.Writer, addr, baseID, targetID string, jsonOut bool) error {
+func runDiff(ctx context.Context, out io.Writer, client apiClient, baseID, targetID string, jsonOut bool) error {
 	baseTrim := strings.TrimSpace(baseID)
 	targetTrim := strings.TrimSpace(targetID)
 	if baseTrim == "" || targetTrim == "" {
@@ -694,7 +743,7 @@ func runDiff(ctx context.Context, out io.Writer, addr, baseID, targetID string, 
 	params := url.Values{}
 	params.Set("base", baseTrim)
 	params.Set("target", targetTrim)
-	raw, err := fetchAPIBytes(ctx, addr, "/api/diff?"+params.Encode())
+	raw, err := client.fetch(ctx, "/api/diff?"+params.Encode())
 	if err != nil {
 		return err
 	}
@@ -752,21 +801,21 @@ func formatTimestampNS(ts int64) string {
 
 func newLogsCmd() *cobra.Command {
 	var (
-		addr, service, severity, body, traceID string
-		since                                  time.Duration
-		limit                                  int
-		jsonOut                                bool
+		service, severity, body, traceID string
+		since                            time.Duration
+		limit                            int
+		jsonOut                          bool
 	)
 	cmd := &cobra.Command{
 		Use:   "logs",
 		Short: "Query logs stored in sabi",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runLogs(cmd.Context(), cmd.OutOrStdout(), addr, service, severity, body, traceID, since, limit, jsonOut)
+			return runLogs(cmd.Context(), cmd.OutOrStdout(), clientFor(cmd), service, severity, body, traceID, since, limit, jsonOut)
 		},
 	}
 	f := cmd.Flags()
-	f.StringVar(&addr, "addr", defaultCLIAddr, "Sabi HTTP API base URL")
+	addClientFlags(cmd)
 	f.StringVar(&service, "service", "", "Filter by service name")
 	f.StringVar(&severity, "severity", "", "Filter by severity (trace, debug, info, warn, error, fatal)")
 	f.StringVarP(&body, "q", "q", "", "Filter by log body substring")
@@ -787,7 +836,7 @@ func validateLimitAndSince(limit int, since time.Duration) error {
 	return nil
 }
 
-func runLogs(ctx context.Context, out io.Writer, addr, service, severity, body, traceID string, since time.Duration, limit int, jsonOut bool) error {
+func runLogs(ctx context.Context, out io.Writer, client apiClient, service, severity, body, traceID string, since time.Duration, limit int, jsonOut bool) error {
 	if err := validateLimitAndSince(limit, since); err != nil {
 		return err
 	}
@@ -812,7 +861,7 @@ func runLogs(ctx context.Context, out io.Writer, addr, service, severity, body, 
 	if since > 0 {
 		addSinceParams(params, since)
 	}
-	raw, err := fetchAPIBytes(ctx, addr, "/api/logs?"+params.Encode())
+	raw, err := client.fetch(ctx, "/api/logs?"+params.Encode())
 	if err != nil {
 		return err
 	}
@@ -854,21 +903,21 @@ func runLogs(ctx context.Context, out io.Writer, addr, service, severity, body, 
 
 func newMetricsCmd() *cobra.Command {
 	var (
-		addr, name, service string
-		since               time.Duration
-		limit               int
-		jsonOut             bool
+		name, service string
+		since         time.Duration
+		limit         int
+		jsonOut       bool
 	)
 	cmd := &cobra.Command{
 		Use:   "metrics",
 		Short: "Query metrics stored in sabi",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runMetrics(cmd.Context(), cmd.OutOrStdout(), addr, name, service, since, limit, jsonOut)
+			return runMetrics(cmd.Context(), cmd.OutOrStdout(), clientFor(cmd), name, service, since, limit, jsonOut)
 		},
 	}
 	f := cmd.Flags()
-	f.StringVar(&addr, "addr", defaultCLIAddr, "Sabi HTTP API base URL")
+	addClientFlags(cmd)
 	f.StringVar(&name, "name", "", "Filter by exact metric name")
 	f.StringVar(&service, "service", "", "Filter by service name")
 	f.DurationVar(&since, "since", 0, "Lookback window ending now (e.g. 15m, 1h)")
@@ -877,7 +926,7 @@ func newMetricsCmd() *cobra.Command {
 	return cmd
 }
 
-func runMetrics(ctx context.Context, out io.Writer, addr, name, service string, since time.Duration, limit int, jsonOut bool) error {
+func runMetrics(ctx context.Context, out io.Writer, client apiClient, name, service string, since time.Duration, limit int, jsonOut bool) error {
 	if err := validateLimitAndSince(limit, since); err != nil {
 		return err
 	}
@@ -892,7 +941,7 @@ func runMetrics(ctx context.Context, out io.Writer, addr, name, service string, 
 	if since > 0 {
 		addSinceParams(params, since)
 	}
-	raw, err := fetchAPIBytes(ctx, addr, "/api/metrics?"+params.Encode())
+	raw, err := client.fetch(ctx, "/api/metrics?"+params.Encode())
 	if err != nil {
 		return err
 	}
@@ -923,7 +972,6 @@ func runMetrics(ctx context.Context, out io.Writer, addr, name, service string, 
 }
 
 func newTopologyCmd() *cobra.Command {
-	var addr string
 	var since time.Duration
 	var jsonOut bool
 	cmd := &cobra.Command{
@@ -931,16 +979,16 @@ func newTopologyCmd() *cobra.Command {
 		Short: "Inspect service dependency graph from sabi",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runTopology(cmd.Context(), cmd.OutOrStdout(), addr, since, jsonOut)
+			return runTopology(cmd.Context(), cmd.OutOrStdout(), clientFor(cmd), since, jsonOut)
 		},
 	}
-	cmd.Flags().StringVar(&addr, "addr", defaultCLIAddr, "Sabi HTTP API base URL")
+	addClientFlags(cmd)
 	cmd.Flags().DurationVar(&since, "since", 0, "Lookback window ending now (e.g. 15m, 1h)")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Print raw JSON response")
 	return cmd
 }
 
-func runTopology(ctx context.Context, out io.Writer, addr string, since time.Duration, jsonOut bool) error {
+func runTopology(ctx context.Context, out io.Writer, client apiClient, since time.Duration, jsonOut bool) error {
 	if since < 0 {
 		return errors.New("--since must not be negative")
 	}
@@ -950,7 +998,7 @@ func runTopology(ctx context.Context, out io.Writer, addr string, since time.Dur
 		addSinceParams(params, since)
 		pathAndQuery += "?" + params.Encode()
 	}
-	raw, err := fetchAPIBytes(ctx, addr, pathAndQuery)
+	raw, err := client.fetch(ctx, pathAndQuery)
 	if err != nil {
 		return err
 	}

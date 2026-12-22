@@ -86,8 +86,36 @@
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   });
 
+  let authToken = "";
+  $("auth-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    authToken = $("auth-token").value;
+    $("auth-token").value = "";
+    $("auth-form").hidden = true;
+    refreshStatus();
+    loadServices();
+    runSearch();
+  });
+
   async function apiJSON(url) {
-    const res = await fetch(url);
+    const sentToken = authToken;
+    const headers = sentToken ? { Authorization: "Bearer " + sentToken } : {};
+    let res;
+    try {
+      res = await fetch(url, { headers });
+    } catch (err) {
+      if (sentToken && sentToken === authToken && err instanceof TypeError) {
+        $("auth-form").hidden = false;
+      }
+      throw err;
+    }
+    if (res.status === 401) {
+      if (sentToken === authToken) $("auth-form").hidden = false;
+      throw new Error("A valid bearer token is required");
+    }
+    if (res.ok && sentToken === authToken) {
+      $("auth-form").hidden = true;
+    }
     const body = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(body.error || ("HTTP " + res.status));
     return body;
@@ -104,7 +132,7 @@
         "local:" + st.local_segments + " (" + fmtBytes(st.local_bytes) + ") cold:" +
         st.cold_segments + " (" + fmtBytes(st.cold_bytes) + ")";
     } catch {
-      $("health-pill").textContent = "unreachable";
+      $("health-pill").textContent = $("auth-form").hidden ? "unreachable" : "auth required";
       $("health-pill").className = "pill pill-err";
     }
   }
@@ -644,7 +672,9 @@
     ws.onerror = () => {
       if (state.tailSocket !== ws) return;
       tailFailed = true;
-      $("tail-status").textContent = "WebSocket error";
+      $("tail-status").textContent = authToken || !$("auth-form").hidden
+        ? "Use sabi tail with SABI_AUTH_TOKEN for authenticated live spans"
+        : "WebSocket error";
     };
     ws.onmessage = (evt) => {
       if (state.tailSocket !== ws || state.tailPaused) return;
