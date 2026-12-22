@@ -9,6 +9,7 @@ import (
 	"hash/crc32"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 
 	"github.com/pranav718/sabi/internal/encoding"
@@ -155,6 +156,7 @@ type segmentStreamWriter struct {
 
 	granule    int
 	spanIdx    *index.SpanIndexBuilder
+	logIdx     *index.LogIndexBuilder
 	starts     []int64
 	durs       []int64
 	traceIDs   []byte
@@ -414,29 +416,73 @@ func (sw *segmentStreamWriter) finishSpans() error {
 }
 
 func (sw *segmentStreamWriter) writeLogs(logs []model.LogRecord) error {
-	if len(logs) == 0 {
-		return nil
+	sw.beginLogs(len(logs))
+	for chunk := range slices.Chunk(logs, LogGranuleRows) {
+		if err := sw.writeLogGranule(chunk); err != nil {
+			return err
+		}
+	}
+	return sw.finishLogs()
+}
+
+func (sw *segmentStreamWriter) beginLogs(expected int) {
+	if expected > 0 {
+		sw.logIdx = index.NewLogIndexBuilder(expected, index.DefaultMaxFieldCardinality, LogGranuleRows)
+		sw.meta.LogGranuleRows = LogGranuleRows
+	}
+}
+
+func (sw *segmentStreamWriter) writeLogGranule(logs []model.LogRecord) error {
+	g := int(sw.meta.LogGranules)
+	if err := writeLogColumns(logs, func(col string, raw []byte) error {
+		return sw.writeBlock(granuleBlockName(col, g), raw)
+	}); err != nil {
+		return err
 	}
 	for i := range logs {
-		ts := logs[i].Timestamp
-		if ts == 0 {
-			ts = logs[i].ObservedTime
-		}
-		sw.recordTime(ts)
+		sw.recordTime(logEffectiveTime(logs[i]))
 	}
-	sw.meta.LogCount = uint32(len(logs))
-	return writeLogColumns(logs, sw.writeBlock)
+	sw.logIdx.AddGranule(logs)
+	sw.meta.LogGranules++
+	sw.meta.LogCount += uint32(len(logs))
+	return nil
+}
+
+func (sw *segmentStreamWriter) finishLogs() error {
+	if sw.logIdx == nil {
+		return nil
+	}
+	raw, err := sw.logIdx.Finish().MarshalBinary()
+	sw.logIdx = nil
+	if err != nil {
+		return err
+	}
+	return sw.writeBlock(colLogIndex, raw)
 }
 
 func (sw *segmentStreamWriter) writeMetrics(metrics []model.MetricPoint) error {
-	if len(metrics) == 0 {
-		return nil
+	for chunk := range slices.Chunk(metrics, MetricGranuleRows) {
+		if err := sw.writeMetricGranule(chunk); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (sw *segmentStreamWriter) writeMetricGranule(metrics []model.MetricPoint) error {
+	g := int(sw.meta.MetricGranules)
+	if err := writeMetricColumns(metrics, func(col string, raw []byte) error {
+		return sw.writeBlock(granuleBlockName(col, g), raw)
+	}); err != nil {
+		return err
 	}
 	for i := range metrics {
 		sw.recordTime(metrics[i].Timestamp)
 	}
-	sw.meta.MetricCount = uint32(len(metrics))
-	return writeMetricColumns(metrics, sw.writeBlock)
+	sw.meta.MetricGranuleRows = MetricGranuleRows
+	sw.meta.MetricGranules++
+	sw.meta.MetricCount += uint32(len(metrics))
+	return nil
 }
 
 func (sw *segmentStreamWriter) finish() (string, SegmentMeta, error) {
@@ -563,14 +609,7 @@ func writeLogColumns(logs []model.LogRecord, writeBlock func(string, []byte) err
 	if buf, err = encodeAttrColumn(buf[:0], attrs); err != nil {
 		return err
 	}
-	if err := writeBlock(colLogAttrs, buf); err != nil {
-		return err
-	}
-	idxBytes, err := index.BuildLogIndex(logs, index.DefaultMaxFieldCardinality).MarshalBinary()
-	if err != nil {
-		return err
-	}
-	return writeBlock(colLogIndex, idxBytes)
+	return writeBlock(colLogAttrs, buf)
 }
 
 func writeMetricColumns(metrics []model.MetricPoint, writeBlock func(string, []byte) error) error {
