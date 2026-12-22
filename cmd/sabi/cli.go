@@ -1,0 +1,449 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+	"text/tabwriter"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/pranav718/sabi/internal/wire"
+	"github.com/spf13/cobra"
+)
+
+const (
+	defaultCLIAddr      = "http://127.0.0.1:8080"
+	maxAPIResponseBytes = 16 << 20
+)
+
+func normalizeBaseURL(addr string) string {
+	addr = strings.TrimRight(strings.TrimSpace(addr), "/")
+	if addr == "" {
+		return defaultCLIAddr
+	}
+	if !strings.Contains(addr, "://") {
+		return "http://" + addr
+	}
+	return addr
+}
+
+func wsEndpoint(baseURL, pathAndQuery string) string {
+	u := normalizeBaseURL(baseURL)
+	lower := strings.ToLower(u)
+	switch {
+	case strings.HasPrefix(lower, "https://"):
+		u = "wss://" + u[len("https://"):]
+	case strings.HasPrefix(lower, "http://"):
+		u = "ws://" + u[len("http://"):]
+	}
+	return u + pathAndQuery
+}
+
+func fetchAPIBytes(ctx context.Context, baseURL, pathAndQuery string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, normalizeBaseURL(baseURL)+pathAndQuery, nil)
+	if err != nil {
+		return nil, err
+	}
+	client := &http.Client{Timeout: 30 * time.Second}
+	defer client.CloseIdleConnections()
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > maxAPIResponseBytes {
+		return nil, fmt.Errorf("response exceeds %d MiB limit", maxAPIResponseBytes>>20)
+	}
+	if resp.StatusCode >= http.StatusBadRequest {
+		var apiErr struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(body, &apiErr) == nil && apiErr.Error != "" {
+			return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, apiErr.Error)
+		}
+		if msg := strings.TrimSpace(string(body)); msg != "" {
+			return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, msg)
+		}
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return body, nil
+}
+
+func formatDurationNS(ns int64) string {
+	abs := float64(ns)
+	if ns < 0 && ns != math.MinInt64 {
+		abs = float64(-ns)
+	} else if ns == math.MinInt64 {
+		abs = -float64(ns)
+	}
+	switch {
+	case abs >= 1e9:
+		return fmt.Sprintf("%.2fs", float64(ns)/1e9)
+	case abs >= 1e6:
+		return fmt.Sprintf("%.2fms", float64(ns)/1e6)
+	case abs >= 1e3:
+		return fmt.Sprintf("%.1fus", float64(ns)/1e3)
+	default:
+		return fmt.Sprintf("%dns", ns)
+	}
+}
+
+func writeIndentedJSON(w io.Writer, raw []byte) error {
+	var buf bytes.Buffer
+	if err := json.Indent(&buf, raw, "", "  "); err != nil {
+		return err
+	}
+	buf.WriteByte('\n')
+	_, err := w.Write(buf.Bytes())
+	return err
+}
+
+func newTailCmd() *cobra.Command {
+	var addr, queryStr string
+	var jsonOut bool
+	var count int
+	cmd := &cobra.Command{
+		Use:   "tail",
+		Short: "Stream live spans from a running sabi server",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			sigCtx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			return runTail(sigCtx, cmd.OutOrStdout(), addr, queryStr, jsonOut, count)
+		},
+	}
+	cmd.Flags().StringVar(&addr, "addr", defaultCLIAddr, "Sabi HTTP API base URL")
+	cmd.Flags().StringVarP(&queryStr, "query", "q", "", "SabiQL filter expression")
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "Emit one JSON object per line")
+	cmd.Flags().IntVarP(&count, "count", "n", 0, "Stop after printing N spans (0 streams indefinitely)")
+	return cmd
+}
+
+func runTail(ctx context.Context, out io.Writer, addr, queryStr string, jsonOut bool, maxSpans int) error {
+	if maxSpans < 0 {
+		return errors.New("--count must not be negative")
+	}
+	path := "/ws/tail"
+	if queryStr != "" {
+		path += "?q=" + url.QueryEscape(queryStr)
+	}
+	conn, resp, err := websocket.Dial(ctx, wsEndpoint(addr, path), nil)
+	if err != nil {
+		if resp != nil && resp.Body != nil {
+			defer resp.Body.Close()
+			if msg, readErr := io.ReadAll(io.LimitReader(resp.Body, 4096)); readErr == nil && len(bytes.TrimSpace(msg)) > 0 {
+				return fmt.Errorf("connect %s (HTTP %d): %s", path, resp.StatusCode, strings.TrimSpace(string(msg)))
+			}
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		return err
+	}
+	defer conn.CloseNow()
+	conn.SetReadLimit(maxAPIResponseBytes)
+
+	seen := 0
+	for {
+		_, data, err := conn.Read(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			status := websocket.CloseStatus(err)
+			if status == websocket.StatusNormalClosure || status == websocket.StatusGoingAway {
+				return nil
+			}
+			return err
+		}
+		if jsonOut {
+			if _, err := fmt.Fprintf(out, "%s\n", bytes.TrimSpace(data)); err != nil {
+				return err
+			}
+		} else {
+			var s wire.SpanData
+			if err := json.Unmarshal(data, &s); err != nil {
+				return err
+			}
+			extra := ""
+			if len(s.Events) > 0 {
+				extra = fmt.Sprintf(" [%d events]", len(s.Events))
+			}
+			if _, err := fmt.Fprintf(out, "%-5s  %-16s  %-28s  %9s  %s%s\n",
+				s.Status, s.Service, s.Name, formatDurationNS(s.Duration), s.TraceID, extra); err != nil {
+				return err
+			}
+		}
+		seen++
+		if maxSpans > 0 && seen >= maxSpans {
+			_ = conn.Close(websocket.StatusNormalClosure, "limit reached")
+			return nil
+		}
+	}
+}
+
+func newQueryCmd() *cobra.Command {
+	var addr string
+	var since time.Duration
+	var limit int
+	var jsonOut bool
+	cmd := &cobra.Command{
+		Use:   "query [SabiQL]",
+		Short: "Execute a SabiQL search or aggregation query",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			q := ""
+			if len(args) == 1 {
+				q = args[0]
+			}
+			return runQuery(cmd.Context(), cmd.OutOrStdout(), addr, q, since, limit, jsonOut)
+		},
+	}
+	cmd.Flags().StringVar(&addr, "addr", defaultCLIAddr, "Sabi HTTP API base URL")
+	cmd.Flags().DurationVar(&since, "since", 0, "Look back duration from now (e.g. 15m, 1h)")
+	cmd.Flags().IntVar(&limit, "limit", 0, "Maximum spans to return (0 uses server/query limit)")
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "Print raw JSON response")
+	return cmd
+}
+
+func runQuery(ctx context.Context, out io.Writer, addr, q string, since time.Duration, limit int, jsonOut bool) error {
+	if since < 0 {
+		return errors.New("--since must not be negative")
+	}
+	if limit < 0 {
+		return errors.New("--limit must not be negative")
+	}
+	params := url.Values{}
+	if q != "" {
+		params.Set("q", q)
+	}
+	if limit > 0 {
+		params.Set("limit", strconv.Itoa(limit))
+	}
+	if since > 0 {
+		now := time.Now().UnixNano()
+		start := max(int64(0), now-since.Nanoseconds())
+		params.Set("start", strconv.FormatInt(start, 10))
+		params.Set("end", strconv.FormatInt(now, 10))
+	}
+
+	raw, err := fetchAPIBytes(ctx, addr, "/api/search?"+params.Encode())
+	if err != nil {
+		return err
+	}
+	if jsonOut {
+		return writeIndentedJSON(out, raw)
+	}
+
+	var resp struct {
+		Matched int             `json:"matched"`
+		Spans   []wire.SpanData `json:"spans"`
+		Groups  []struct {
+			Group string `json:"group"`
+			Count int    `json:"count"`
+			Value any    `json:"value"`
+		} `json:"groups"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&resp); err != nil {
+		return err
+	}
+
+	tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
+	if resp.Groups != nil {
+		if _, err := fmt.Fprintf(out, "matched=%d groups=%d\n", resp.Matched, len(resp.Groups)); err != nil {
+			return err
+		}
+		fmt.Fprintln(tw, "GROUP\tCOUNT\tVALUE")
+		for _, g := range resp.Groups {
+			name := g.Group
+			if name == "" {
+				name = "*"
+			}
+			fmt.Fprintf(tw, "%s\t%d\t%v\n", name, g.Count, g.Value)
+		}
+		return tw.Flush()
+	}
+
+	if _, err := fmt.Fprintf(out, "matched=%d showing=%d\n", resp.Matched, len(resp.Spans)); err != nil {
+		return err
+	}
+	fmt.Fprintln(tw, "TRACE_ID\tSERVICE\tNAME\tSTATUS\tDURATION")
+	for _, s := range resp.Spans {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", s.TraceID, s.Service, s.Name, s.Status, formatDurationNS(s.Duration))
+	}
+	return tw.Flush()
+}
+
+type cliTraceNode struct {
+	wire.SpanData
+	Depth        int            `json:"depth"`
+	DisplayStart int64          `json:"display_start_ns,string"`
+	DisplayEnd   int64          `json:"display_end_ns,string"`
+	Orphan       bool           `json:"orphan,omitempty"`
+	CycleBroken  bool           `json:"cycle_broken,omitempty"`
+	Skew         bool           `json:"clock_skew_adjusted,omitempty"`
+	Children     []cliTraceNode `json:"children"`
+}
+
+func flattenCLITraceNodes(nodes []cliTraceNode, out *[]cliTraceNode) {
+	for i := range nodes {
+		*out = append(*out, nodes[i])
+		flattenCLITraceNodes(nodes[i].Children, out)
+	}
+}
+
+func newTraceCmd() *cobra.Command {
+	var addr string
+	var includeLogs, jsonOut bool
+	cmd := &cobra.Command{
+		Use:   "trace <trace-id>",
+		Short: "Inspect a trace waterfall and optional correlated logs",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runTrace(cmd.Context(), cmd.OutOrStdout(), addr, args[0], includeLogs, jsonOut)
+		},
+	}
+	cmd.Flags().StringVar(&addr, "addr", defaultCLIAddr, "Sabi HTTP API base URL")
+	cmd.Flags().BoolVar(&includeLogs, "logs", false, "Include trace-correlated logs")
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "Print raw JSON response")
+	return cmd
+}
+
+func runTrace(ctx context.Context, out io.Writer, addr, traceID string, includeLogs, jsonOut bool) error {
+	trimmedID := strings.TrimSpace(traceID)
+	if trimmedID == "" {
+		return errors.New("trace ID is required")
+	}
+	path := "/api/traces/" + url.PathEscape(trimmedID)
+	if includeLogs {
+		path += "?logs=1"
+	}
+	raw, err := fetchAPIBytes(ctx, addr, path)
+	if err != nil {
+		return err
+	}
+	if jsonOut {
+		return writeIndentedJSON(out, raw)
+	}
+
+	var resp struct {
+		TraceID    string         `json:"trace_id"`
+		TotalSpans int            `json:"total_spans"`
+		DurationNS int64          `json:"duration_ns"`
+		Orphans    int            `json:"orphan_count"`
+		Cycles     int            `json:"cycle_count"`
+		Skews      int            `json:"skew_count"`
+		Roots      []cliTraceNode `json:"roots"`
+		Logs       []wire.LogData `json:"logs"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return err
+	}
+
+	if _, err := fmt.Fprintf(out, "trace=%s spans=%d duration=%s orphans=%d cycles=%d skews=%d\n",
+		resp.TraceID, resp.TotalSpans, formatDurationNS(resp.DurationNS), resp.Orphans, resp.Cycles, resp.Skews); err != nil {
+		return err
+	}
+
+	var flat []cliTraceNode
+	flattenCLITraceNodes(resp.Roots, &flat)
+	if len(flat) > 0 {
+		minTS, maxTS := flat[0].DisplayStart, flat[0].DisplayEnd
+		for i := 1; i < len(flat); i++ {
+			if flat[i].DisplayStart < minTS {
+				minTS = flat[i].DisplayStart
+			}
+			if flat[i].DisplayEnd > maxTS {
+				maxTS = flat[i].DisplayEnd
+			}
+		}
+		spanRange := maxTS - minTS
+		if spanRange <= 0 {
+			spanRange = 1
+		}
+
+		const barWidth = 24
+		for _, n := range flat {
+			bar := renderASCIIBar(n.DisplayStart-minTS, n.DisplayEnd-minTS, spanRange, barWidth)
+			indent := strings.Repeat("  ", min(n.Depth, 16))
+			flags := ""
+			if n.Orphan {
+				flags += " [orphan]"
+			}
+			if n.CycleBroken {
+				flags += " [cycle]"
+			}
+			if n.Skew {
+				flags += " [skew]"
+			}
+			if _, err := fmt.Fprintf(out, "[%s] %s%s / %s (%s, %s)%s\n",
+				bar, indent, n.Service, n.Name, n.Status, formatDurationNS(n.Duration), flags); err != nil {
+				return err
+			}
+			for _, ev := range n.Events {
+				if _, err := fmt.Fprintf(out, "%s  * +%s %s\n", indent, formatDurationNS(ev.Timestamp-n.Start), ev.Name); err != nil {
+					return err
+				}
+			}
+			for _, lk := range n.Links {
+				if _, err := fmt.Fprintf(out, "%s  -> link %s/%s\n", indent, lk.TraceID, lk.SpanID); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	if includeLogs {
+		if _, err := fmt.Fprintf(out, "\nlogs=%d\n", len(resp.Logs)); err != nil {
+			return err
+		}
+		if len(resp.Logs) > 0 {
+			tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
+			fmt.Fprintln(tw, "SEVERITY\tSERVICE\tSPAN_ID\tBODY")
+			for _, l := range resp.Logs {
+				sev := l.SeverityText
+				if sev == "" {
+					sev = l.Severity
+				}
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", sev, l.Service, l.SpanID, l.Body)
+			}
+			return tw.Flush()
+		}
+	}
+	return nil
+}
+
+func renderASCIIBar(startOff, endOff, total int64, width int) string {
+	cells := make([]byte, width)
+	for i := range cells {
+		cells[i] = '.'
+	}
+	left := int(float64(startOff) / float64(total) * float64(width))
+	right := int(float64(endOff) / float64(total) * float64(width))
+	left = max(0, min(left, width-1))
+	right = max(left+1, min(right, width))
+	for i := left; i < right; i++ {
+		cells[i] = '#'
+	}
+	return string(cells)
+}
