@@ -79,7 +79,7 @@ func (cr *ColdSegmentReader) FindLogsByTraceID(ctx context.Context, traceID mode
 func traceLogs(ctx context.Context, r granuleReader[model.LogRecord], idx *index.SegmentIndex, id model.TraceID, limit int) ([]model.LogRecord, int, error) {
 	matches := make([][]uint32, r.count)
 	err := parallelDo(ctx, r.workers, r.count, func(ctx context.Context, g int) error {
-		if idx != nil && idx.GranuleRows == r.meta.LogGranuleRows && !idx.MayContainTraceIDInGranule(g, id) {
+		if idx != nil && !r.legacy && int(idx.GranuleRows) == r.rows && !idx.MayContainTraceIDInGranule(g, id) {
 			return nil
 		}
 		scratch := encoding.GetScratchBuf(4096)

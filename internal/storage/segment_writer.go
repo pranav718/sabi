@@ -433,6 +433,9 @@ func (sw *segmentStreamWriter) beginLogs(expected, rows int) {
 }
 
 func (sw *segmentStreamWriter) writeLogGranule(logs []model.LogRecord) error {
+	if len(logs) == 0 {
+		return nil
+	}
 	g := int(sw.meta.LogGranules)
 	if err := writeLogColumns(logs, func(col string, raw []byte) error {
 		return sw.writeBlock(granuleBlockName(col, g), raw)
@@ -470,6 +473,9 @@ func (sw *segmentStreamWriter) writeMetrics(metrics []model.MetricPoint) error {
 }
 
 func (sw *segmentStreamWriter) writeMetricGranule(metrics []model.MetricPoint, rows int) error {
+	if len(metrics) == 0 {
+		return nil
+	}
 	g := int(sw.meta.MetricGranules)
 	if err := writeMetricColumns(metrics, func(col string, raw []byte) error {
 		return sw.writeBlock(granuleBlockName(col, g), raw)

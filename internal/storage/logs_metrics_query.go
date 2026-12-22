@@ -144,8 +144,26 @@ func querySegmentLogs(ctx context.Context, r granuleReader[model.LogRecord], idx
 			return nil, 0, nil
 		}
 	}
-	if expr == nil && !q.TraceID.IsZero() && !filterTime {
-		return traceLogs(ctx, r, idx, q.TraceID, limit)
+	if expr == nil && !q.TraceID.IsZero() {
+		if !filterTime {
+			return traceLogs(ctx, r, idx, q.TraceID, limit)
+		}
+		logs, _, err := traceLogs(ctx, r, idx, q.TraceID, -1)
+		if err != nil {
+			return nil, 0, err
+		}
+		var out []model.LogRecord
+		matched := 0
+		for i := range logs {
+			if !logMatches(&logs[i], q, nil) {
+				continue
+			}
+			matched++
+			if limit < 0 || len(out) < limit {
+				out = append(out, logs[i])
+			}
+		}
+		return out, matched, nil
 	}
 	if exact && !filterTime && q.TraceID.IsZero() {
 		if expr == nil {

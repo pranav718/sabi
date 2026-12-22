@@ -148,6 +148,9 @@ func validateSegmentBlocks(meta *SegmentMeta, footerStart int64) string {
 
 func validateGranules(meta *SegmentMeta, count, granules, rows uint32, col string, width uint64) string {
 	if granules == 0 {
+		if rows != 0 {
+			return "unexpected granule rows for legacy layout: " + col
+		}
 		if count > encoding.MaxEncodedCount {
 			return "legacy row count exceeds limit: " + col
 		}
