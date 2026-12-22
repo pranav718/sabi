@@ -3,6 +3,7 @@ package ingest
 import (
 	"context"
 	"encoding/hex"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	collectormetricsv1 "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	collectortracev1 "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	commonv1 "go.opentelemetry.io/proto/otlp/common/v1"
+	logsv1 "go.opentelemetry.io/proto/otlp/logs/v1"
 	metricsv1 "go.opentelemetry.io/proto/otlp/metrics/v1"
 	tracev1 "go.opentelemetry.io/proto/otlp/trace/v1"
 )
@@ -50,18 +52,18 @@ func NormalizeTraces(req *collectortracev1.ExportTraceServiceRequest) []model.Sp
 			for _, sp := range ss.GetSpans() {
 				out = append(out, model.Span{
 					ServiceName:  serviceName,
-					Name:         sp.GetName(),
-					StatusMsg:    sp.GetStatus().GetMessage(),
+					Name:         truncateString(sp.GetName()),
+					StatusMsg:    truncateString(sp.GetStatus().GetMessage()),
 					Attributes:   flattenAttrs(resAttrs, scopeAttrs, sp.GetAttributes()),
 					Events:       normalizeSpanEvents(sp.GetEvents()),
 					Links:        normalizeSpanLinks(sp.GetLinks()),
-					StartTime:    int64(sp.GetStartTimeUnixNano()),
-					EndTime:      int64(sp.GetEndTimeUnixNano()),
+					StartTime:    clampNano(sp.GetStartTimeUnixNano()),
+					EndTime:      clampNano(sp.GetEndTimeUnixNano()),
 					TraceID:      bytesToTraceID(sp.GetTraceId()),
 					SpanID:       bytesToSpanID(sp.GetSpanId()),
 					ParentSpanID: bytesToSpanID(sp.GetParentSpanId()),
-					Kind:         model.SpanKind(sp.GetKind()),
-					Status:       model.StatusCode(sp.GetStatus().GetCode()),
+					Kind:         clampSpanKind(sp.GetKind()),
+					Status:       clampStatusCode(sp.GetStatus().GetCode()),
 				})
 			}
 		}
@@ -73,11 +75,14 @@ func normalizeSpanEvents(events []*tracev1.Span_Event) []model.SpanEvent {
 	if len(events) == 0 {
 		return nil
 	}
+	if len(events) > model.MaxEventCount {
+		events = events[:model.MaxEventCount]
+	}
 	out := make([]model.SpanEvent, len(events))
 	for i, ev := range events {
 		out[i] = model.SpanEvent{
-			Name:       ev.GetName(),
-			Timestamp:  int64(ev.GetTimeUnixNano()),
+			Name:       truncateString(ev.GetName()),
+			Timestamp:  clampNano(ev.GetTimeUnixNano()),
 			Attributes: flattenAttrs(ev.GetAttributes()),
 		}
 	}
@@ -88,12 +93,15 @@ func normalizeSpanLinks(links []*tracev1.Span_Link) []model.SpanLink {
 	if len(links) == 0 {
 		return nil
 	}
+	if len(links) > model.MaxLinkCount {
+		links = links[:model.MaxLinkCount]
+	}
 	out := make([]model.SpanLink, len(links))
 	for i, lk := range links {
 		out[i] = model.SpanLink{
 			TraceID:    bytesToTraceID(lk.GetTraceId()),
 			SpanID:     bytesToSpanID(lk.GetSpanId()),
-			TraceState: lk.GetTraceState(),
+			TraceState: truncateString(lk.GetTraceState()),
 			Attributes: flattenAttrs(lk.GetAttributes()),
 		}
 	}
@@ -126,14 +134,14 @@ func NormalizeLogs(req *collectorlogsv1.ExportLogsServiceRequest) []model.LogRec
 			for _, lr := range sl.GetLogRecords() {
 				out = append(out, model.LogRecord{
 					ServiceName:  serviceName,
-					SeverityText: lr.GetSeverityText(),
-					Body:         anyValueToString(lr.GetBody()),
+					SeverityText: truncateString(lr.GetSeverityText()),
+					Body:         truncateString(anyValueToString(lr.GetBody())),
 					Attributes:   flattenAttrs(resAttrs, scopeAttrs, lr.GetAttributes()),
-					Timestamp:    int64(lr.GetTimeUnixNano()),
-					ObservedTime: int64(lr.GetObservedTimeUnixNano()),
+					Timestamp:    clampNano(lr.GetTimeUnixNano()),
+					ObservedTime: clampNano(lr.GetObservedTimeUnixNano()),
 					TraceID:      bytesToTraceID(lr.GetTraceId()),
 					SpanID:       bytesToSpanID(lr.GetSpanId()),
-					Severity:     model.Severity(lr.GetSeverityNumber()),
+					Severity:     clampSeverity(lr.GetSeverityNumber()),
 				})
 			}
 		}
@@ -155,7 +163,7 @@ func NormalizeMetrics(req *collectormetricsv1.ExportMetricsServiceRequest) []mod
 			scopeAttrs := sm.GetScope().GetAttributes()
 
 			for _, m := range sm.GetMetrics() {
-				name := m.GetName()
+				name := truncateString(m.GetName())
 				switch d := m.GetData().(type) {
 				case *metricsv1.Metric_Gauge:
 					points := d.Gauge.GetDataPoints()
@@ -165,7 +173,7 @@ func NormalizeMetrics(req *collectormetricsv1.ExportMetricsServiceRequest) []mod
 							Name:        name,
 							ServiceName: serviceName,
 							Attributes:  flattenAttrs(resAttrs, scopeAttrs, dp.GetAttributes()),
-							Timestamp:   int64(dp.GetTimeUnixNano()),
+							Timestamp:   clampNano(dp.GetTimeUnixNano()),
 							Value:       numberDataPointValue(dp),
 							Type:        model.MetricGauge,
 						})
@@ -178,7 +186,7 @@ func NormalizeMetrics(req *collectormetricsv1.ExportMetricsServiceRequest) []mod
 							Name:        name,
 							ServiceName: serviceName,
 							Attributes:  flattenAttrs(resAttrs, scopeAttrs, dp.GetAttributes()),
-							Timestamp:   int64(dp.GetTimeUnixNano()),
+							Timestamp:   clampNano(dp.GetTimeUnixNano()),
 							Value:       numberDataPointValue(dp),
 							Type:        model.MetricSum,
 						})
@@ -191,8 +199,21 @@ func NormalizeMetrics(req *collectormetricsv1.ExportMetricsServiceRequest) []mod
 							Name:        name,
 							ServiceName: serviceName,
 							Attributes:  flattenAttrs(resAttrs, scopeAttrs, dp.GetAttributes()),
-							Timestamp:   int64(dp.GetTimeUnixNano()),
+							Timestamp:   clampNano(dp.GetTimeUnixNano()),
 							Value:       histogramPointValue(dp),
+							Type:        model.MetricHistogram,
+						})
+					}
+				case *metricsv1.Metric_ExponentialHistogram:
+					points := d.ExponentialHistogram.GetDataPoints()
+					out = slices.Grow(out, len(points))
+					for _, dp := range points {
+						out = append(out, model.MetricPoint{
+							Name:        name,
+							ServiceName: serviceName,
+							Attributes:  flattenAttrs(resAttrs, scopeAttrs, dp.GetAttributes()),
+							Timestamp:   clampNano(dp.GetTimeUnixNano()),
+							Value:       expHistogramPointValue(dp),
 							Type:        model.MetricHistogram,
 						})
 					}
@@ -206,7 +227,7 @@ func NormalizeMetrics(req *collectormetricsv1.ExportMetricsServiceRequest) []mod
 func extractServiceName(attrs []*commonv1.KeyValue) string {
 	for _, kv := range attrs {
 		if kv.GetKey() == "service.name" {
-			if s := anyValueToString(kv.GetValue()); s != "" {
+			if s := truncateString(anyValueToString(kv.GetValue())); s != "" {
 				return s
 			}
 		}
@@ -222,13 +243,19 @@ func flattenAttrs(levels ...[]*commonv1.KeyValue) []model.Attribute {
 	if total == 0 {
 		return nil
 	}
-	if total > model.MaxAttrCount {
-		total = model.MaxAttrCount
+	capHint := min(total, model.MaxAttrCount)
+	out := make([]model.Attribute, 0, capHint)
+	var seen map[string]struct{}
+	if total > 16 {
+		seen = make(map[string]struct{}, capHint)
 	}
 
-	out := make([]model.Attribute, 0, total)
-	for _, lvl := range levels {
-		for _, kv := range lvl {
+	// Walk highest-precedence levels (and later entries within a level) first so
+	// truncation preserves span/log/datapoint attributes over resource attributes.
+	for li := len(levels) - 1; li >= 0; li-- {
+		lvl := levels[li]
+		for i := len(lvl) - 1; i >= 0; i-- {
+			kv := lvl[i]
 			if kv == nil {
 				continue
 			}
@@ -236,35 +263,47 @@ func flattenAttrs(levels ...[]*commonv1.KeyValue) []model.Attribute {
 			if !ok {
 				continue
 			}
-			replaced := false
-			for i := range out {
-				if out[i].Key == attr.Key {
-					out[i] = attr
-					replaced = true
-					break
+			if seen != nil {
+				if _, dup := seen[attr.Key]; dup {
+					continue
+				}
+				seen[attr.Key] = struct{}{}
+			} else {
+				dup := false
+				for j := range out {
+					if out[j].Key == attr.Key {
+						dup = true
+						break
+					}
+				}
+				if dup {
+					continue
 				}
 			}
-			if !replaced && len(out) < model.MaxAttrCount {
-				out = append(out, attr)
+			out = append(out, attr)
+			if len(out) == model.MaxAttrCount {
+				slices.Reverse(out)
+				return out
 			}
 		}
 	}
 	if len(out) == 0 {
 		return nil
 	}
+	slices.Reverse(out)
 	return out
 }
 
 func convertAttr(kv *commonv1.KeyValue) (model.Attribute, bool) {
-	key := kv.GetKey()
+	key := truncateString(kv.GetKey())
 	val := kv.GetValue()
-	if val == nil {
+	if val == nil || val.GetValue() == nil {
 		return model.StringAttr(key, ""), true
 	}
 
 	switch v := val.GetValue().(type) {
 	case *commonv1.AnyValue_StringValue:
-		return model.StringAttr(key, v.StringValue), true
+		return model.StringAttr(key, truncateString(v.StringValue)), true
 	case *commonv1.AnyValue_IntValue:
 		return model.IntAttr(key, v.IntValue), true
 	case *commonv1.AnyValue_DoubleValue:
@@ -272,9 +311,9 @@ func convertAttr(kv *commonv1.KeyValue) (model.Attribute, bool) {
 	case *commonv1.AnyValue_BoolValue:
 		return model.BoolAttr(key, v.BoolValue), true
 	case *commonv1.AnyValue_BytesValue:
-		return model.StringAttr(key, hex.EncodeToString(v.BytesValue)), true
+		return model.StringAttr(key, truncateString(hex.EncodeToString(v.BytesValue))), true
 	case *commonv1.AnyValue_ArrayValue, *commonv1.AnyValue_KvlistValue:
-		return model.StringAttr(key, anyValueToString(val)), true
+		return model.StringAttr(key, truncateString(anyValueToString(val))), true
 	default:
 		return model.Attribute{}, false
 	}
@@ -352,4 +391,52 @@ func histogramPointValue(dp *metricsv1.HistogramDataPoint) float64 {
 		return dp.GetSum()
 	}
 	return float64(dp.GetCount())
+}
+
+func expHistogramPointValue(dp *metricsv1.ExponentialHistogramDataPoint) float64 {
+	if dp == nil {
+		return 0
+	}
+	if dp.Sum != nil {
+		return dp.GetSum()
+	}
+	return float64(dp.GetCount())
+}
+
+func clampNano(v uint64) int64 {
+	if v > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(v)
+}
+
+func clampSpanKind(k tracev1.Span_SpanKind) model.SpanKind {
+	if k < 0 || k > tracev1.Span_SPAN_KIND_CONSUMER {
+		return model.SpanKindUnspecified
+	}
+	return model.SpanKind(k)
+}
+
+func clampStatusCode(c tracev1.Status_StatusCode) model.StatusCode {
+	if c < 0 || c > tracev1.Status_STATUS_CODE_ERROR {
+		return model.StatusUnset
+	}
+	return model.StatusCode(c)
+}
+
+func clampSeverity(s logsv1.SeverityNumber) model.Severity {
+	if s <= 0 {
+		return model.SeverityUnspecified
+	}
+	if s > 24 {
+		return model.SeverityFatal
+	}
+	return model.Severity(s)
+}
+
+func truncateString(s string) string {
+	if len(s) > model.MaxStringLen {
+		return s[:model.MaxStringLen]
+	}
+	return s
 }
