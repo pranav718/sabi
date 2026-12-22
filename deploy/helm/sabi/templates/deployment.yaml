@@ -15,10 +15,15 @@ spec:
     metadata:
       labels:
         {{- include "sabi.selectorLabels" . | nindent 8 }}
-      {{- if or .Values.podAnnotations .Values.alerts.enabled }}
+      {{- if or .Values.podAnnotations .Values.alerts.enabled .Values.metrics.scrapeAnnotations }}
       annotations:
         {{- if .Values.alerts.enabled }}
         checksum/alerts: {{ include (print $.Template.BasePath "/configmap-alerts.yaml") . | sha256sum }}
+        {{- end }}
+        {{- if .Values.metrics.scrapeAnnotations }}
+        prometheus.io/scrape: "true"
+        prometheus.io/path: "/metrics"
+        prometheus.io/port: "8080"
         {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
