@@ -133,6 +133,7 @@ func (e *Engine) projectSpans(ctx context.Context, start, end int64, expr *index
 		return err
 	}
 	defer releaseSegments(local)
+	defer releaseColdSegments(cold)
 	var activeCold []*ColdSegmentReader
 	for _, cr := range cold {
 		ms := cr.manifestSeg

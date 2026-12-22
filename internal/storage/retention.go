@@ -356,12 +356,11 @@ func (e *Engine) EnforceRetention(now time.Time) (int, error) {
 		coldKeys = e.pendingColdDeletes
 		e.pendingColdDeletes = nil
 	}
+	var droppedCold []*ColdSegmentReader
 	nextCold := make([]*ColdSegmentReader, 0, len(e.coldSegments))
 	for _, cr := range e.coldSegments {
 		if _, dropped := dropCold[cr.manifestSeg.ID]; dropped {
-			if cr.manifestSeg.ObjectKey != "" {
-				coldKeys = append(coldKeys, cr.manifestSeg.ObjectKey)
-			}
+			droppedCold = append(droppedCold, cr)
 			continue
 		}
 		nextCold = append(nextCold, cr)
@@ -373,9 +372,6 @@ func (e *Engine) EnforceRetention(now time.Time) (int, error) {
 	if syncErr == nil && isManifestSyncError(e.flushErr) {
 		e.flushErr = nil
 	}
-	if syncErr != nil && len(coldKeys) > 0 {
-		e.pendingColdDeletes = append(e.pendingColdDeletes, coldKeys...)
-	}
 	e.mu.Unlock()
 	e.manifestMu.Unlock()
 
@@ -385,12 +381,35 @@ func (e *Engine) EnforceRetention(now time.Time) (int, error) {
 		}
 		_ = sr.Close()
 	}
+	for _, cr := range droppedCold {
+		key := cr.manifestSeg.ObjectKey
+		if key == "" {
+			cr.DecRef()
+			continue
+		}
+		if syncErr == nil {
+			if cr.ReleaseForDelete(func() { _ = e.deleteColdObjects([]string{key}) }) {
+				coldKeys = append(coldKeys, key)
+			}
+		} else if cr.ReleaseForDelete(func() { e.queuePendingColdDelete(key) }) {
+			e.queuePendingColdDelete(key)
+		}
+	}
 	if syncErr != nil {
 		e.retentionErrors.Add(1)
 		e.recordError("manifest_sync", syncErr)
 		return removedCount, syncErr
 	}
 	return removedCount, e.deleteColdObjects(coldKeys)
+}
+
+func (e *Engine) queuePendingColdDelete(key string) {
+	if key == "" {
+		return
+	}
+	e.mu.Lock()
+	e.pendingColdDeletes = append(e.pendingColdDeletes, key)
+	e.mu.Unlock()
 }
 
 func (e *Engine) deleteColdObjects(keys []string) error {
