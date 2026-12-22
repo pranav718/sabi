@@ -121,6 +121,15 @@ func (l *LocalStore) Get(ctx context.Context, key string) (io.ReadCloser, error)
 		}
 		return nil, err
 	}
+	st, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if st.IsDir() {
+		_ = f.Close()
+		return nil, ErrNotFound
+	}
 	return f, nil
 }
 
@@ -131,12 +140,12 @@ func (l *LocalStore) GetRange(ctx context.Context, key string, offset, length in
 	if offset < 0 || length < 0 {
 		return nil, fmt.Errorf("objstore: invalid range offset=%d length=%d", offset, length)
 	}
-	if length == 0 {
-		return nil, nil
-	}
 	full, err := l.resolve(key)
 	if err != nil {
 		return nil, err
+	}
+	if length == 0 {
+		return nil, nil
 	}
 	f, err := os.Open(full)
 	if err != nil {
@@ -147,7 +156,18 @@ func (l *LocalStore) GetRange(ctx context.Context, key string, offset, length in
 	}
 	defer f.Close()
 
-	buf := make([]byte, length)
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if st.IsDir() {
+		return nil, ErrNotFound
+	}
+	if offset >= st.Size() {
+		return nil, nil
+	}
+	bufLen := min(length, st.Size()-offset)
+	buf := make([]byte, bufLen)
 	n, err := f.ReadAt(buf, offset)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, err
@@ -203,8 +223,12 @@ func (l *LocalStore) List(ctx context.Context, prefix string) ([]ObjectInfo, err
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	cleanedPrefix, err := cleanPrefix(prefix)
+	if err != nil {
+		return nil, err
+	}
 	var out []ObjectInfo
-	err := filepath.WalkDir(l.root, func(p string, d fs.DirEntry, walkErr error) error {
+	err = filepath.WalkDir(l.root, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			if errors.Is(walkErr, os.ErrNotExist) {
 				return nil
@@ -225,7 +249,7 @@ func (l *LocalStore) List(ctx context.Context, prefix string) ([]ObjectInfo, err
 			return err
 		}
 		key := filepath.ToSlash(rel)
-		if prefix != "" && !strings.HasPrefix(key, prefix) {
+		if cleanedPrefix != "" && !strings.HasPrefix(key, cleanedPrefix) {
 			return nil
 		}
 		info, err := d.Info()

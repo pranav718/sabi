@@ -165,6 +165,9 @@ func (s *S3Store) fullKey(key string) (string, error) {
 
 func (s *S3Store) objectURL(objKey string, query url.Values) string {
 	u := *s.endpoint
+	u.RawPath = ""
+	u.RawQuery = ""
+	u.Fragment = ""
 	basePath := strings.TrimRight(u.Path, "/")
 	if s.pathStyle {
 		if objKey == "" {
@@ -181,7 +184,7 @@ func (s *S3Store) objectURL(objKey string, query url.Values) string {
 		}
 	}
 	if len(query) > 0 {
-		u.RawQuery = query.Encode()
+		u.RawQuery = canonicalS3Query(query)
 	}
 	return u.String()
 }
@@ -241,6 +244,11 @@ func (s *S3Store) Put(ctx context.Context, key string, r io.Reader, size int64) 
 		makeBody = func() (io.Reader, error) {
 			return bytes.NewReader(data), nil
 		}
+	}
+
+	if contentLen == 0 {
+		payloadHash = emptySHA256
+		makeBody = func() (io.Reader, error) { return http.NoBody, nil }
 	}
 
 	maxRetries := s.maxRetries
@@ -304,12 +312,12 @@ func (s *S3Store) GetRange(ctx context.Context, key string, offset, length int64
 	if offset < 0 || length < 0 || (length > 0 && offset > math.MaxInt64-(length-1)) {
 		return nil, fmt.Errorf("objstore: invalid range offset=%d length=%d", offset, length)
 	}
-	if length == 0 {
-		return nil, nil
-	}
 	fk, err := s.fullKey(key)
 	if err != nil {
 		return nil, err
+	}
+	if length == 0 {
+		return nil, nil
 	}
 	targetURL := s.objectURL(fk, nil)
 	rangeHeader := fmt.Sprintf("bytes=%d-%d", offset, offset+length-1)
@@ -546,6 +554,9 @@ func (s *S3Store) List(ctx context.Context, prefix string) ([]ObjectInfo, error)
 		}
 		if res.NextContinuationToken == "" {
 			return nil, errors.New("objstore: truncated s3 list missing continuation token")
+		}
+		if res.NextContinuationToken == token {
+			return nil, errors.New("objstore: truncated s3 list repeated continuation token")
 		}
 		token = res.NextContinuationToken
 	}
