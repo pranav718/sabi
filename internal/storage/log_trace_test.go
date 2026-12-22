@@ -74,7 +74,7 @@ func TestSegmentFindLogsByTraceID(t *testing.T) {
 		}
 		return sr.readBlock(col)
 	}
-	if _, err := readMatchedLogRows(badRead, int(sr.meta.LogCount), []uint32{5}, target); !errors.Is(err, ErrCorruptSegment) {
+	if _, err := readMatchedLogRows(badRead, int(sr.meta.LogCount), []uint32{5}, &target); !errors.Is(err, ErrCorruptSegment) {
 		t.Fatalf("expected ErrCorruptSegment for short severity column, got %v", err)
 	}
 }
