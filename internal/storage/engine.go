@@ -113,8 +113,9 @@ type Engine struct {
 	tierErrors       atomic.Uint64
 	retentionErrors  atomic.Uint64
 
-	flushCh    chan struct{}
-	stopCh     chan struct{}
+	flushCh      chan struct{}
+	coldDeleteCh chan string
+	stopCh       chan struct{}
 	stopCtx    context.Context
 	stopCancel context.CancelFunc
 	errCh      chan engineError
@@ -283,22 +284,24 @@ func Open(dir string, opts Options) (*Engine, error) {
 	stopCtx, stopCancel := context.WithCancel(context.Background())
 	active := NewMemtable()
 	e := &Engine{
-		dir:          dir,
-		walDir:       walDir,
-		segmentsDir:  segmentsDir,
-		storeID:      m.StoreID,
-		opts:         opts,
-		manifest:     m,
-		active:       active,
-		segments:     segments,
-		coldSegments: coldSegments,
-		segLevels:    segLevels,
-		compacting:   make(map[uint64]bool),
-		nextSegID:    maxSegID + 1,
-		flushCh:      make(chan struct{}, 1),
-		stopCh:       make(chan struct{}),
-		stopCtx:      stopCtx,
-		stopCancel:   stopCancel,
+		dir:                dir,
+		walDir:             walDir,
+		segmentsDir:        segmentsDir,
+		storeID:            m.StoreID,
+		opts:               opts,
+		manifest:           m,
+		active:             active,
+		segments:           segments,
+		coldSegments:       coldSegments,
+		segLevels:          segLevels,
+		compacting:         make(map[uint64]bool),
+		pendingColdDeletes: append([]string(nil), m.PendingColdDeletes...),
+		nextSegID:          maxSegID + 1,
+		flushCh:            make(chan struct{}, 1),
+		coldDeleteCh:       make(chan string, 256),
+		stopCh:             make(chan struct{}),
+		stopCtx:            stopCtx,
+		stopCancel:         stopCancel,
 	}
 	e.flushCond = sync.NewCond(&e.mu)
 	if opts.OnError != nil {
@@ -338,6 +341,10 @@ func Open(dir string, opts Options) (*Engine, error) {
 
 	e.wg.Add(1)
 	go e.flushLoop()
+	if opts.ObjStore != nil {
+		e.wg.Add(1)
+		go e.coldDeleteLoop()
+	}
 	if !opts.DisableBackgroundCompaction {
 		e.wg.Add(1)
 		go e.maintenanceLoop()

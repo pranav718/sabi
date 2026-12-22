@@ -65,11 +65,12 @@ type ManifestSegment struct {
 }
 
 type Manifest struct {
-	Version   uint32            `json:"version"`
-	StoreID   string            `json:"store_id,omitempty"`
-	NextSegID uint64            `json:"next_seg_id"`
-	MaxLSN    uint64            `json:"max_lsn"`
-	Segments  []ManifestSegment `json:"segments"`
+	Version            uint32            `json:"version"`
+	StoreID            string            `json:"store_id,omitempty"`
+	NextSegID          uint64            `json:"next_seg_id"`
+	MaxLSN             uint64            `json:"max_lsn"`
+	Segments           []ManifestSegment `json:"segments"`
+	PendingColdDeletes []string          `json:"pending_cold_deletes,omitempty"`
 }
 
 func newStoreID() (string, error) {
@@ -101,6 +102,29 @@ func (m *Manifest) clone() *Manifest {
 		Segments:  make([]ManifestSegment, len(m.Segments)),
 	}
 	copy(out.Segments, m.Segments)
+	if len(m.PendingColdDeletes) > 0 {
+		out.PendingColdDeletes = append([]string(nil), m.PendingColdDeletes...)
+	}
+	return out
+}
+
+func normalizePendingColdDeletes(keys []string) []string {
+	if len(keys) == 0 {
+		return nil
+	}
+	sort.Strings(keys)
+	out := keys[:0]
+	for _, k := range keys {
+		if k == "" {
+			continue
+		}
+		if len(out) == 0 || out[len(out)-1] != k {
+			out = append(out, k)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
 	return out
 }
 
@@ -166,6 +190,7 @@ func loadManifest(dir string) (*Manifest, bool, error) {
 	sort.Slice(m.Segments, func(i, j int) bool {
 		return m.Segments[i].ID < m.Segments[j].ID
 	})
+	m.PendingColdDeletes = normalizePendingColdDeletes(m.PendingColdDeletes)
 	return &m, true, nil
 }
 
@@ -173,6 +198,7 @@ func saveManifest(dir string, m *Manifest) error {
 	sort.Slice(m.Segments, func(i, j int) bool {
 		return m.Segments[i].ID < m.Segments[j].ID
 	})
+	m.PendingColdDeletes = normalizePendingColdDeletes(m.PendingColdDeletes)
 	payload, err := json.Marshal(m)
 	if err != nil {
 		return err

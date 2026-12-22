@@ -458,8 +458,16 @@ func TestColdRetentionDefersDeleteWhileReaderActive(t *testing.T) {
 	if res.err != nil || len(res.spans) != 1 {
 		t.Fatalf("active reader failed after retention: len=%d err=%v", len(res.spans), res.err)
 	}
-	if _, err := localObj.Stat(t.Context(), objKey); !errors.Is(err, objstore.ErrNotFound) {
-		t.Fatalf("expected cold object %s deleted after reader release, got %v", objKey, err)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		_, err := localObj.Stat(t.Context(), objKey)
+		if errors.Is(err, objstore.ErrNotFound) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected cold object %s deleted after reader release, got %v", objKey, err)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
