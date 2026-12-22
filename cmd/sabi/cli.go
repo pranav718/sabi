@@ -21,6 +21,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/pranav718/sabi/internal/alerts"
 	"github.com/pranav718/sabi/internal/model"
+	"github.com/pranav718/sabi/internal/topology"
 	"github.com/pranav718/sabi/internal/wire"
 	"github.com/spf13/cobra"
 )
@@ -903,4 +904,75 @@ func runMetrics(ctx context.Context, out io.Writer, addr, name, service string, 
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%v\n", formatTimestampNS(m.Timestamp), m.Name, m.Service, m.Type, m.Value)
 	}
 	return tw.Flush()
+}
+
+func newTopologyCmd() *cobra.Command {
+	var addr string
+	var since time.Duration
+	var jsonOut bool
+	cmd := &cobra.Command{
+		Use:   "topology",
+		Short: "Inspect service dependency graph from sabi",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runTopology(cmd.Context(), cmd.OutOrStdout(), addr, since, jsonOut)
+		},
+	}
+	cmd.Flags().StringVar(&addr, "addr", defaultCLIAddr, "Sabi HTTP API base URL")
+	cmd.Flags().DurationVar(&since, "since", 0, "Lookback window ending now (e.g. 15m, 1h)")
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "Print raw JSON response")
+	return cmd
+}
+
+func runTopology(ctx context.Context, out io.Writer, addr string, since time.Duration, jsonOut bool) error {
+	if since < 0 {
+		return errors.New("since must not be negative")
+	}
+	pathAndQuery := "/api/topology"
+	if since > 0 {
+		params := url.Values{}
+		addSinceParams(params, since)
+		pathAndQuery += "?" + params.Encode()
+	}
+	raw, err := fetchAPIBytes(ctx, addr, pathAndQuery)
+	if err != nil {
+		return err
+	}
+	if jsonOut {
+		return writeIndentedJSON(out, raw)
+	}
+	var g topology.Graph
+	if err := json.Unmarshal(raw, &g); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(out, "nodes=%d edges=%d\n", len(g.Nodes), len(g.Edges)); err != nil {
+		return err
+	}
+	if len(g.Nodes) > 0 {
+		tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
+		fmt.Fprintln(tw, "SERVICE\tCOUNT\tERRORS\tERR_RATE\tP50\tP95\tP99\tRPS")
+		for _, n := range g.Nodes {
+			fmt.Fprintf(tw, "%s\t%d\t%d\t%.1f%%\t%s\t%s\t%s\t%.2f\n",
+				n.Service, n.Count, n.Errors, n.ErrorRate*100,
+				formatDurationNS(int64(n.P50NS)), formatDurationNS(int64(n.P95NS)),
+				formatDurationNS(int64(n.P99NS)), n.PerSecond)
+		}
+		if err := tw.Flush(); err != nil {
+			return err
+		}
+	}
+	if len(g.Edges) > 0 {
+		if _, err := fmt.Fprintln(out); err != nil {
+			return err
+		}
+		tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
+		fmt.Fprintln(tw, "SOURCE\tTARGET\tCOUNT\tERRORS\tERR_RATE\tP50\tP95")
+		for _, e := range g.Edges {
+			fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%.1f%%\t%s\t%s\n",
+				e.Source, e.Target, e.Count, e.Errors, e.ErrorRate*100,
+				formatDurationNS(int64(e.P50NS)), formatDurationNS(int64(e.P95NS)))
+		}
+		return tw.Flush()
+	}
+	return nil
 }
