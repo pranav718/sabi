@@ -2,8 +2,10 @@ package api
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"runtime"
+	"runtime/metrics"
 	"strings"
 
 	"github.com/pranav718/sabi/internal/alerts"
@@ -35,8 +37,19 @@ func (s *Server) promMetrics(w http.ResponseWriter, _ *http.Request) {
 		}
 	}
 
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
+	samples := [2]metrics.Sample{
+		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/memory/classes/heap/unused:bytes"},
+	}
+	metrics.Read(samples[:])
+	var allocBytes, heapUnused uint64
+	if samples[0].Value.Kind() == metrics.KindUint64 {
+		allocBytes = samples[0].Value.Uint64()
+	}
+	if samples[1].Value.Kind() == metrics.KindUint64 {
+		heapUnused = samples[1].Value.Uint64()
+	}
+	heapInuseBytes := allocBytes + heapUnused
 
 	up := 1
 	if es.Degraded {
@@ -111,13 +124,13 @@ func (s *Server) promMetrics(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprintf(&b, "sabi_go_goroutines %d\n", runtime.NumGoroutine())
 	})
 	writeMetric("sabi_go_memstats_alloc_bytes", "gauge", "Bytes of allocated heap objects.", func() {
-		fmt.Fprintf(&b, "sabi_go_memstats_alloc_bytes %d\n", ms.Alloc)
+		fmt.Fprintf(&b, "sabi_go_memstats_alloc_bytes %d\n", allocBytes)
 	})
 	writeMetric("sabi_go_memstats_heap_inuse_bytes", "gauge", "Heap bytes in in-use spans.", func() {
-		fmt.Fprintf(&b, "sabi_go_memstats_heap_inuse_bytes %d\n", ms.HeapInuse)
+		fmt.Fprintf(&b, "sabi_go_memstats_heap_inuse_bytes %d\n", heapInuseBytes)
 	})
 
 	w.Header().Set("Content-Type", promContentType)
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(b.String()))
+	_, _ = io.WriteString(w, b.String())
 }
