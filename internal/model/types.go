@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 )
 
 var (
@@ -176,7 +177,11 @@ func (s *Span) DurationNanos() int64 {
 	if s.EndTime <= s.StartTime {
 		return 0
 	}
-	return s.EndTime - s.StartTime
+	d := uint64(s.EndTime) - uint64(s.StartTime)
+	if d > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(d)
 }
 
 type Severity uint8

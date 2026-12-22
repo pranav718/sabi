@@ -143,6 +143,11 @@ func DecodeFloatsAt(data []byte, rows []uint32) ([]float64, error) {
 	if len(rows) == 0 {
 		return nil, nil
 	}
+	for i := 1; i < len(rows); i++ {
+		if rows[i] < rows[i-1] {
+			return nil, ErrCorrupt
+		}
+	}
 	maxRow := rows[len(rows)-1]
 	if maxRow >= count {
 		return nil, ErrCorrupt

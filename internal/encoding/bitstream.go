@@ -27,12 +27,6 @@ func NewBitWriter(dst []byte) *BitWriter {
 	return &BitWriter{buf: dst}
 }
 
-func (w *BitWriter) Reset(dst []byte) {
-	w.buf = dst
-	w.curr = 0
-	w.count = 0
-}
-
 func (w *BitWriter) WriteBit(bit bool) {
 	if bit {
 		w.curr |= 1 << (7 - w.count)

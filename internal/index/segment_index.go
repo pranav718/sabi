@@ -346,7 +346,7 @@ func (idx *SegmentIndex) evalRef(expr Expr) (*roaring.Bitmap, bool, bool) {
 		var scratch [16]string
 		tokens := tokenize(expr.Value, scratch[:])
 		if len(tokens) == 0 {
-			return idx.allRows(), true, true
+			return idx.allRows(), false, true
 		}
 		var highest uint32
 		bms := make([]*roaring.Bitmap, 0, len(tokens))
@@ -691,7 +691,7 @@ func UnmarshalSegmentIndex(data []byte) (*SegmentIndex, error) {
 		}
 	}
 	postings, err := UnmarshalPostings(postRaw)
-	if err != nil {
+	if err != nil || postings.RowCount() != rowCount {
 		return nil, ErrCorruptIndex
 	}
 
