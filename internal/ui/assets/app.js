@@ -68,6 +68,7 @@
       p.classList.toggle("active", p.id === "tab-" + name);
     });
     if (name === "topology") loadTopology();
+    if (name === "logs") loadLogs();
     if (name === "alerts") loadAlerts();
   }
 
@@ -101,17 +102,20 @@
   async function loadServices() {
     try {
       const data = await apiJSON("/api/services");
-      const sel = $("search-service");
-      const cur = sel.value;
-      clear(sel);
-      sel.appendChild(el("option", "", "All services"));
-      sel.firstChild.value = "";
-      (data.services || []).forEach((svc) => {
-        const opt = el("option", "", svc);
-        opt.value = svc;
-        sel.appendChild(opt);
+      ["search-service", "logs-service", "metrics-service"].forEach((id) => {
+        const sel = $(id);
+        if (!sel) return;
+        const cur = sel.value;
+        clear(sel);
+        sel.appendChild(el("option", "", "All services"));
+        sel.firstChild.value = "";
+        (data.services || []).forEach((svc) => {
+          const opt = el("option", "", svc);
+          opt.value = svc;
+          sel.appendChild(opt);
+        });
+        sel.value = cur;
       });
-      sel.value = cur;
     } catch {
     }
   }
@@ -645,6 +649,58 @@
     });
   }
 
+  async function loadLogs(e) {
+    if (e) e.preventDefault();
+    const params = ["limit=" + encodeURIComponent($("logs-limit").value)];
+    const bodyQ = $("logs-query").value.trim();
+    const svc = $("logs-service").value;
+    const sev = $("logs-severity").value;
+    if (bodyQ) params.push("q=" + encodeURIComponent(bodyQ));
+    if (svc) params.push("service=" + encodeURIComponent(svc));
+    if (sev) params.push("severity=" + encodeURIComponent(sev));
+    const url = "/api/logs?" + params.join("&") + timeWindowParams($("logs-window").value);
+
+    $("logs-status").textContent = "Querying logs...";
+    const body = $("logs-body");
+    clear(body);
+    try {
+      const data = await apiJSON(url);
+      const rows = data.logs || [];
+      $("logs-status").textContent = "Matched " + (data.matched || 0) + " logs • showing " + rows.length;
+      rows.forEach((l) => {
+        const tr = el("tr");
+        tr.appendChild(el("td", "mono", fmtNS(l.timestamp_ns || l.observed_ns)));
+        const sc = el("td");
+        sc.appendChild(pill(l.severity_text || l.severity, statusKind(l.severity)));
+        tr.appendChild(sc);
+        tr.appendChild(el("td", "mono", l.service));
+        const tc = el("td");
+        if (l.trace_id) {
+          const btn = el("button", "link-btn mono", l.trace_id.slice(0, 12) + "...");
+          btn.type = "button";
+          btn.title = l.trace_id;
+          btn.addEventListener("click", () => {
+            $("trace-id-input").value = l.trace_id;
+            switchTab("trace");
+            loadTrace();
+          });
+          tc.appendChild(btn);
+        } else {
+          tc.textContent = "-";
+        }
+        tr.appendChild(tc);
+        tr.appendChild(el("td", "", l.body));
+        const attrs = l.attributes
+          ? Object.entries(l.attributes).map(([k, v]) => k + "=" + v).join(" ")
+          : "-";
+        tr.appendChild(el("td", "mono", attrs));
+        body.appendChild(tr);
+      });
+    } catch (err) {
+      $("logs-status").textContent = "Error: " + err.message;
+    }
+  }
+
   async function loadAlerts() {
     $("alerts-status").textContent = "Loading alert rules...";
     const body = $("alerts-body");
@@ -693,6 +749,7 @@
   $("trace-form").addEventListener("submit", loadTrace);
   $("diff-form").addEventListener("submit", runDiff);
   $("topo-refresh").addEventListener("click", loadTopology);
+  $("logs-form").addEventListener("submit", loadLogs);
   $("alerts-refresh").addEventListener("click", loadAlerts);
   $("tail-form").addEventListener("submit", toggleTail);
   $("tail-pause").addEventListener("click", () => {
