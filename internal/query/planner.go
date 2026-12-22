@@ -67,7 +67,7 @@ func buildIndexExpr(node FilterNode) (*index.Expr, bool) {
 		if f == "status_msg" {
 			switch n.Op {
 			case OpEq:
-				e := index.Contains(f, valueAsString(n.Value))
+				e := index.Contains(f, n.Value.Str)
 				return &e, false
 			case OpNeq:
 				return nil, false
@@ -78,14 +78,14 @@ func buildIndexExpr(node FilterNode) (*index.Expr, bool) {
 		}
 		switch n.Op {
 		case OpEq:
-			e := index.Eq(f, valueAsString(n.Value))
+			e := index.Eq(f, n.Value.Str)
 			return &e, true
 		case OpNeq:
-			e := index.NotExpr(index.Eq(f, valueAsString(n.Value)))
+			e := index.NotExpr(index.Eq(f, n.Value.Str))
 			return &e, true
 		case OpContains:
 			if f == "name" || f == "status_msg" {
-				e := index.Contains(f, valueAsString(n.Value))
+				e := index.Contains(f, n.Value.Str)
 				return &e, true
 			}
 			return nil, false
@@ -337,8 +337,4 @@ func spanNumericField(s *model.Span, field string) (float64, bool) {
 		}
 	}
 	return 0, false
-}
-
-func valueAsString(v Value) string {
-	return v.Str
 }

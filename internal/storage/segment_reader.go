@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"cmp"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"hash/crc32"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -367,6 +369,66 @@ func (sr *SegmentReader) FindSpansByTraceID(traceID model.TraceID) ([]model.Span
 	return out, nil
 }
 
+func normalizeRowLookup(rows []uint32) ([]uint32, []int) {
+	if len(rows) <= 1 {
+		return rows, nil
+	}
+	strict := true
+	for i := 1; i < len(rows); i++ {
+		if rows[i] <= rows[i-1] {
+			strict = false
+			break
+		}
+	}
+	if strict {
+		return rows, nil
+	}
+
+	type indexedRow struct {
+		row uint32
+		pos int
+	}
+	order := make([]indexedRow, len(rows))
+	for i, r := range rows {
+		order[i] = indexedRow{row: r, pos: i}
+	}
+	slices.SortFunc(order, func(a, b indexedRow) int {
+		if c := cmp.Compare(a.row, b.row); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.pos, b.pos)
+	})
+
+	unique := make([]uint32, 0, len(rows))
+	remap := make([]int, len(rows))
+	for _, item := range order {
+		if len(unique) == 0 || unique[len(unique)-1] != item.row {
+			unique = append(unique, item.row)
+		}
+		remap[item.pos] = len(unique) - 1
+	}
+	return unique, remap
+}
+
+func reorderSelectedSpans(selected []model.Span, remap []int) []model.Span {
+	if remap == nil {
+		return selected
+	}
+	out := make([]model.Span, len(remap))
+	used := make([]bool, len(selected))
+	for callerPos, srcIdx := range remap {
+		sp := selected[srcIdx]
+		if used[srcIdx] {
+			sp.Attributes = slices.Clone(sp.Attributes)
+			sp.Events = slices.Clone(sp.Events)
+			sp.Links = slices.Clone(sp.Links)
+		}
+		used[srcIdx] = true
+		out[callerPos] = sp
+	}
+	return out
+}
+
 func (sr *SegmentReader) ReadSpansByRows(rows []uint32) ([]model.Span, error) {
 	n := int(sr.meta.SpanCount)
 	if n == 0 || len(rows) == 0 {
@@ -378,17 +440,18 @@ func (sr *SegmentReader) ReadSpansByRows(rows []uint32) ([]model.Span, error) {
 		}
 	}
 
+	sortedRows, remap := normalizeRowLookup(rows)
 	_, granuleRows := sr.spanGranuleInfo()
-	out := make([]model.Span, 0, len(rows))
+	out := make([]model.Span, 0, len(sortedRows))
 	var localRows []uint32
 
 	i := 0
-	for i < len(rows) {
-		g := int(rows[i]) / granuleRows
+	for i < len(sortedRows) {
+		g := int(sortedRows[i]) / granuleRows
 		base := uint32(g * granuleRows)
 		localRows = localRows[:0]
-		for i < len(rows) && int(rows[i])/granuleRows == g {
-			localRows = append(localRows, rows[i]-base)
+		for i < len(sortedRows) && int(sortedRows[i])/granuleRows == g {
+			localRows = append(localRows, sortedRows[i]-base)
 			i++
 		}
 		matched, err := sr.readSpanGranuleRows(g, localRows, nil)
@@ -397,7 +460,7 @@ func (sr *SegmentReader) ReadSpansByRows(rows []uint32) ([]model.Span, error) {
 		}
 		out = append(out, matched...)
 	}
-	return out, nil
+	return reorderSelectedSpans(out, remap), nil
 }
 
 func (sr *SegmentReader) readSpanGranuleRows(g int, rows []uint32, knownTraceID *model.TraceID) ([]model.Span, error) {

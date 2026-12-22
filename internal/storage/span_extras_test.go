@@ -250,3 +250,44 @@ func TestMultiGranuleReuseDoesNotLeakStaleExtras(t *testing.T) {
 		t.Fatalf("expected granule 1 span Events cleared, got %+v", g1[0].Events)
 	}
 }
+
+func TestReadSpansByRowsUnsortedAndDuplicates(t *testing.T) {
+	root := t.TempDir()
+	rawStore, err := objstore.NewLocalStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spans := []model.Span{
+		spanWithExtras(0, model.TraceID{1}, true, false),
+		spanWithExtras(1, model.TraceID{2}, false, true),
+		spanWithExtras(2, model.TraceID{3}, true, true),
+		spanWithExtras(3, model.TraceID{4}, false, false),
+	}
+	dir, meta, err := WriteSegmentData(root, 1, spans, nil, nil, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sr, err := OpenSegment(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sr.Close()
+
+	cr := NewColdSegmentReader(rawStore, ManifestSegment{
+		ObjectKey: filepath.Join(filepath.Base(dir), segmentDataFile),
+		SpanCount: meta.SpanCount,
+		Tier:      TierCold,
+	})
+
+	rows := []uint32{3, 0, 2, 0}
+	want := []model.Span{spans[3], spans[0], spans[2], spans[0]}
+
+	localGot, err := sr.ReadSpansByRows(rows)
+	if err != nil || !reflect.DeepEqual(localGot, want) {
+		t.Fatalf("local unsorted/dup rows mismatch: err=%v\n got=%+v\nwant=%+v", err, localGot, want)
+	}
+	coldGot, err := cr.ReadSpansByRows(t.Context(), rows)
+	if err != nil || !reflect.DeepEqual(coldGot, want) {
+		t.Fatalf("cold unsorted/dup rows mismatch: err=%v\n got=%+v\nwant=%+v", err, coldGot, want)
+	}
+}
