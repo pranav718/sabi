@@ -634,4 +634,7 @@ func TestLogsAndMetricsHandlers(t *testing.T) {
 		t.Fatalf("expected NaN sentinel in /api/metrics, got %v", metricResp.Metrics[1].Value)
 	}
 	get(t, s, "/api/metrics?start=20&end=10", 400, nil)
+	get(t, s, "/api/search?start=100&end=0", 400, nil)
+	get(t, s, "/api/logs?start=100&end=0", 400, nil)
+	get(t, s, "/api/metrics?start=100&end=0", 400, nil)
 }
