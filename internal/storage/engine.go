@@ -688,6 +688,7 @@ func (e *Engine) FindTraceContext(ctx context.Context, traceID model.TraceID) ([
 		return nil, err
 	}
 	defer releaseSegments(segs)
+	defer releaseColdSegments(coldSegs)
 
 	coldBatches := make([][]model.Span, len(coldSegs))
 	if err := parallelDo(ctx, maxColdReadWorkers, len(coldSegs), func(gctx context.Context, i int) error {
@@ -744,6 +745,7 @@ func (e *Engine) QuerySpansContext(ctx context.Context, minTime, maxTime int64, 
 		return nil, err
 	}
 	defer releaseSegments(segs)
+	defer releaseColdSegments(coldSegs)
 
 	var out []model.Span
 	addBatch := func(batch []model.Span) {
@@ -805,6 +807,7 @@ func (e *Engine) ScanSpans(fn func(model.Span) bool) error {
 		return err
 	}
 	defer releaseSegments(segs)
+	defer releaseColdSegments(coldSegs)
 
 	ctx := context.Background()
 	for _, cr := range coldSegs {
@@ -852,6 +855,7 @@ func (e *Engine) ScanLogs(fn func(model.LogRecord) bool) error {
 		return err
 	}
 	defer releaseSegments(segs)
+	defer releaseColdSegments(coldSegs)
 
 	ctx := context.Background()
 	for _, cr := range coldSegs {
@@ -899,6 +903,7 @@ func (e *Engine) ScanMetrics(fn func(model.MetricPoint) bool) error {
 		return err
 	}
 	defer releaseSegments(segs)
+	defer releaseColdSegments(coldSegs)
 
 	ctx := context.Background()
 	for _, cr := range coldSegs {
@@ -1291,8 +1296,12 @@ func (e *Engine) acquireReadView() ([]*SegmentReader, []*ColdSegmentReader, *Mem
 	}
 	var coldSegs []*ColdSegmentReader
 	if len(e.coldSegments) > 0 {
-		coldSegs = make([]*ColdSegmentReader, len(e.coldSegments))
-		copy(coldSegs, e.coldSegments)
+		coldSegs = make([]*ColdSegmentReader, 0, len(e.coldSegments))
+		for _, cr := range e.coldSegments {
+			if cr.IncRef() {
+				coldSegs = append(coldSegs, cr)
+			}
+		}
 	}
 	return segs, coldSegs, e.flushing, e.active, nil
 }
@@ -1300,6 +1309,12 @@ func (e *Engine) acquireReadView() ([]*SegmentReader, []*ColdSegmentReader, *Mem
 func releaseSegments(segs []*SegmentReader) {
 	for _, sr := range segs {
 		_ = sr.DecRef()
+	}
+}
+
+func releaseColdSegments(coldSegs []*ColdSegmentReader) {
+	for _, cr := range coldSegs {
+		cr.DecRef()
 	}
 }
 

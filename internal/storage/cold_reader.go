@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"sync"
+	"sync/atomic"
 
 	"github.com/pranav718/sabi/internal/encoding"
 	"github.com/pranav718/sabi/internal/index"
@@ -18,7 +19,9 @@ type ColdSegmentReader struct {
 	store       objstore.Store
 	manifestSeg ManifestSegment
 
+	refs          atomic.Int64
 	mu            sync.Mutex
+	onRelease     func()
 	meta          *SegmentMeta
 	spanIdx       *index.SegmentIndex
 	spanIdxLoaded bool
@@ -27,10 +30,52 @@ type ColdSegmentReader struct {
 }
 
 func NewColdSegmentReader(store objstore.Store, ms ManifestSegment) *ColdSegmentReader {
-	return &ColdSegmentReader{
+	cr := &ColdSegmentReader{
 		store:       store,
 		manifestSeg: ms,
 	}
+	cr.refs.Store(1)
+	return cr
+}
+
+func (cr *ColdSegmentReader) IncRef() bool {
+	for {
+		cur := cr.refs.Load()
+		if cur <= 0 {
+			return false
+		}
+		if cr.refs.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
+func (cr *ColdSegmentReader) DecRef() {
+	if cr.refs.Add(-1) > 0 {
+		return
+	}
+	cr.mu.Lock()
+	fn := cr.onRelease
+	cr.onRelease = nil
+	cr.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+// ReleaseForDelete drops the manager's reference, returning true if no reader remains
+// and the caller should delete immediately, or deferring fn to the last reader's DecRef.
+func (cr *ColdSegmentReader) ReleaseForDelete(fn func()) bool {
+	cr.mu.Lock()
+	cr.onRelease = fn
+	cr.mu.Unlock()
+	if cr.refs.Add(-1) > 0 {
+		return false
+	}
+	cr.mu.Lock()
+	cr.onRelease = nil
+	cr.mu.Unlock()
+	return true
 }
 
 func (cr *ColdSegmentReader) ManifestSegment() ManifestSegment {
