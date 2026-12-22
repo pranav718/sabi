@@ -416,7 +416,7 @@ func (sw *segmentStreamWriter) finishSpans() error {
 }
 
 func (sw *segmentStreamWriter) writeLogs(logs []model.LogRecord) error {
-	sw.beginLogs(len(logs))
+	sw.beginLogs(len(logs), LogGranuleRows)
 	for chunk := range slices.Chunk(logs, LogGranuleRows) {
 		if err := sw.writeLogGranule(chunk); err != nil {
 			return err
@@ -425,10 +425,10 @@ func (sw *segmentStreamWriter) writeLogs(logs []model.LogRecord) error {
 	return sw.finishLogs()
 }
 
-func (sw *segmentStreamWriter) beginLogs(expected int) {
+func (sw *segmentStreamWriter) beginLogs(expected, rows int) {
 	if expected > 0 {
-		sw.logIdx = index.NewLogIndexBuilder(expected, index.DefaultMaxFieldCardinality, LogGranuleRows)
-		sw.meta.LogGranuleRows = LogGranuleRows
+		sw.logIdx = index.NewLogIndexBuilder(expected, index.DefaultMaxFieldCardinality, uint32(rows))
+		sw.meta.LogGranuleRows = uint32(rows)
 	}
 }
 
@@ -462,14 +462,14 @@ func (sw *segmentStreamWriter) finishLogs() error {
 
 func (sw *segmentStreamWriter) writeMetrics(metrics []model.MetricPoint) error {
 	for chunk := range slices.Chunk(metrics, MetricGranuleRows) {
-		if err := sw.writeMetricGranule(chunk); err != nil {
+		if err := sw.writeMetricGranule(chunk, MetricGranuleRows); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (sw *segmentStreamWriter) writeMetricGranule(metrics []model.MetricPoint) error {
+func (sw *segmentStreamWriter) writeMetricGranule(metrics []model.MetricPoint, rows int) error {
 	g := int(sw.meta.MetricGranules)
 	if err := writeMetricColumns(metrics, func(col string, raw []byte) error {
 		return sw.writeBlock(granuleBlockName(col, g), raw)
@@ -479,7 +479,7 @@ func (sw *segmentStreamWriter) writeMetricGranule(metrics []model.MetricPoint) e
 	for i := range metrics {
 		sw.recordTime(metrics[i].Timestamp)
 	}
-	sw.meta.MetricGranuleRows = MetricGranuleRows
+	sw.meta.MetricGranuleRows = uint32(rows)
 	sw.meta.MetricGranules++
 	sw.meta.MetricCount += uint32(len(metrics))
 	return nil

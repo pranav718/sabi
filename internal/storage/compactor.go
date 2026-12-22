@@ -4,18 +4,22 @@ import (
 	"bytes"
 	"cmp"
 	"container/heap"
+	"errors"
 	"os"
 	"sort"
 	"time"
 
+	"github.com/pranav718/sabi/internal/encoding"
 	"github.com/pranav718/sabi/internal/model"
 )
 
 const (
-	DefaultCompactionMinSegments = 4
-	DefaultCompactionMaxBatch    = 8
-	DefaultCompactionMaxLevel    = 3
-	DefaultMaintenanceInterval   = 30 * time.Second
+	DefaultCompactionMinSegments   = 4
+	DefaultCompactionMaxBatch      = 8
+	DefaultCompactionMaxInputBytes = 128 << 20
+	DefaultCompactionMaxInputRows  = 4 << 20
+	DefaultCompactionMaxLevel      = 3
+	DefaultMaintenanceInterval     = 30 * time.Second
 )
 
 type compactionPlan struct {
@@ -24,6 +28,47 @@ type compactionPlan struct {
 	newID       uint64
 	inputs      []*SegmentReader
 	inputIDs    map[uint64]bool
+}
+
+// Charge at least 32 bytes per row so highly compressible inputs also
+// respect the row budget for indexes, deduplication and footer growth.
+func compactionCost(sr *SegmentReader) int64 {
+	m := &sr.meta
+	rows := int64(m.SpanCount) + int64(m.LogCount) + int64(m.MetricCount)
+	return max(sr.SizeBytes(), rows*(DefaultCompactionMaxInputBytes/DefaultCompactionMaxInputRows))
+}
+
+// Prefer the oldest runs. If a large early run prevents a full minimum
+// batch, try the smallest runs and restore ID order for stable tie breaking.
+func boundedBatch(cands []*SegmentReader, minSegs, maxBatch int) []*SegmentReader {
+	byID := func(i, j int) bool { return cands[i].meta.ID < cands[j].meta.ID }
+	sort.Slice(cands, byID)
+	inputs := make([]*SegmentReader, 0, min(len(cands), maxBatch))
+	for pass := range 2 {
+		if pass == 1 {
+			sort.SliceStable(cands, func(i, j int) bool { return compactionCost(cands[i]) < compactionCost(cands[j]) })
+			inputs = inputs[:0]
+		}
+		remaining := int64(DefaultCompactionMaxInputBytes)
+		for _, sr := range cands {
+			cost := compactionCost(sr)
+			if cost > remaining {
+				continue
+			}
+			inputs = append(inputs, sr)
+			remaining -= cost
+			if len(inputs) == maxBatch {
+				break
+			}
+		}
+		if len(inputs) >= minSegs {
+			if pass == 1 {
+				sort.Slice(inputs, func(i, j int) bool { return inputs[i].meta.ID < inputs[j].meta.ID })
+			}
+			return inputs
+		}
+	}
+	return nil
 }
 
 func (e *Engine) pickCompactionPlan() (*compactionPlan, error) {
@@ -36,7 +81,7 @@ func (e *Engine) pickCompactionPlan() (*compactionPlan, error) {
 	byLevel := make(map[int][]*SegmentReader)
 	for _, sr := range e.segments {
 		id := sr.Meta().ID
-		if e.compacting[id] {
+		if e.compacting[id] || sr.compactionLimited || compactionCost(sr) > DefaultCompactionMaxInputBytes {
 			continue
 		}
 		lvl := e.segLevels[id]
@@ -52,13 +97,7 @@ func (e *Engine) pickCompactionPlan() (*compactionPlan, error) {
 		if len(cands) < minSegs {
 			continue
 		}
-		sort.Slice(cands, func(i, j int) bool {
-			return cands[i].Meta().ID < cands[j].Meta().ID
-		})
-		if len(cands) > maxBatch {
-			cands = cands[:maxBatch]
-		}
-
+		cands = boundedBatch(cands, minSegs, maxBatch)
 		inputs := make([]*SegmentReader, 0, len(cands))
 		inputIDs := make(map[uint64]bool, len(cands))
 		for _, sr := range cands {
@@ -232,10 +271,84 @@ func streamCompactSpans(inputs []*SegmentReader, sw *segmentStreamWriter) error 
 
 		return true
 	}
-	if err := mergeGranules(inputs, SpanGranuleRows, cmpSpanKey, (*SegmentReader).ReadSpanGranule, (*SegmentReader).ReadSpans, keep, sw.writeSpanGranule); err != nil {
+	err := mergeGranules(inputs, SpanGranuleRows, cmpSpanKey,
+		(*SegmentReader).ReadSpanGranule, (*SegmentReader).ReadSpans, keep, sw.writeSpanGranule)
+	if err != nil {
 		return err
 	}
 	return sw.finishSpans()
+}
+
+// Reduce the output stride only on a write limit, never on an input error.
+// Use the actual chunk length in case even a short final granule was too big.
+func mergeSignal[T any](inputs []*SegmentReader, rows *int, compare func(*T, *T) int,
+	read func(*SegmentReader, int, []T) ([]T, error), readAll func(*SegmentReader) ([]T, error),
+	write func([]T) error) (retry bool, err error) {
+	err = mergeGranules(inputs, *rows, compare, read, readAll, nil, func(chunk []T) error {
+		err := write(chunk)
+		if errors.Is(err, encoding.ErrLimitExceeded) && len(chunk) > 1 {
+			*rows = len(chunk) / 2
+			retry = true
+		}
+		return err
+	})
+	return retry, err
+}
+
+// A small compressed input may still produce a dense output granule over
+// the codec limit. Retry with fewer rows only for the affected signal. The
+// row stride is fixed in the footer, so each retry starts a fresh temp file.
+func (e *Engine) writeCompaction(plan *compactionPlan, minLSN, maxLSN uint64) (string, error) {
+	var expectedSpans, expectedLogs, expectedMetrics int
+	for _, sr := range plan.inputs {
+		expectedSpans += int(sr.meta.SpanCount)
+		expectedLogs += int(sr.meta.LogCount)
+		expectedMetrics += int(sr.meta.MetricCount)
+	}
+	logRows, metricRows := LogGranuleRows, MetricGranuleRows
+	for {
+		// Even a minimal JSON block entry takes over 64 bytes. Stop before
+		// building a huge block map if a reduced stride cannot fit the footer.
+		blocks := ((expectedLogs+logRows-1)/logRows)*len(logAllCols) +
+			((expectedMetrics+metricRows-1)/metricRows)*len(metricAllCols)
+		if blocks > maxFooterSize/64 {
+			return "", encoding.ErrLimitExceeded
+		}
+		sw, err := newSegmentStreamWriter(e.segmentsDir, plan.newID, minLSN, maxLSN, true, expectedSpans)
+		if err != nil {
+			return "", err
+		}
+		if err := streamCompactSpans(plan.inputs, sw); err != nil {
+			sw.abort()
+			return "", err
+		}
+		sw.beginLogs(expectedLogs, logRows)
+		retry, err := mergeSignal(plan.inputs, &logRows, cmpLogKey,
+			(*SegmentReader).ReadLogGranule, (*SegmentReader).ReadLogs, sw.writeLogGranule)
+		if err != nil {
+			sw.abort()
+			if retry {
+				continue
+			}
+			return "", err
+		}
+		if err := sw.finishLogs(); err != nil {
+			sw.abort()
+			return "", err
+		}
+		retry, err = mergeSignal(plan.inputs, &metricRows, cmpMetricKey,
+			(*SegmentReader).ReadMetricGranule, (*SegmentReader).ReadMetrics,
+			func(chunk []model.MetricPoint) error { return sw.writeMetricGranule(chunk, metricRows) })
+		if err != nil {
+			sw.abort()
+			if retry {
+				continue
+			}
+			return "", err
+		}
+		dir, _, err := sw.finish()
+		return dir, err
+	}
 }
 
 func (e *Engine) CompactOnce() (bool, error) {
@@ -245,7 +358,6 @@ func (e *Engine) CompactOnce() (bool, error) {
 	}
 
 	var minLSN, maxLSN uint64
-	var expectedSpans, expectedLogs int
 	for _, sr := range plan.inputs {
 		meta := sr.Meta()
 		if meta.MinLSN > 0 && (minLSN == 0 || meta.MinLSN < minLSN) {
@@ -254,40 +366,24 @@ func (e *Engine) CompactOnce() (bool, error) {
 		if meta.MaxLSN > maxLSN {
 			maxLSN = meta.MaxLSN
 		}
-		expectedSpans += int(meta.SpanCount)
-		expectedLogs += int(meta.LogCount)
 	}
 
-	sw, err := newSegmentStreamWriter(e.segmentsDir, plan.newID, minLSN, maxLSN, true, expectedSpans)
+	newDir, err := e.writeCompaction(plan, minLSN, maxLSN)
 	if err != nil {
-		e.abortCompactionPlan(plan)
-		return false, err
-	}
-	if err := streamCompactSpans(plan.inputs, sw); err != nil {
-		sw.abort()
-		e.abortCompactionPlan(plan)
-		return false, err
-	}
-
-	sw.beginLogs(expectedLogs)
-	if err := mergeGranules(plan.inputs, LogGranuleRows, cmpLogKey, (*SegmentReader).ReadLogGranule, (*SegmentReader).ReadLogs, nil, sw.writeLogGranule); err != nil {
-		sw.abort()
-		e.abortCompactionPlan(plan)
-		return false, err
-	}
-	if err := sw.finishLogs(); err != nil {
-		sw.abort()
-		e.abortCompactionPlan(plan)
-		return false, err
-	}
-	if err := mergeGranules(plan.inputs, MetricGranuleRows, cmpMetricKey, (*SegmentReader).ReadMetricGranule, (*SegmentReader).ReadMetrics, nil, sw.writeMetricGranule); err != nil {
-		sw.abort()
-		e.abortCompactionPlan(plan)
-		return false, err
-	}
-
-	newDir, _, err := sw.finish()
-	if err != nil {
+		if errors.Is(err, encoding.ErrLimitExceeded) {
+			// An indivisible block (for example, the segment index) cannot
+			// be fixed by re-running the same merge every maintenance tick.
+			// Leave the largest run readable and eligible for retention/tiering.
+			largest := plan.inputs[0]
+			for _, sr := range plan.inputs[1:] {
+				if compactionCost(sr) > compactionCost(largest) {
+					largest = sr
+				}
+			}
+			e.mu.Lock()
+			largest.compactionLimited = true
+			e.mu.Unlock()
+		}
 		e.abortCompactionPlan(plan)
 		return false, err
 	}

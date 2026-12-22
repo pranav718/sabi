@@ -23,12 +23,13 @@ import (
 )
 
 type SegmentReader struct {
-	dir             string
-	meta            SegmentMeta
-	data            []byte
-	refs            atomic.Int32
-	closed          atomic.Bool
-	deleteOnRelease atomic.Bool
+	dir               string
+	meta              SegmentMeta
+	data              []byte
+	refs              atomic.Int32
+	closed            atomic.Bool
+	deleteOnRelease   atomic.Bool
+	compactionLimited bool // protected by Engine.mu
 
 	mu       sync.Mutex
 	unmapped bool

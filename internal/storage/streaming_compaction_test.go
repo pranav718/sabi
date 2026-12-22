@@ -6,9 +6,11 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/pranav718/sabi/internal/encoding"
 	"github.com/pranav718/sabi/internal/index"
 	"github.com/pranav718/sabi/internal/model"
 	"github.com/pranav718/sabi/internal/wal"
@@ -325,4 +327,134 @@ func TestStreamingLogMetricCompaction(t *testing.T) {
 	if err != nil || total != len(logs)-1 || !reflect.DeepEqual(got, logs[1:n+1]) {
 		t.Fatalf("compacted log index: %d/%d, %v", len(got), total, err)
 	}
+}
+
+func TestBoundedCompactionPlan(t *testing.T) {
+	const budget = DefaultCompactionMaxInputRows
+	// Simulate tiny compressed files with large row counts. The first segment
+	// alone exceeds the budget and the next would crowd out every later run.
+	e := Engine{opts: Options{CompactionMinSegments: 3, CompactionMaxBatch: 8, CompactionMaxLevel: 1}, compacting: map[uint64]bool{}, nextSegID: 7}
+	for i, rows := range []uint32{budget + 1, budget, budget / 2, budget / 4, budget / 4, budget / 4} {
+		sr := &SegmentReader{meta: SegmentMeta{ID: uint64(i + 1), LogCount: rows / 2, MetricCount: rows - rows/2}}
+		sr.refs.Store(1)
+		e.segments = append(e.segments, sr)
+	}
+	plan, err := e.pickCompactionPlan()
+	if err != nil || plan == nil {
+		t.Fatalf("plan: %v %v", plan, err)
+	}
+	if len(plan.inputs) != 3 || !plan.inputIDs[4] || !plan.inputIDs[5] || !plan.inputIDs[6] {
+		t.Fatalf("inputs: %v", plan.inputIDs)
+	}
+	e.abortCompactionPlan(plan)
+	for _, sr := range e.segments {
+		if sr.refs.Load() != 1 {
+			t.Fatalf("ref leak for %d", sr.meta.ID)
+		}
+	}
+	e.segments = e.segments[:4]
+	for range 2 {
+		if did, err := e.CompactOnce(); did || err != nil {
+			t.Fatalf("oversized plan: %v, %v", did, err)
+		}
+	}
+	if len(e.compacting) != 0 || e.nextSegID != 8 {
+		t.Fatal("oversized plan reserved inputs or an ID")
+	}
+}
+
+func TestCompactionByteBudget(t *testing.T) {
+	// Share a backing array so the test does not need large files.
+	data := make([]byte, DefaultCompactionMaxInputBytes/2+1)
+	var inputs []*SegmentReader
+	for i, n := range []int{len(data), len(data), len(data) - 2, 1} {
+		inputs = append(inputs, &SegmentReader{meta: SegmentMeta{ID: uint64(i + 1)}, data: data[:n]})
+	}
+	got := boundedBatch(inputs, 2, 4)
+	if len(got) != 2 || got[0].meta.ID != 1 || got[1].meta.ID != 3 {
+		t.Fatalf("unexpected batch %v", got)
+	}
+}
+
+func TestCompactionRetriesOnlyOversizeOutput(t *testing.T) {
+	rows := LogGranuleRows
+	logs := make([]model.LogRecord, 13)
+	inputs := []*SegmentReader{{}}
+	readAll := func(*SegmentReader) ([]model.LogRecord, error) { return logs, nil }
+	write := func([]model.LogRecord) error { return encoding.ErrLimitExceeded }
+	retry, err := mergeSignal(inputs, &rows, cmpLogKey, (*SegmentReader).ReadLogGranule, readAll, write)
+	if !retry || err != encoding.ErrLimitExceeded || rows != 6 {
+		t.Fatalf("retry=%v rows=%d err=%v", retry, rows, err)
+	}
+	logs = logs[:1]
+	retry, err = mergeSignal(inputs, &rows, cmpLogKey, (*SegmentReader).ReadLogGranule, readAll, write)
+	if retry || err != encoding.ErrLimitExceeded {
+		t.Fatalf("single row retry=%v err=%v", retry, err)
+	}
+	readAll = func(*SegmentReader) ([]model.LogRecord, error) { return nil, encoding.ErrLimitExceeded }
+	retry, err = mergeSignal(inputs, &rows, cmpLogKey, (*SegmentReader).ReadLogGranule, readAll, write)
+	if retry || err != encoding.ErrLimitExceeded {
+		t.Fatalf("read error retry=%v err=%v", retry, err)
+	}
+}
+
+// The inputs compress well under the planner budget. Merging them in one
+// granule would exceed the real 64 MiB codec limit even with just 66 rows.
+func TestCompactionSplitsOversizedMetricAttributes(t *testing.T) {
+	if testing.Short() {
+		t.Skip("exercises the 64 MiB codec boundary")
+	}
+	root := t.TempDir()
+	eng := Engine{segmentsDir: root}
+	plan := compactionPlan{newID: 3}
+	var total uint64
+	for k := range 2 {
+		pts := make([]model.MetricPoint, 33)
+		for i := range pts {
+			seq := i*2 + k
+			payload := fmt.Sprintf("%06d", seq) + strings.Repeat(" ", encoding.MaxStringLen-6)
+			pts[i] = model.MetricPoint{
+				Timestamp: int64(seq), Name: "payload", Value: float64(seq),
+				Attributes: []model.Attribute{model.StringAttr("body", payload)},
+			}
+		}
+		dir, m, err := writeSegment(root, uint64(k+1), memtableSnapshot{sorted: true, metrics: pts})
+		if err != nil {
+			t.Fatal(err)
+		}
+		total += m.Blocks[granuleBlockName(colMetricAttrs, 0)].UncompressedLen
+		sr, err := OpenSegment(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sr.Close()
+		plan.inputs = append(plan.inputs, sr)
+	}
+	if total <= encoding.DefaultMaxDecompressSize {
+		t.Fatal(total)
+	}
+	dir, err := eng.writeCompaction(&plan, 1, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sr, err := OpenSegment(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sr.Close()
+	if sr.meta.MetricGranules != 2 || sr.meta.MetricGranuleRows != 33 {
+		t.Fatalf("unexpected layout: %d granules of %d rows", sr.meta.MetricGranules, sr.meta.MetricGranuleRows)
+	}
+	for g := range 2 {
+		pts, err := sr.ReadMetricGranule(g, nil)
+		if err != nil || len(pts) != 33 {
+			t.Fatal(len(pts), err)
+		}
+		for i, pt := range pts {
+			if len(pt.Attributes) != 1 || len(pt.Attributes[0].StrVal) != encoding.MaxStringLen || !strings.HasPrefix(pt.Attributes[0].StrVal, fmt.Sprintf("%06d", g*33+i)) {
+				t.Fatalf("order: %d", i)
+			}
+		}
+	}
+	t.Logf("%d raw bytes, %d rows, %d output granules of %d rows", total, sr.meta.MetricCount, sr.meta.MetricGranules, sr.meta.MetricGranuleRows)
 }
