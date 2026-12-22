@@ -19,7 +19,7 @@ Default endpoints when running `sabi serve`:
 | OTLP gRPC ingest | `127.0.0.1:4317` | gRPC (`TraceService`, `LogsService`, `MetricsService`) |
 | OTLP HTTP ingest | `127.0.0.1:4318` | HTTP (`POST /v1/traces`, `/v1/logs`, `/v1/metrics`, protobuf or JSON, optional gzip) |
 
-Open `http://127.0.0.1:8080` for the embedded web UI (Search/SabiQL explorer, trace waterfall with span events, links, and correlated logs, trace diff, SVG service dependency graph, alert rule monitor, and live tail).
+Open `http://127.0.0.1:8080` for the embedded web UI (Search/SabiQL explorer, trace waterfall with span events, links, and correlated logs, trace diff, SVG service dependency graph, indexed Logs & Metrics explorers, alert rule monitor, and live tail).
 
 ## CLI tooling
 
@@ -28,14 +28,17 @@ Open `http://127.0.0.1:8080` for the embedded web UI (Search/SabiQL explorer, tr
 | `sabi serve` | Start OTLP ingestion, storage engine, alerts, API, and UI | `sabi serve --data-dir .sabi --alerts-config deploy/alerts.example.json` |
 | `sabi query` | Run SabiQL search or aggregation queries | `sabi query "status = error \| p99(duration) by service"` |
 | `sabi trace` | Print an ASCII trace waterfall (events, links, correlated logs) | `sabi trace <32-hex-trace-id> --logs` |
+| `sabi logs` | Query indexed logs by service, severity, body, or trace ID | `sabi logs --service billing --severity error --since 15m` |
+| `sabi metrics` | Query stored metrics by name or service | `sabi metrics --name http.requests --since 15m` |
 | `sabi diff` | Compare two traces and display span/latency deltas | `sabi diff <base-trace-id> <target-trace-id>` |
 | `sabi tail` | Stream live filtered spans over `/ws/tail` | `sabi tail -q "service = checkout and status = error"` |
+| `sabi topology` | Inspect service dependency nodes, error rates, and p50/p95/p99 | `sabi topology --since 15m` |
 | `sabi services` | List distinct services observed in storage | `sabi services --since 15m` |
 | `sabi alerts` | List configured alert rules and firing state | `sabi alerts` |
 | `sabi status` | Show server `/healthz` and `/api/stats` summary | `sabi status` |
 | `sabi version` | Print build version, commit, and timestamp | `sabi version` |
 
-Pass `--addr` (`http://127.0.0.1:8080` by default) and `--json` on `query`, `trace`, `diff`, `tail`, `services`, `alerts`, or `status` for machine-readable output.
+Pass `--addr` (`http://127.0.0.1:8080` by default) and `--json` on `query`, `trace`, `logs`, `metrics`, `diff`, `tail`, `topology`, `services`, `alerts`, or `status` for machine-readable output.
 
 ## SabiQL
 
