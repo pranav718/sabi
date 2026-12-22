@@ -1,0 +1,23 @@
+services:
+  sabi:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    ports:
+      - "8080:8080"
+      - "4317:4317"
+      - "4318:4318"
+    command:
+      - serve
+      - --data-dir=/var/lib/sabi
+      - --api-addr=0.0.0.0:8080
+      - --otlp-grpc-addr=0.0.0.0:4317
+      - --otlp-http-addr=0.0.0.0:4318
+      - --alerts-config=/etc/sabi/alerts.json
+    volumes:
+      - sabi-data:/var/lib/sabi
+      - ./alerts.example.json:/etc/sabi/alerts.json:ro
+    restart: unless-stopped
+
+volumes:
+  sabi-data:

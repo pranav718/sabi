@@ -1,0 +1,28 @@
+{
+  "rules": [
+    {
+      "name": "high-error-rate",
+      "query": "status = error | count() by service",
+      "window": "5m",
+      "interval": "30s",
+      "for": "1m",
+      "condition": "gte",
+      "threshold": 5,
+      "labels": {
+        "severity": "warning"
+      }
+    },
+    {
+      "name": "slow-checkout-p99",
+      "query": "service = checkout | p99(duration)",
+      "window": "5m",
+      "interval": "30s",
+      "for": "2m",
+      "condition": "gt",
+      "threshold": 500000000,
+      "labels": {
+        "severity": "critical"
+      }
+    }
+  ]
+}

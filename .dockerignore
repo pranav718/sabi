@@ -1,0 +1,7 @@
+.git
+.github
+.sabi
+bin
+*.out
+*.test
+.DS_Store
