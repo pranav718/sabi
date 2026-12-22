@@ -93,3 +93,7 @@ func (s requestStore) CountSpans(start, end int64, expr *index.Expr) (int, error
 func (s requestStore) SpanDurations(start, end int64, expr *index.Expr) ([]float64, error) {
 	return s.engine.SpanDurationsContext(s.ctx, start, end, expr)
 }
+
+func (s requestStore) QuerySpansLimit(start, end int64, expr *index.Expr, limit int) ([]model.Span, int, error) {
+	return s.engine.QuerySpansLimitContext(s.ctx, start, end, expr, limit)
+}

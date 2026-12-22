@@ -610,53 +610,8 @@ func (sr *SegmentReader) readSpanGranuleRows(g int, rows []uint32, knownTraceID 
 }
 
 func (sr *SegmentReader) QuerySpans(minTime, maxTime int64, expr *index.Expr) ([]model.Span, error) {
-	if sr.meta.SpanCount == 0 {
-		return nil, nil
-	}
-	if minTime != 0 && sr.meta.MaxTime < minTime {
-		return nil, nil
-	}
-	if maxTime != 0 && sr.meta.MinTime > maxTime {
-		return nil, nil
-	}
-
-	needTimeFilter := (minTime != 0 && sr.meta.MinTime < minTime) || (maxTime != 0 && sr.meta.MaxTime > maxTime)
-
-	if expr == nil {
-		all, err := sr.ReadSpans()
-		if err != nil || !needTimeFilter {
-			return all, err
-		}
-		return filterSpansByTime(all, minTime, maxTime), nil
-	}
-
-	idx, err := sr.SpanIndex()
-	if err != nil {
-		return nil, err
-	}
-	if idx == nil {
-		all, err := sr.ReadSpans()
-		if err != nil {
-			return nil, err
-		}
-		return filterSpans(all, minTime, maxTime, expr), nil
-	}
-
-	rows, exact := idx.EvalRows(*expr)
-	if len(rows) == 0 {
-		return nil, nil
-	}
-	spans, err := sr.ReadSpansByRows(rows)
-	if err != nil {
-		return nil, err
-	}
-	if exact && !needTimeFilter {
-		return spans, nil
-	}
-	if exact {
-		return filterSpansByTime(spans, minTime, maxTime), nil
-	}
-	return filterSpans(spans, minTime, maxTime, expr), nil
+	spans, _, err := sr.QuerySpansLimit(minTime, maxTime, expr, -1)
+	return spans, err
 }
 
 func filterSpansByTime(spans []model.Span, minTime, maxTime int64) []model.Span {

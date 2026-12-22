@@ -28,6 +28,10 @@ type spanDurationReader interface {
 	SpanDurations(minTime, maxTime int64, expr *index.Expr) ([]float64, error)
 }
 
+type spanLimitReader interface {
+	QuerySpansLimit(minTime, maxTime int64, expr *index.Expr, limit int) ([]model.Span, int, error)
+}
+
 type ExecOptions struct {
 	MinTime   int64
 	MaxTime   int64
@@ -102,6 +106,18 @@ func (e *Executor) ExecutePlan(plan *ExecutionPlan, opts ExecOptions) (*Result, 
 		}
 		if opts.MinTime != 0 || opts.MaxTime != 0 {
 			spans = filterTime(spans, opts.MinTime, opts.MaxTime)
+		}
+	} else if agg == nil && !plan.NeedsPostFilter && plan.Query.Limit > 0 {
+		if l, ok := e.store.(spanLimitReader); ok {
+			limited, matched, err := l.QuerySpansLimit(opts.MinTime, opts.MaxTime, plan.IndexExpr, plan.Query.Limit)
+			if err != nil {
+				return nil, err
+			}
+			return &Result{Spans: limited, Matched: matched}, nil
+		}
+		spans, err = e.store.QuerySpans(opts.MinTime, opts.MaxTime, plan.IndexExpr)
+		if err != nil {
+			return nil, err
 		}
 	} else {
 		spans, err = e.store.QuerySpans(opts.MinTime, opts.MaxTime, plan.IndexExpr)
