@@ -61,6 +61,7 @@ metrics:
     interval: 30s
     scrapeTimeout: 10s
     labels: {}
+    tlsConfig: {}
 
 resources:
   requests:

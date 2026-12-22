@@ -98,11 +98,23 @@
   });
 
   async function apiJSON(url) {
-    const headers = authToken ? { Authorization: "Bearer " + authToken } : {};
-    const res = await fetch(url, { headers });
+    const sentToken = authToken;
+    const headers = sentToken ? { Authorization: "Bearer " + sentToken } : {};
+    let res;
+    try {
+      res = await fetch(url, { headers });
+    } catch (err) {
+      if (sentToken && sentToken === authToken && err instanceof TypeError) {
+        $("auth-form").hidden = false;
+      }
+      throw err;
+    }
     if (res.status === 401) {
-      $("auth-form").hidden = false;
+      if (sentToken === authToken) $("auth-form").hidden = false;
       throw new Error("A valid bearer token is required");
+    }
+    if (res.ok && sentToken === authToken) {
+      $("auth-form").hidden = true;
     }
     const body = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(body.error || ("HTTP " + res.status));
