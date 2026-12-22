@@ -228,6 +228,9 @@ func (cr *ColdSegmentReader) loadIndex(ctx context.Context, count uint32, blockN
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrCorruptSegment, err)
 	}
+	if idx.RowCount != count {
+		return nil, fmt.Errorf("%w: index row count %d != %d", ErrCorruptSegment, idx.RowCount, count)
+	}
 
 	cr.mu.Lock()
 	if !*loaded {
@@ -257,6 +260,9 @@ func (cr *ColdSegmentReader) spanGranuleRowCount(meta *SegmentMeta, g int) int {
 	}
 	start := g * granuleRows
 	rem := int(meta.SpanCount) - start
+	if rem <= 0 {
+		return 0
+	}
 	if rem > granuleRows {
 		return granuleRows
 	}
@@ -278,7 +284,7 @@ func (cr *ColdSegmentReader) FindSpansByTraceID(ctx context.Context, traceID mod
 	if err != nil {
 		return nil, err
 	}
-	if idx != nil && !idx.MayContainTraceID(traceID) {
+	if idx != nil && !traceID.IsZero() && !idx.MayContainTraceID(traceID) {
 		return nil, nil
 	}
 	meta, err := cr.loadMeta(ctx)
@@ -289,7 +295,7 @@ func (cr *ColdSegmentReader) FindSpansByTraceID(ctx context.Context, traceID mod
 	numGranules, _ := cr.spanGranuleInfo(meta)
 	var candidates []int
 	for g := range numGranules {
-		if idx == nil || idx.MayContainTraceIDInGranule(g, traceID) {
+		if idx == nil || traceID.IsZero() || idx.MayContainTraceIDInGranule(g, traceID) {
 			candidates = append(candidates, g)
 		}
 	}

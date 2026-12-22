@@ -231,6 +231,9 @@ func (sw *segmentStreamWriter) recordTime(t int64) {
 }
 
 func (sw *segmentStreamWriter) writeBlock(name string, raw []byte) error {
+	if len(raw) > encoding.DefaultMaxDecompressSize {
+		return encoding.ErrLimitExceeded
+	}
 	comp, err := encoding.CompressBlock(sw.compBuf[:0], raw)
 	if err != nil {
 		return err

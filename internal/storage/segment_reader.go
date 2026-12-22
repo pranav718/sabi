@@ -122,6 +122,57 @@ func validateSegmentBlocks(meta *SegmentMeta, footerStart int64) string {
 			return "block uncompressed size exceeds limit: " + name
 		}
 	}
+	if meta.SpanCount > 0 {
+		if meta.SpanGranules > 0 {
+			if meta.SpanGranuleRows == 0 || meta.SpanGranuleRows > encoding.MaxEncodedCount {
+				return "invalid span granule rows"
+			}
+			wantGranules := (uint64(meta.SpanCount)-1)/uint64(meta.SpanGranuleRows) + 1
+			if uint64(meta.SpanGranules) != wantGranules {
+				return "span granule count mismatch"
+			}
+			for g := uint32(0); g < meta.SpanGranules; g++ {
+				start := uint64(g) * uint64(meta.SpanGranuleRows)
+				rem := uint64(meta.SpanCount) - start
+				if rem > uint64(meta.SpanGranuleRows) {
+					rem = uint64(meta.SpanGranuleRows)
+				}
+				name := granuleBlockName(colSpanTraceID, int(g))
+				br, ok := meta.Blocks[name]
+				if !ok || br.UncompressedLen != rem*16 {
+					return "span trace id block mismatch: " + name
+				}
+			}
+		} else {
+			if meta.SpanCount > encoding.MaxEncodedCount {
+				return "span count exceeds limit"
+			}
+			br, ok := meta.Blocks[colSpanTraceID]
+			if !ok || br.UncompressedLen != uint64(meta.SpanCount)*16 {
+				return "span trace id block mismatch: " + colSpanTraceID
+			}
+		}
+	} else if meta.SpanGranules > 0 {
+		return "non-zero span granules with zero span count"
+	}
+	if meta.LogCount > 0 {
+		if meta.LogCount > encoding.MaxEncodedCount {
+			return "log count exceeds limit"
+		}
+		br, ok := meta.Blocks[colLogTraceID]
+		if !ok || br.UncompressedLen != uint64(meta.LogCount)*16 {
+			return "log trace id block mismatch: " + colLogTraceID
+		}
+	}
+	if meta.MetricCount > 0 {
+		if meta.MetricCount > encoding.MaxEncodedCount {
+			return "metric count exceeds limit"
+		}
+		br, ok := meta.Blocks[colMetricType]
+		if !ok || br.UncompressedLen != uint64(meta.MetricCount) {
+			return "metric type block mismatch: " + colMetricType
+		}
+	}
 	return ""
 }
 
@@ -254,6 +305,9 @@ func (sr *SegmentReader) spanGranuleRowCount(g int) int {
 	}
 	start := g * granuleRows
 	rem := int(sr.meta.SpanCount) - start
+	if rem <= 0 {
+		return 0
+	}
 	if rem > granuleRows {
 		return granuleRows
 	}
@@ -288,6 +342,9 @@ func (sr *SegmentReader) SpanIndex() (*index.SegmentIndex, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrCorruptSegment, err)
 	}
+	if idx.RowCount != sr.meta.SpanCount {
+		return nil, fmt.Errorf("%w: span index row count %d != %d", ErrCorruptSegment, idx.RowCount, sr.meta.SpanCount)
+	}
 	sr.spanIdx = idx
 	sr.spanIdxLoaded = true
 	return idx, nil
@@ -314,6 +371,9 @@ func (sr *SegmentReader) LogIndex() (*index.SegmentIndex, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrCorruptSegment, err)
 	}
+	if idx.RowCount != sr.meta.LogCount {
+		return nil, fmt.Errorf("%w: log index row count %d != %d", ErrCorruptSegment, idx.RowCount, sr.meta.LogCount)
+	}
 	sr.logIdx = idx
 	sr.logIdxLoaded = true
 	return idx, nil
@@ -328,7 +388,7 @@ func (sr *SegmentReader) FindSpansByTraceID(traceID model.TraceID) ([]model.Span
 	if err != nil {
 		return nil, err
 	}
-	if idx != nil && !idx.MayContainTraceID(traceID) {
+	if idx != nil && !traceID.IsZero() && !idx.MayContainTraceID(traceID) {
 		return nil, nil
 	}
 
@@ -337,7 +397,7 @@ func (sr *SegmentReader) FindSpansByTraceID(traceID model.TraceID) ([]model.Span
 	var localRows []uint32
 
 	for g := 0; g < numGranules; g++ {
-		if idx != nil && !idx.MayContainTraceIDInGranule(g, traceID) {
+		if idx != nil && !traceID.IsZero() && !idx.MayContainTraceIDInGranule(g, traceID) {
 			continue
 		}
 		gRows := sr.spanGranuleRowCount(g)
@@ -575,6 +635,9 @@ func decodeAttrColumnSelected(data []byte, expectedRows int, rows []uint32) ([][
 		}
 		sumCounts += uint64(c)
 	}
+	if ri != len(rows) {
+		return nil, fmt.Errorf("%w: invalid attr row selection", ErrCorruptSegment)
+	}
 
 	totalAttrs, err := readU32()
 	if err != nil {
@@ -766,6 +829,9 @@ func decodeAttrColumnSelected(data []byte, expectedRows int, rows []uint32) ([][
 		}
 		globalIdx = chunkEnd
 	}
+	if wi != len(wanted) {
+		return nil, fmt.Errorf("%w: truncated attr chunks", ErrCorruptSegment)
+	}
 
 	return out, nil
 }
@@ -892,6 +958,9 @@ func decodeAttrColumn(data []byte, expectedRows int) ([][]model.Attribute, error
 	if err != nil {
 		return nil, err
 	}
+	if uint64(totalAttrs) > uint64(len(data)-pos) {
+		return nil, fmt.Errorf("%w: attr count exceeds payload", ErrCorruptSegment)
+	}
 
 	flat := make([]model.Attribute, 0, totalAttrs)
 	for c := uint32(0); c < numChunks; c++ {
@@ -993,7 +1062,7 @@ func decodeAttrColumn(data []byte, expectedRows int) ([][]model.Attribute, error
 		if c == 0 {
 			continue
 		}
-		rows[i] = flat[cursor : cursor+int(c)]
+		rows[i] = flat[cursor : cursor+int(c) : cursor+int(c)]
 		cursor += int(c)
 	}
 	return rows, nil

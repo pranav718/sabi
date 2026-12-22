@@ -1273,6 +1273,9 @@ func applyWALBatch(m *Memtable, lsn uint64, payload []byte) error {
 	tag := payload[0]
 	count := binary.LittleEndian.Uint32(payload[1:5])
 	pos := 5
+	if uint64(count)*4 > uint64(len(payload)-pos) {
+		return fmt.Errorf("%w: count %d exceeds payload size %d", ErrCorruptWAL, count, len(payload)-pos)
+	}
 
 	nextRecord := func() ([]byte, error) {
 		if len(payload)-pos < 4 {
