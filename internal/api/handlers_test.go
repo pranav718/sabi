@@ -590,3 +590,48 @@ func TestAlertsHandler(t *testing.T) {
 		t.Fatalf("unexpected non-finite alert JSON: %+v", active.Rules)
 	}
 }
+
+func TestLogsAndMetricsHandlers(t *testing.T) {
+	s := fixture(t)
+	traceA := model.TraceID{0x11, 0x22}
+	if err := s.WriteLogs(t.Context(), []model.LogRecord{
+		{Timestamp: 1000, ServiceName: "pay", Severity: model.SeverityError, Body: "stripe timeout", TraceID: traceA, SpanID: model.SpanID{1}},
+		{Timestamp: 2000, ServiceName: "pay", Severity: model.SeverityError, Body: "stripe backoff", TraceID: traceA, SpanID: model.SpanID{2}},
+		{Timestamp: 3000, ServiceName: "auth", Severity: model.SeverityInfo, Body: "ok", SpanID: model.SpanID{3}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WriteMetrics(t.Context(), []model.MetricPoint{
+		{Timestamp: 1000, Name: "http.requests", ServiceName: "pay", Type: model.MetricSum, Value: 5},
+		{Timestamp: 2000, Name: "http.requests", ServiceName: "pay", Type: model.MetricSum, Value: math.NaN()},
+		{Timestamp: 3000, Name: "db.pool", ServiceName: "auth", Type: model.MetricGauge, Value: 12},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var logResp struct {
+		Matched int            `json:"matched"`
+		Count   int            `json:"count"`
+		Logs    []wire.LogData `json:"logs"`
+	}
+	get(t, s, "/api/logs?service=pay&severity=error&q=stripe&trace_id="+traceA.String()+"&limit=1", 200, &logResp)
+	if logResp.Matched != 2 || logResp.Count != 1 || len(logResp.Logs) != 1 {
+		t.Fatalf("unexpected /api/logs response: %+v", logResp)
+	}
+	get(t, s, "/api/logs?trace_id=bad", 400, nil)
+	get(t, s, "/api/logs?limit=0", 400, nil)
+
+	var metricResp struct {
+		Matched int               `json:"matched"`
+		Count   int               `json:"count"`
+		Metrics []wire.MetricData `json:"metrics"`
+	}
+	get(t, s, "/api/metrics?name=http.requests&service=pay", 200, &metricResp)
+	if metricResp.Matched != 2 || metricResp.Count != 2 || len(metricResp.Metrics) != 2 {
+		t.Fatalf("unexpected /api/metrics response: %+v", metricResp)
+	}
+	if metricResp.Metrics[1].Value != "NaN" {
+		t.Fatalf("expected NaN sentinel in /api/metrics, got %v", metricResp.Metrics[1].Value)
+	}
+	get(t, s, "/api/metrics?start=20&end=10", 400, nil)
+}

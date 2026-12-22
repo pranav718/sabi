@@ -11,6 +11,18 @@ import (
 	"github.com/pranav718/sabi/internal/model"
 )
 
+var logAllCols = []string{
+	colLogTS,
+	colLogObsTS,
+	colLogTraceID,
+	colLogSpanID,
+	colLogService,
+	colLogSevText,
+	colLogBody,
+	colLogSeverity,
+	colLogAttrs,
+}
+
 var logTraceValueCols = []string{
 	colLogTS,
 	colLogObsTS,
@@ -52,7 +64,7 @@ func (sr *SegmentReader) FindLogsByTraceID(traceID model.TraceID) ([]model.LogRe
 	if err != nil {
 		return nil, err
 	}
-	return readMatchedLogRows(read, n, rows, traceID)
+	return readMatchedLogRows(read, n, rows, &traceID)
 }
 
 func (cr *ColdSegmentReader) FindLogsByTraceID(ctx context.Context, traceID model.TraceID) ([]model.LogRecord, error) {
@@ -95,7 +107,7 @@ func (cr *ColdSegmentReader) FindLogsByTraceID(ctx context.Context, traceID mode
 	if err != nil {
 		return nil, err
 	}
-	return readMatchedLogRows(read, n, rows, traceID)
+	return readMatchedLogRows(read, n, rows, &traceID)
 }
 
 func (e *Engine) FindTraceLogs(traceID model.TraceID) ([]model.LogRecord, error) {
@@ -187,8 +199,26 @@ func matchLogTraceRows(n int, traceIDs []byte, traceID model.TraceID) ([]uint32,
 	return rows, nil
 }
 
-func readMatchedLogRows(read func(string) ([]byte, error), n int, rows []uint32, knownTraceID model.TraceID) ([]model.LogRecord, error) {
+func readMatchedLogRows(read func(string) ([]byte, error), n int, rows []uint32, knownTraceID *model.TraceID) ([]model.LogRecord, error) {
 	out := make([]model.LogRecord, len(rows))
+
+	if knownTraceID != nil {
+		for k := range rows {
+			out[k].TraceID = *knownTraceID
+		}
+	} else {
+		traceIDs, err := read(colLogTraceID)
+		if err != nil {
+			return nil, err
+		}
+		if len(traceIDs) != n*16 {
+			return nil, fmt.Errorf("%w: bad log trace ids", ErrCorruptSegment)
+		}
+		for k, r := range rows {
+			i := int(r)
+			copy(out[k].TraceID[:], traceIDs[i*16:(i+1)*16])
+		}
+	}
 
 	rawTS, err := read(colLogTS)
 	if err != nil {
@@ -271,7 +301,6 @@ func readMatchedLogRows(read func(string) ([]byte, error), n int, rows []uint32,
 		l := &out[k]
 		l.Timestamp = ts[k]
 		l.ObservedTime = obs[k]
-		l.TraceID = knownTraceID
 		l.ServiceName = services[k]
 		l.SeverityText = sevTexts[k]
 		l.Body = bodies[k]
