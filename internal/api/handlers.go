@@ -5,10 +5,12 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/pranav718/sabi/internal/alerts"
 	"github.com/pranav718/sabi/internal/model"
 	"github.com/pranav718/sabi/internal/query"
+	"github.com/pranav718/sabi/internal/storage"
 	"github.com/pranav718/sabi/internal/topology"
 	"github.com/pranav718/sabi/internal/trace"
 	"github.com/pranav718/sabi/internal/wire"
@@ -50,21 +52,29 @@ func window(w http.ResponseWriter, r *http.Request) (int64, int64, bool) {
 	return bounds[0], bounds[1], true
 }
 
+func parseLimit(w http.ResponseWriter, r *http.Request, defaultLimit int) (int, bool) {
+	params := r.URL.Query()
+	if !params.Has("limit") {
+		return defaultLimit, true
+	}
+	n, err := strconv.Atoi(params.Get("limit"))
+	if err != nil || n < 1 || n > 10000 {
+		fail(w, 400, "limit must be between 1 and 10000")
+		return 0, false
+	}
+	return n, true
+}
+
 func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 	start, end, ok := window(w, r)
 	if !ok {
 		return
 	}
-	params := r.URL.Query()
-	limit := 100
-	if params.Has("limit") {
-		n, err := strconv.Atoi(params.Get("limit"))
-		if err != nil || n < 1 || n > 10000 {
-			fail(w, 400, "limit must be between 1 and 10000")
-			return
-		}
-		limit = n
+	limit, ok := parseLimit(w, r, 100)
+	if !ok {
+		return
 	}
+	params := r.URL.Query()
 	raw := params.Get("q")
 	if len(raw) > 8192 {
 		fail(w, 400, "query exceeds 8192 bytes")
@@ -182,6 +192,86 @@ func (s *Server) getTraceLogs(w http.ResponseWriter, r *http.Request) {
 		"trace_id": id.String(),
 		"count":    len(logs),
 		"logs":     wire.Logs(logs),
+	})
+}
+
+func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
+	start, end, ok := window(w, r)
+	if !ok {
+		return
+	}
+	limit, ok := parseLimit(w, r, 100)
+	if !ok {
+		return
+	}
+	params := r.URL.Query()
+	body := params.Get("q")
+	if body == "" {
+		body = params.Get("body")
+	}
+	if len(body) > 8192 {
+		fail(w, 400, "query exceeds 8192 bytes")
+		return
+	}
+	q := storage.LogQuery{
+		MinTime:  start,
+		MaxTime:  end,
+		Service:  params.Get("service"),
+		Severity: params.Get("severity"),
+		Body:     body,
+		Limit:    limit,
+	}
+	if tidRaw := strings.TrimSpace(params.Get("trace_id")); tidRaw != "" {
+		tid, err := model.ParseTraceID(tidRaw)
+		if err != nil || tid.IsZero() {
+			fail(w, 400, "trace_id must be a nonzero 32-digit hexadecimal trace ID")
+			return
+		}
+		q.TraceID = tid
+	}
+	logs, matched, err := s.engine.QueryLogsLimitContext(r.Context(), q)
+	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		fail(w, 500, "log lookup failed")
+		return
+	}
+	respond(w, 200, map[string]any{
+		"matched": matched,
+		"count":   len(logs),
+		"logs":    wire.Logs(logs),
+	})
+}
+
+func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
+	start, end, ok := window(w, r)
+	if !ok {
+		return
+	}
+	limit, ok := parseLimit(w, r, 100)
+	if !ok {
+		return
+	}
+	params := r.URL.Query()
+	metrics, matched, err := s.engine.QueryMetricsLimitContext(r.Context(), storage.MetricQuery{
+		MinTime: start,
+		MaxTime: end,
+		Name:    params.Get("name"),
+		Service: params.Get("service"),
+		Limit:   limit,
+	})
+	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		fail(w, 500, "metric lookup failed")
+		return
+	}
+	respond(w, 200, map[string]any{
+		"matched": matched,
+		"count":   len(metrics),
+		"metrics": wire.Metrics(metrics),
 	})
 }
 
