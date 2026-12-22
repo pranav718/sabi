@@ -382,3 +382,69 @@ func TestCLIStatusAlertsDiffAndServices(t *testing.T) {
 		t.Fatal("expected error for blank diff trace ID")
 	}
 }
+
+func TestCLILogsMetricsAndTopology(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+	srv, hs, traceID := cliTestServer(t)
+
+	if err := srv.WriteLogs(t.Context(), []model.LogRecord{{
+		Timestamp:   1_020_000_000,
+		ServiceName: "billing",
+		Severity:    model.SeverityError,
+		Body:        "stripe timeout",
+		TraceID:     traceID,
+		SpanID:      model.SpanID{2},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.WriteMetrics(t.Context(), []model.MetricPoint{
+		{Timestamp: 1_025_000_000, Name: "http.requests", ServiceName: "gateway", Type: model.MetricSum, Value: 42},
+		{Timestamp: 1_030_000_000, Name: "http.latency", ServiceName: "billing", Type: model.MetricHistogram, Value: math.Inf(1)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	logsOut, err := runCLICmd(t.Context(), "logs", "--addr", hs.URL, "--service", "billing", "--severity", "error", "--q", "stripe", "--trace", traceID.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(logsOut, "matched=1 showing=1") || !strings.Contains(logsOut, "stripe timeout") {
+		t.Fatalf("unexpected logs output:\n%s", logsOut)
+	}
+	logsJSON, err := runCLICmd(t.Context(), "logs", "--addr", hs.URL, "--json")
+	if err != nil || !strings.Contains(logsJSON, `"stripe timeout"`) {
+		t.Fatalf("unexpected logs json: %v %s", err, logsJSON)
+	}
+	if _, err := runCLICmd(t.Context(), "logs", "--addr", hs.URL, "--trace", "bad"); err == nil {
+		t.Fatal("expected error for invalid trace ID")
+	}
+	if _, err := runCLICmd(t.Context(), "logs", "--addr", hs.URL, "--limit", "0"); err == nil {
+		t.Fatal("expected error for limit 0")
+	}
+
+	metricsOut, err := runCLICmd(t.Context(), "metrics", "--addr", hs.URL, "--service", "billing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(metricsOut, "http.latency") || !strings.Contains(metricsOut, "+Inf") {
+		t.Fatalf("unexpected metrics output:\n%s", metricsOut)
+	}
+	if _, err := runCLICmd(t.Context(), "metrics", "--addr", hs.URL, "--since", "-1s"); err == nil {
+		t.Fatal("expected error for negative since")
+	}
+
+	topoOut, err := runCLICmd(t.Context(), "topology", "--addr", hs.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(topoOut, "nodes=2 edges=1") || !strings.Contains(topoOut, "gateway") || !strings.Contains(topoOut, "payments") {
+		t.Fatalf("unexpected topology output:\n%s", topoOut)
+	}
+	topoJSON, err := runCLICmd(t.Context(), "topology", "--addr", hs.URL, "--json")
+	if err != nil || !strings.Contains(topoJSON, `"edges"`) {
+		t.Fatalf("unexpected topology json: %v %s", err, topoJSON)
+	}
+	if _, err := runCLICmd(t.Context(), "topology", "--addr", hs.URL, "--since", "-1s"); err == nil {
+		t.Fatal("expected error for negative topology since")
+	}
+}
