@@ -346,9 +346,41 @@ func TestQueryAuditRegressions(t *testing.T) {
 		t.Fatalf("expected nil Plan.TraceID for all-zero trace_id, got %s", plan.TraceID)
 	}
 
-	// 3. Percentile(NaN) returns NaN instead of panicking.
+	// 3. Percentile(NaN) returns NaN instead of panicking (including single-element slices).
+	if got := Percentile([]float64{42}, math.NaN()); !math.IsNaN(got) {
+		t.Fatalf("Percentile([42], NaN) = %v, want NaN", got)
+	}
 	if got := Percentile([]float64{1, 2, 3}, math.NaN()); !math.IsNaN(got) {
 		t.Fatalf("Percentile(NaN) = %v, want NaN", got)
+	}
+
+	// Built-in span fields must not be shadowed by numeric attributes of the same name.
+	shadowSpan := model.Span{
+		ServiceName: "api",
+		Name:        "404",
+		Status:      model.StatusOk,
+		Attributes:  []model.Attribute{model.IntAttr("status", 200), model.IntAttr("name", 200)},
+	}
+	qStatus, err := Parse("status = 200")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if MatchSpan(&shadowSpan, qStatus.Filter) || PrepareFilter(qStatus.Filter)(&shadowSpan) {
+		t.Fatal("status = 200 matched built-in status via attribute shadow")
+	}
+	qAttrStatus, err := Parse("attr.status = 200")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !MatchSpan(&shadowSpan, qAttrStatus.Filter) || !PrepareFilter(qAttrStatus.Filter)(&shadowSpan) {
+		t.Fatal("attr.status = 200 should still match explicit attribute")
+	}
+	qName, err := Parse("name = 404")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !MatchSpan(&shadowSpan, qName.Filter) || !PrepareFilter(qName.Filter)(&shadowSpan) {
+		t.Fatal("name = 404 failed due to numeric name attribute shadow")
 	}
 
 	// 4. min()/max() are order-independent with NaN.

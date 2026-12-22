@@ -367,11 +367,11 @@ func percentileInPlace(vals []float64, p float64) float64 {
 	if len(vals) == 0 {
 		return 0
 	}
-	if len(vals) == 1 {
-		return vals[0]
-	}
 	if math.IsNaN(p) {
 		return math.NaN()
+	}
+	if len(vals) == 1 {
+		return vals[0]
 	}
 	p = min(max(p, 0), 100)
 	rank := (p / 100.0) * float64(len(vals)-1)

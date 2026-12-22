@@ -338,8 +338,12 @@ func spanStringField(s *model.Span, field string) (string, bool) {
 }
 
 func spanNumericField(s *model.Span, field string) (float64, bool) {
-	if field == "duration" {
+	switch field {
+	case "duration":
 		return float64(s.DurationNanos()), true
+	case "service", "service.name", "name", "status", "status_msg", "kind",
+		"trace_id", "traceid", "span_id", "spanid", "parent_span_id", "parentspanid":
+		return 0, false
 	}
 	key := strings.TrimPrefix(field, "attr.")
 	for i := range s.Attributes {
