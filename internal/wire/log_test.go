@@ -87,3 +87,36 @@ func TestSpanEventsAndLinksWire(t *testing.T) {
 		t.Fatalf("unexpected wire links: %+v", s.Links)
 	}
 }
+
+func TestMetricWireConversion(t *testing.T) {
+	empty := Metrics(nil)
+	if empty == nil || len(empty) != 0 {
+		t.Fatalf("expected non-nil empty slice, got %#v", empty)
+	}
+
+	raw, err := json.Marshal(Metric(model.MetricPoint{
+		Name:        "http.requests",
+		ServiceName: "checkout",
+		Type:        model.MetricSum,
+		Timestamp:   1700,
+		Value:       math.Inf(1),
+		Attributes:  []model.Attribute{model.IntAttr("status", 200)},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["name"] != "http.requests" || got["service"] != "checkout" || got["type"] != "sum" {
+		t.Fatalf("unexpected metric fields: %v", got)
+	}
+	if got["timestamp_ns"] != "1700" || got["value"] != "+Inf" {
+		t.Fatalf("unexpected timestamp/value: %v", got)
+	}
+	attrs := got["attributes"].(map[string]any)
+	if attrs["status"] != float64(200) {
+		t.Fatalf("unexpected metric attrs: %v", attrs)
+	}
+}
