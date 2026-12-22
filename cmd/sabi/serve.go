@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -25,9 +26,12 @@ import (
 	"github.com/pranav718/sabi/internal/wal"
 	"github.com/spf13/cobra"
 	"golang.org/x/sys/unix"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 )
 
 type serveOptions struct {
+	tlsCert, tlsKey                      string
 	bearer                               auth.Bearer
 	dataDir, apiAddr, grpcAddr, httpAddr string
 	tailCapacity                         int
@@ -68,6 +72,8 @@ func newServeCmd() *cobra.Command {
 	}
 	addAuthTokenFlag(cmd)
 	f := cmd.Flags()
+	f.StringVar(&opts.tlsCert, "tls-cert", "", "PEM certificate chain for the API and OTLP listeners (requires --tls-key)")
+	f.StringVar(&opts.tlsKey, "tls-key", "", "PEM private key for the API and OTLP listeners (requires --tls-cert)")
 	f.StringVar(&opts.dataDir, "data-dir", ".sabi", "Storage directory for the WAL and segments")
 	f.StringVar(&opts.apiAddr, "api-addr", "127.0.0.1:8080", "HTTP API and WebSocket listen address")
 	f.StringVar(&opts.grpcAddr, "otlp-grpc-addr", "127.0.0.1"+ingest.DefaultGRPCAddr, "OTLP/gRPC listen address")
@@ -385,6 +391,31 @@ func pathsOverlap(a, b string) (bool, error) {
 	return sameFileAncestor(cb, ca)
 }
 
+func loadServerTLS(certFile, keyFile string) (*tls.Config, error) {
+	if certFile == "" && keyFile == "" {
+		return nil, nil
+	}
+	if certFile == "" || keyFile == "" {
+		return nil, errors.New("--tls-cert and --tls-key must be provided together")
+	}
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("load TLS certificate and key: %w", err)
+	}
+	return &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{cert},
+	}, nil
+}
+
+func serveHTTP(srv *http.Server, ln net.Listener) error {
+	if srv.TLSConfig != nil {
+		// ServeTLS uses the certificate already validated at startup.
+		return srv.ServeTLS(ln, "", "")
+	}
+	return srv.Serve(ln)
+}
+
 func serve(ctx context.Context, opts serveOptions, out io.Writer) (err error) {
 	if opts.tailCapacity < 1 {
 		return errors.New("--tail-capacity must be positive")
@@ -393,6 +424,10 @@ func serve(ctx context.Context, opts serveOptions, out io.Writer) (err error) {
 		return errors.New("--data-dir must not be empty")
 	}
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	tlsConfig, err := loadServerTLS(opts.tlsCert, opts.tlsKey)
+	if err != nil {
 		return err
 	}
 	var outMu sync.Mutex
@@ -456,22 +491,28 @@ func serve(ctx context.Context, opts serveOptions, out io.Writer) (err error) {
 	apiHTTP := &http.Server{
 		Handler:           handler,
 		BaseContext:       baseCtx,
+		TLSConfig:         tlsConfig.Clone(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 	otlpHTTP := &http.Server{
 		Handler:           opts.bearer.Protect(ingest.NewHTTPServer(handler, 0).Handler()),
 		BaseContext:       baseCtx,
+		TLSConfig:         tlsConfig.Clone(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
-	grpcServer := ingest.NewGRPCServer(handler, ingest.WithBearerAuth(opts.bearer))
+	grpcOpts := []grpc.ServerOption{ingest.WithBearerAuth(opts.bearer)}
+	if tlsConfig != nil {
+		grpcOpts = append(grpcOpts, grpc.Creds(credentials.NewTLS(tlsConfig)))
+	}
+	grpcServer := ingest.NewGRPCServer(handler, grpcOpts...)
 	failures := make(chan error, len(listeners))
-	go func() { failures <- apiHTTP.Serve(listeners[0]) }()
+	go func() { failures <- serveHTTP(apiHTTP, listeners[0]) }()
 	go func() { failures <- grpcServer.Serve(listeners[1]) }()
-	go func() { failures <- otlpHTTP.Serve(listeners[2]) }()
+	go func() { failures <- serveHTTP(otlpHTTP, listeners[2]) }()
 	writeOut("sabi api=%s otlp-grpc=%s otlp-http=%s\n", listeners[0].Addr(), listeners[1].Addr(), listeners[2].Addr())
 	select {
 	case <-ctx.Done():
