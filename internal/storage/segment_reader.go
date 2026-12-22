@@ -524,6 +524,9 @@ func (sr *SegmentReader) readSpanGranuleRows(g int, rows []uint32, knownTraceID 
 	}
 	relKS()
 
+	if err := sr.readLocalSpanExtras(g, out, n, rows); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
@@ -991,7 +994,29 @@ func (sr *SegmentReader) ReadSpanGranule(g int, dst []model.Span) ([]model.Span,
 		dst[i].Status = model.StatusCode(kindStatus[i*2+1])
 	}
 	relKS()
+
+	if err := sr.readLocalSpanExtras(g, dst, n, nil); err != nil {
+		return nil, err
+	}
 	return dst, nil
+}
+
+func (sr *SegmentReader) readLocalSpanExtras(g int, out []model.Span, n int, rows []uint32) error {
+	suffix := sr.spanColBlockName("", g)
+	if !hasSpanExtras(&sr.meta, suffix) {
+		clearSpanExtras(out)
+		return nil
+	}
+	scratch := encoding.GetScratchBuf(4096)
+	defer encoding.PutScratchBuf(scratch)
+	read := func(col string) ([]byte, error) {
+		raw, err := sr.readBlockInto(col+suffix, *scratch)
+		if err == nil {
+			*scratch = raw
+		}
+		return raw, err
+	}
+	return readSpanExtras(&sr.meta, suffix, read, out, n, rows)
 }
 
 func (sr *SegmentReader) ReadSpans() ([]model.Span, error) {

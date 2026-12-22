@@ -471,3 +471,44 @@ func TestTraceLogsHandlers(t *testing.T) {
 		t.Fatalf("expected 500 on canceled request, got %d", w.Code)
 	}
 }
+
+func TestTraceSpanEventsAndLinks(t *testing.T) {
+	s := fixture(t)
+	tid := model.TraceID{0xaa}
+	sp := model.Span{
+		TraceID:     tid,
+		SpanID:      model.SpanID{0xbb},
+		ServiceName: "orders",
+		Name:        "checkout",
+		StartTime:   500,
+		EndTime:     600,
+		Events: []model.SpanEvent{{
+			Name:       "payment.authorized",
+			Timestamp:  550,
+			Attributes: []model.Attribute{model.StringAttr("provider", "stripe")},
+		}},
+		Links: []model.SpanLink{{
+			TraceID:    model.TraceID{1},
+			SpanID:     model.SpanID{1},
+			TraceState: "rojo=1",
+			Attributes: []model.Attribute{model.IntAttr("batch", 7)},
+		}},
+	}
+	if err := s.WriteSpans(t.Context(), []model.Span{sp}); err != nil {
+		t.Fatal(err)
+	}
+
+	var tree struct {
+		Roots []wire.SpanData `json:"roots"`
+	}
+	get(t, s, "/api/traces/"+tid.String(), 200, &tree)
+	if len(tree.Roots) != 1 || len(tree.Roots[0].Events) != 1 || len(tree.Roots[0].Links) != 1 {
+		t.Fatalf("unexpected trace roots with events/links: %+v", tree.Roots)
+	}
+	if tree.Roots[0].Events[0].Name != "payment.authorized" || tree.Roots[0].Events[0].Timestamp != 550 {
+		t.Fatalf("unexpected wire event: %+v", tree.Roots[0].Events[0])
+	}
+	if tree.Roots[0].Links[0].TraceState != "rojo=1" || tree.Roots[0].Links[0].TraceID != (model.TraceID{1}).String() {
+		t.Fatalf("unexpected wire link: %+v", tree.Roots[0].Links[0])
+	}
+}

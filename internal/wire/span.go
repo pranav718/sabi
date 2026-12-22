@@ -7,6 +7,19 @@ import (
 	"github.com/pranav718/sabi/internal/model"
 )
 
+type EventData struct {
+	Name       string         `json:"name"`
+	Timestamp  int64          `json:"timestamp_ns,string"`
+	Attributes map[string]any `json:"attributes,omitempty"`
+}
+
+type LinkData struct {
+	TraceID    string         `json:"trace_id"`
+	SpanID     string         `json:"span_id"`
+	TraceState string         `json:"trace_state,omitempty"`
+	Attributes map[string]any `json:"attributes,omitempty"`
+}
+
 type SpanData struct {
 	TraceID      string         `json:"trace_id"`
 	SpanID       string         `json:"span_id"`
@@ -20,6 +33,8 @@ type SpanData struct {
 	End          int64          `json:"end_ns,string"`
 	Duration     int64          `json:"duration_ns"`
 	Attributes   map[string]any `json:"attributes,omitempty"`
+	Events       []EventData    `json:"events,omitempty"`
+	Links        []LinkData     `json:"links,omitempty"`
 }
 
 func Number(v float64) any {
@@ -45,6 +60,27 @@ func Span(s model.Span) SpanData {
 	}
 	if !s.ParentSpanID.IsZero() {
 		out.ParentSpanID = s.ParentSpanID.String()
+	}
+	if len(s.Events) > 0 {
+		out.Events = make([]EventData, len(s.Events))
+		for i := range s.Events {
+			out.Events[i] = EventData{
+				Name:       s.Events[i].Name,
+				Timestamp:  s.Events[i].Timestamp,
+				Attributes: attrsToMap(s.Events[i].Attributes),
+			}
+		}
+	}
+	if len(s.Links) > 0 {
+		out.Links = make([]LinkData, len(s.Links))
+		for i := range s.Links {
+			out.Links[i] = LinkData{
+				TraceID:    s.Links[i].TraceID.String(),
+				SpanID:     s.Links[i].SpanID.String(),
+				TraceState: s.Links[i].TraceState,
+				Attributes: attrsToMap(s.Links[i].Attributes),
+			}
+		}
 	}
 	return out
 }

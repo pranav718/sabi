@@ -143,11 +143,26 @@ func (s StatusCode) String() string {
 	}
 }
 
+type SpanEvent struct {
+	Name       string
+	Timestamp  int64
+	Attributes []Attribute
+}
+
+type SpanLink struct {
+	TraceID    TraceID
+	SpanID     SpanID
+	TraceState string
+	Attributes []Attribute
+}
+
 type Span struct {
 	ServiceName  string
 	Name         string
 	StatusMsg    string
 	Attributes   []Attribute
+	Events       []SpanEvent
+	Links        []SpanLink
 	StartTime    int64
 	EndTime      int64
 	TraceID      TraceID
