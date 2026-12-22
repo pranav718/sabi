@@ -3,12 +3,14 @@ package api
 import (
 	"context"
 	"net/http"
+	"strings"
 
 	"github.com/pranav718/sabi/internal/index"
 	"github.com/pranav718/sabi/internal/ingest"
 	"github.com/pranav718/sabi/internal/model"
 	"github.com/pranav718/sabi/internal/pubsub"
 	"github.com/pranav718/sabi/internal/storage"
+	"github.com/pranav718/sabi/internal/ui"
 )
 
 type Server struct {
@@ -29,6 +31,19 @@ func New(engine *storage.Engine, capacity int) *Server {
 	s.mux.HandleFunc("GET /api/topology", s.topology)
 	s.mux.HandleFunc("GET /api/services", s.services)
 	s.mux.Handle("GET /ws/tail", s.tail)
+	uiHandler := ui.Handler()
+	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/") {
+			fail(w, http.StatusNotFound, "unknown api endpoint")
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		uiHandler.ServeHTTP(w, r)
+	})
 	return s
 }
 
