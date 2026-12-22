@@ -523,37 +523,3 @@ func (cr *ColdSegmentReader) readSpanGranuleInto(ctx context.Context, meta *Segm
 	}
 	return decodeSpanGranuleInto(read, meta, cr.spanColBlockName(meta, "", g), dst)
 }
-
-func (cr *ColdSegmentReader) ReadLogs(ctx context.Context) ([]model.LogRecord, error) {
-	if cr.manifestSeg.LogCount == 0 {
-		return nil, nil
-	}
-	meta, err := cr.loadMeta(ctx)
-	if err != nil {
-		return nil, err
-	}
-	scratch := encoding.GetScratchBuf(0)
-	defer encoding.PutScratchBuf(scratch)
-	read, err := cr.columnReader(ctx, meta, scratch, "", colLogTS, colLogObsTS, colLogTraceID, colLogSpanID, colLogService, colLogSevText, colLogBody, colLogSeverity, colLogAttrs)
-	if err != nil {
-		return nil, err
-	}
-	return decodeLogRecords(read, int(meta.LogCount))
-}
-
-func (cr *ColdSegmentReader) ReadMetrics(ctx context.Context) ([]model.MetricPoint, error) {
-	if cr.manifestSeg.MetricCount == 0 {
-		return nil, nil
-	}
-	meta, err := cr.loadMeta(ctx)
-	if err != nil {
-		return nil, err
-	}
-	scratch := encoding.GetScratchBuf(0)
-	defer encoding.PutScratchBuf(scratch)
-	read, err := cr.columnReader(ctx, meta, scratch, "", colMetricTS, colMetricVal, colMetricName, colMetricService, colMetricType, colMetricAttrs)
-	if err != nil {
-		return nil, err
-	}
-	return decodeMetricPoints(read, int(meta.MetricCount))
-}

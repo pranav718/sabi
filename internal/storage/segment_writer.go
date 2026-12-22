@@ -26,9 +26,11 @@ const (
 	segmentFooterMagic = "SABIFTR\x01"
 	segmentTrailerSize = 16
 
-	maxFooterSize   = 4 << 20
-	attrChunkSize   = 256 << 10
-	SpanGranuleRows = 4096
+	maxFooterSize     = 4 << 20
+	attrChunkSize     = 256 << 10
+	SpanGranuleRows   = 4096
+	LogGranuleRows    = 4096
+	MetricGranuleRows = 4096
 
 	colSpanStartTS    = "span.start_ts"
 	colSpanDuration   = "span.duration"
@@ -76,18 +78,22 @@ type BlockRange struct {
 }
 
 type SegmentMeta struct {
-	ID              uint64                `json:"id"`
-	MinLSN          uint64                `json:"min_lsn"`
-	MaxLSN          uint64                `json:"max_lsn"`
-	MinTime         int64                 `json:"min_time"`
-	MaxTime         int64                 `json:"max_time"`
-	SpanCount       uint32                `json:"span_count"`
-	SpanGranules    uint32                `json:"span_granules,omitempty"`
-	SpanGranuleRows uint32                `json:"span_granule_rows,omitempty"`
-	LogCount        uint32                `json:"log_count"`
-	MetricCount     uint32                `json:"metric_count"`
-	Sorted          bool                  `json:"sorted,omitempty"`
-	Blocks          map[string]BlockRange `json:"blocks"`
+	ID                uint64                `json:"id"`
+	MinLSN            uint64                `json:"min_lsn"`
+	MaxLSN            uint64                `json:"max_lsn"`
+	MinTime           int64                 `json:"min_time"`
+	MaxTime           int64                 `json:"max_time"`
+	SpanCount         uint32                `json:"span_count"`
+	SpanGranules      uint32                `json:"span_granules,omitempty"`
+	SpanGranuleRows   uint32                `json:"span_granule_rows,omitempty"`
+	LogCount          uint32                `json:"log_count"`
+	LogGranules       uint32                `json:"log_granules,omitempty"`
+	LogGranuleRows    uint32                `json:"log_granule_rows,omitempty"`
+	MetricCount       uint32                `json:"metric_count"`
+	MetricGranules    uint32                `json:"metric_granules,omitempty"`
+	MetricGranuleRows uint32                `json:"metric_granule_rows,omitempty"`
+	Sorted            bool                  `json:"sorted,omitempty"`
+	Blocks            map[string]BlockRange `json:"blocks"`
 }
 
 func granuleBlockName(col string, granule int) string {

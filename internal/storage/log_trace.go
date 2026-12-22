@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/pranav718/sabi/internal/encoding"
+	"github.com/pranav718/sabi/internal/index"
 	"github.com/pranav718/sabi/internal/model"
 )
 
@@ -46,25 +47,8 @@ func (sr *SegmentReader) FindLogsByTraceID(traceID model.TraceID) ([]model.LogRe
 		return nil, nil
 	}
 
-	n := int(sr.meta.LogCount)
-	scratch := encoding.GetScratchBuf(4096)
-	defer encoding.PutScratchBuf(scratch)
-
-	traceIDs, err := sr.readBlockInto(colLogTraceID, *scratch)
-	if err != nil {
-		return nil, err
-	}
-	*scratch = traceIDs
-	rows, err := matchLogTraceRows(n, traceIDs, traceID)
-	if err != nil || len(rows) == 0 {
-		return nil, err
-	}
-
-	read, err := sr.columnReader(context.Background(), &sr.meta, scratch, "")
-	if err != nil {
-		return nil, err
-	}
-	return readMatchedLogRows(read, n, rows, &traceID)
+	logs, _, err := traceLogs(context.Background(), logReader(&sr.meta, sr.columnReader, 1), idx, traceID, -1)
+	return logs, err
 }
 
 func (cr *ColdSegmentReader) FindLogsByTraceID(ctx context.Context, traceID model.TraceID) ([]model.LogRecord, error) {
@@ -86,28 +70,47 @@ func (cr *ColdSegmentReader) FindLogsByTraceID(ctx context.Context, traceID mode
 	if err != nil {
 		return nil, err
 	}
-	n := int(meta.LogCount)
-	if n == 0 {
-		return nil, nil
-	}
+	logs, _, err := traceLogs(ctx, logReader(meta, cr.columnReader, maxColdReadWorkers), idx, traceID, -1)
+	return logs, err
+}
 
-	scratch := encoding.GetScratchBuf(4096)
-	defer encoding.PutScratchBuf(scratch)
-
-	traceIDs, err := cr.readBlock(ctx, meta, colLogTraceID, scratch)
+// Count matches from trace IDs alone. Fetch value columns only for the
+// requested rows, in segment order even when cold reads complete out of order.
+func traceLogs(ctx context.Context, r granuleReader[model.LogRecord], idx *index.SegmentIndex, id model.TraceID, limit int) ([]model.LogRecord, int, error) {
+	matches := make([][]uint32, r.count)
+	err := parallelDo(ctx, r.workers, r.count, func(ctx context.Context, g int) error {
+		if idx != nil && idx.GranuleRows == r.meta.LogGranuleRows && !idx.MayContainTraceIDInGranule(g, id) {
+			return nil
+		}
+		scratch := encoding.GetScratchBuf(4096)
+		defer encoding.PutScratchBuf(scratch)
+		read, err := r.open(ctx, r.meta, scratch, r.suffix(g), colLogTraceID)
+		if err != nil {
+			return err
+		}
+		ids, err := read(colLogTraceID)
+		if err != nil {
+			return err
+		}
+		matches[g], err = matchLogTraceRows(r.size(g), ids, id)
+		return err
+	})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	rows, err := matchLogTraceRows(n, traceIDs, traceID)
-	if err != nil || len(rows) == 0 {
-		return nil, err
+	matched := 0
+	var rows []uint32
+	for g, local := range matches {
+		matched += len(local)
+		for _, row := range local {
+			if limit >= 0 && len(rows) >= limit {
+				break
+			}
+			rows = append(rows, uint32(g*r.rows)+row)
+		}
 	}
-
-	read, err := cr.columnReader(ctx, meta, scratch, "", logTraceValueCols...)
-	if err != nil {
-		return nil, err
-	}
-	return readMatchedLogRows(read, n, rows, &traceID)
+	out, err := readLogRows(ctx, r, rows, &id)
+	return out, matched, err
 }
 
 func (e *Engine) FindTraceLogs(traceID model.TraceID) ([]model.LogRecord, error) {
