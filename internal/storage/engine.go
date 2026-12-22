@@ -688,15 +688,19 @@ func (e *Engine) FindTraceContext(ctx context.Context, traceID model.TraceID) ([
 	}
 	defer releaseSegments(segs)
 
-	var out []model.Span
-	for _, cr := range coldSegs {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		matched, err := cr.FindSpansByTraceID(ctx, traceID)
+	coldBatches := make([][]model.Span, len(coldSegs))
+	if err := parallelDo(ctx, maxColdReadWorkers, len(coldSegs), func(gctx context.Context, i int) error {
+		matched, err := coldSegs[i].FindSpansByTraceID(gctx, traceID)
 		if err != nil {
-			return nil, err
+			return err
 		}
+		coldBatches[i] = matched
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	var out []model.Span
+	for _, matched := range coldBatches {
 		out = append(out, matched...)
 	}
 	for _, sr := range segs {
@@ -751,14 +755,18 @@ func (e *Engine) QuerySpansContext(ctx context.Context, minTime, maxTime int64, 
 		}
 		out = append(out, batch...)
 	}
-	for _, cr := range coldSegs {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		matched, err := cr.QuerySpans(ctx, minTime, maxTime, expr)
+	coldBatches := make([][]model.Span, len(coldSegs))
+	if err := parallelDo(ctx, maxColdReadWorkers, len(coldSegs), func(gctx context.Context, i int) error {
+		matched, err := coldSegs[i].QuerySpans(gctx, minTime, maxTime, expr)
 		if err != nil {
-			return nil, err
+			return err
 		}
+		coldBatches[i] = matched
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	for _, matched := range coldBatches {
 		addBatch(matched)
 	}
 	for _, sr := range segs {

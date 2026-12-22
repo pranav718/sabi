@@ -233,37 +233,51 @@ func (cr *ColdSegmentReader) FindSpansByTraceID(ctx context.Context, traceID mod
 	}
 
 	numGranules, _ := cr.spanGranuleInfo(meta)
-	var out []model.Span
-	var localRows []uint32
-	scratch := encoding.GetScratchBuf(0)
-	defer encoding.PutScratchBuf(scratch)
-
-	for g := 0; g < numGranules; g++ {
-		if idx != nil && !idx.MayContainTraceIDInGranule(g, traceID) {
-			continue
+	var candidates []int
+	for g := range numGranules {
+		if idx == nil || idx.MayContainTraceIDInGranule(g, traceID) {
+			candidates = append(candidates, g)
 		}
+	}
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	results := make([][]model.Span, len(candidates))
+	err = parallelDo(ctx, maxColdReadWorkers, len(candidates), func(gctx context.Context, k int) error {
+		g := candidates[k]
 		gRows := cr.spanGranuleRowCount(meta, g)
-		traceIDs, err := cr.readBlock(ctx, meta, cr.spanColBlockName(meta, colSpanTraceID, g), scratch)
+		scratch := encoding.GetScratchBuf(0)
+		defer encoding.PutScratchBuf(scratch)
+
+		traceIDs, err := cr.readBlock(gctx, meta, cr.spanColBlockName(meta, colSpanTraceID, g), scratch)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if len(traceIDs) != gRows*16 {
-			return nil, fmt.Errorf("%w: bad cold span trace ids", ErrCorruptSegment)
+			return fmt.Errorf("%w: bad cold span trace ids", ErrCorruptSegment)
 		}
-		localRows = localRows[:0]
-		for i := 0; i < gRows; i++ {
+		var localRows []uint32
+		for i := range gRows {
 			off := i * 16
 			if *(*[16]byte)(traceIDs[off : off+16]) == traceID {
 				localRows = append(localRows, uint32(i))
 			}
 		}
 		if len(localRows) == 0 {
-			continue
+			return nil
 		}
-		matched, err := cr.readSpanGranuleRows(ctx, meta, g, localRows, &traceID, scratch)
+		matched, err := cr.readSpanGranuleRows(gctx, meta, g, localRows, &traceID, scratch)
 		if err != nil {
-			return nil, err
+			return err
 		}
+		results[k] = matched
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	var out []model.Span
+	for _, matched := range results {
 		out = append(out, matched...)
 	}
 	return out, nil
@@ -335,24 +349,36 @@ func (cr *ColdSegmentReader) ReadSpansByRows(ctx context.Context, rows []uint32)
 	}
 
 	_, granuleRows := cr.spanGranuleInfo(meta)
-	out := make([]model.Span, 0, len(rows))
-	var localRows []uint32
-	scratch := encoding.GetScratchBuf(0)
-	defer encoding.PutScratchBuf(scratch)
-
-	i := 0
-	for i < len(rows) {
+	type rowGranuleTask struct {
+		g    int
+		rows []uint32
+	}
+	var tasks []rowGranuleTask
+	for i := 0; i < len(rows); {
 		g := int(rows[i]) / granuleRows
 		base := uint32(g * granuleRows)
-		localRows = localRows[:0]
+		var localRows []uint32
 		for i < len(rows) && int(rows[i])/granuleRows == g {
 			localRows = append(localRows, rows[i]-base)
 			i++
 		}
-		matched, err := cr.readSpanGranuleRows(ctx, meta, g, localRows, nil, scratch)
+		tasks = append(tasks, rowGranuleTask{g: g, rows: localRows})
+	}
+	results := make([][]model.Span, len(tasks))
+	if err := parallelDo(ctx, maxColdReadWorkers, len(tasks), func(gctx context.Context, k int) error {
+		scratch := encoding.GetScratchBuf(0)
+		defer encoding.PutScratchBuf(scratch)
+		matched, err := cr.readSpanGranuleRows(gctx, meta, tasks[k].g, tasks[k].rows, nil, scratch)
 		if err != nil {
-			return nil, err
+			return err
 		}
+		results[k] = matched
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	out := make([]model.Span, 0, len(rows))
+	for _, matched := range results {
 		out = append(out, matched...)
 	}
 	return out, nil
@@ -395,17 +421,20 @@ func (cr *ColdSegmentReader) columnReader(ctx context.Context, meta *SegmentMeta
 			ranges = append(ranges, batch{offset: br.Offset, end: end})
 		}
 	}
-	for i := range ranges {
+	if err := parallelDo(ctx, maxColdReadWorkers, len(ranges), func(gctx context.Context, i int) error {
 		r := &ranges[i]
 		size := r.end - r.offset
-		data, err := cr.store.GetRange(ctx, cr.manifestSeg.ObjectKey, int64(r.offset), int64(size))
+		data, err := cr.store.GetRange(gctx, cr.manifestSeg.ObjectKey, int64(r.offset), int64(size))
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if uint64(len(data)) != size {
-			return nil, fmt.Errorf("%w: short cold column range", ErrCorruptSegment)
+			return fmt.Errorf("%w: short cold column range", ErrCorruptSegment)
 		}
 		r.data = data
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	return func(col string) ([]byte, error) {
 		if err := ctx.Err(); err != nil {
@@ -564,90 +593,96 @@ func (cr *ColdSegmentReader) ReadSpans(ctx context.Context) ([]model.Span, error
 	if err != nil {
 		return nil, err
 	}
-	numGranules, _ := cr.spanGranuleInfo(meta)
-	out := make([]model.Span, 0, meta.SpanCount)
-	scratch := encoding.GetScratchBuf(0)
-	defer encoding.PutScratchBuf(scratch)
-
-	for g := 0; g < numGranules; g++ {
+	numGranules, granuleRows := cr.spanGranuleInfo(meta)
+	out := make([]model.Span, meta.SpanCount)
+	if err := parallelDo(ctx, maxColdReadWorkers, numGranules, func(gctx context.Context, g int) error {
 		n := cr.spanGranuleRowCount(meta, g)
 		if n == 0 {
-			continue
+			return nil
 		}
-		read, err := cr.spanBlocks(ctx, meta, g, false, scratch)
-		if err != nil {
-			return nil, err
-		}
-		rawStart, err := read(colSpanStartTS)
-		if err != nil {
-			return nil, err
-		}
-		starts, err := encoding.DecodeTimestamps(rawStart)
-		if err != nil || len(starts) != n {
-			return nil, fmt.Errorf("%w: bad cold span start timestamps", ErrCorruptSegment)
-		}
-
-		rawDur, err := read(colSpanDuration)
-		if err != nil {
-			return nil, err
-		}
-		durs, err := encoding.DecodeTimestamps(rawDur)
-		if err != nil || len(durs) != n {
-			return nil, fmt.Errorf("%w: bad cold span durations", ErrCorruptSegment)
-		}
-
-		rawSvc, err := read(colSpanService)
-		if err != nil {
-			return nil, err
-		}
-		services, err := encoding.DecodeDict(rawSvc)
-		if err != nil || len(services) != n {
-			return nil, fmt.Errorf("%w: bad cold span services", ErrCorruptSegment)
-		}
-
-		rawName, err := read(colSpanName)
-		if err != nil {
-			return nil, err
-		}
-		names, err := encoding.DecodeDict(rawName)
-		if err != nil || len(names) != n {
-			return nil, fmt.Errorf("%w: bad cold span names", ErrCorruptSegment)
-		}
-
-		rawMsg, err := read(colSpanStatusMsg)
-		if err != nil {
-			return nil, err
-		}
-		msgs, err := encoding.DecodeDict(rawMsg)
-		if err != nil || len(msgs) != n {
-			return nil, fmt.Errorf("%w: bad cold span status msgs", ErrCorruptSegment)
-		}
-
-		rawAttrs, err := read(colSpanAttrs)
-		if err != nil {
-			return nil, err
-		}
-		attrs, err := decodeAttrColumn(rawAttrs, n)
-		if err != nil {
-			return nil, err
-		}
-
-		base := len(out)
-		out = out[:base+n]
-		if err := readSpanIDsAndStatus(read, out[base:]); err != nil {
-			return nil, err
-		}
-		for i := 0; i < n; i++ {
-			s := &out[base+i]
-			s.StartTime = starts[i]
-			s.EndTime = int64(uint64(starts[i]) + uint64(durs[i]))
-			s.ServiceName = services[i]
-			s.Name = names[i]
-			s.StatusMsg = msgs[i]
-			s.Attributes = attrs[i]
-		}
+		base := g * granuleRows
+		scratch := encoding.GetScratchBuf(0)
+		defer encoding.PutScratchBuf(scratch)
+		return cr.readSpanGranuleInto(gctx, meta, g, out[base:base+n], scratch)
+	}); err != nil {
+		return nil, err
 	}
 	return out, nil
+}
+
+func (cr *ColdSegmentReader) readSpanGranuleInto(ctx context.Context, meta *SegmentMeta, g int, dst []model.Span, scratch *[]byte) error {
+	n := len(dst)
+	read, err := cr.spanBlocks(ctx, meta, g, false, scratch)
+	if err != nil {
+		return err
+	}
+	rawStart, err := read(colSpanStartTS)
+	if err != nil {
+		return err
+	}
+	starts, err := encoding.DecodeTimestamps(rawStart)
+	if err != nil || len(starts) != n {
+		return fmt.Errorf("%w: bad cold span start timestamps", ErrCorruptSegment)
+	}
+
+	rawDur, err := read(colSpanDuration)
+	if err != nil {
+		return err
+	}
+	durs, err := encoding.DecodeTimestamps(rawDur)
+	if err != nil || len(durs) != n {
+		return fmt.Errorf("%w: bad cold span durations", ErrCorruptSegment)
+	}
+
+	rawSvc, err := read(colSpanService)
+	if err != nil {
+		return err
+	}
+	services, err := encoding.DecodeDict(rawSvc)
+	if err != nil || len(services) != n {
+		return fmt.Errorf("%w: bad cold span services", ErrCorruptSegment)
+	}
+
+	rawName, err := read(colSpanName)
+	if err != nil {
+		return err
+	}
+	names, err := encoding.DecodeDict(rawName)
+	if err != nil || len(names) != n {
+		return fmt.Errorf("%w: bad cold span names", ErrCorruptSegment)
+	}
+
+	rawMsg, err := read(colSpanStatusMsg)
+	if err != nil {
+		return err
+	}
+	msgs, err := encoding.DecodeDict(rawMsg)
+	if err != nil || len(msgs) != n {
+		return fmt.Errorf("%w: bad cold span status msgs", ErrCorruptSegment)
+	}
+
+	rawAttrs, err := read(colSpanAttrs)
+	if err != nil {
+		return err
+	}
+	attrs, err := decodeAttrColumn(rawAttrs, n)
+	if err != nil {
+		return err
+	}
+
+	if err := readSpanIDsAndStatus(read, dst); err != nil {
+		return err
+	}
+	for i := range dst {
+		s := &dst[i]
+		s.StartTime = starts[i]
+		s.EndTime = int64(uint64(starts[i]) + uint64(durs[i]))
+		s.ServiceName = services[i]
+		s.Name = names[i]
+		s.StatusMsg = msgs[i]
+		s.Attributes = attrs[i]
+	}
+	return nil
 }
 
 func readSpanIDsAndStatus(read func(string) ([]byte, error), out []model.Span) error {
