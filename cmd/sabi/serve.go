@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/pranav718/sabi/internal/alerts"
 	"github.com/pranav718/sabi/internal/api"
 	"github.com/pranav718/sabi/internal/ingest"
 	"github.com/pranav718/sabi/internal/objstore"
@@ -47,6 +48,7 @@ type serveOptions struct {
 	s3Endpoint                           string
 	s3Prefix                             string
 	s3PathStyle                          bool
+	alertsConfig                         string
 }
 
 func newServeCmd() *cobra.Command {
@@ -86,6 +88,7 @@ func newServeCmd() *cobra.Command {
 	f.StringVar(&opts.s3Endpoint, "s3-endpoint", "", "Custom S3-compatible endpoint URL")
 	f.StringVar(&opts.s3Prefix, "s3-prefix", "", "Key prefix within the S3 bucket")
 	f.BoolVar(&opts.s3PathStyle, "s3-path-style", false, "Use path-style S3 URLs")
+	f.StringVar(&opts.alertsConfig, "alerts-config", "", "Path to JSON alert rules configuration file")
 	return cmd
 }
 
@@ -400,6 +403,13 @@ func serve(ctx context.Context, opts serveOptions, out io.Writer) (err error) {
 	if err != nil {
 		return err
 	}
+	var alertRules []alerts.Rule
+	if opts.alertsConfig != "" {
+		alertRules, err = alerts.LoadConfig(opts.alertsConfig)
+		if err != nil {
+			return err
+		}
+	}
 	var listeners [3]net.Listener
 	for i, addr := range []string{opts.apiAddr, opts.grpcAddr, opts.httpAddr} {
 		if addr == "" {
@@ -430,6 +440,12 @@ func serve(ctx context.Context, opts serveOptions, out io.Writer) (err error) {
 	defer func() { err = errors.Join(err, engine.Close()) }()
 
 	handler := api.New(engine, opts.tailCapacity)
+	stopAlerts := func() {}
+	if len(alertRules) > 0 {
+		mgr := alerts.NewManager(engine, alertRules)
+		handler.SetAlertStatuses(mgr.Statuses)
+		stopAlerts = mgr.Start(ctx)
+	}
 	apiHTTP := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
 	otlpHTTP := &http.Server{Handler: ingest.NewHTTPServer(handler, 0).Handler(), ReadHeaderTimeout: 10 * time.Second}
 	grpcServer := ingest.NewGRPCServer(handler)
@@ -442,6 +458,7 @@ func serve(ctx context.Context, opts serveOptions, out io.Writer) (err error) {
 	case <-ctx.Done():
 	case err = <-failures:
 	}
+	stopAlerts()
 	handler.Close()
 	return errors.Join(err, shutdown(grpcServer, apiHTTP, otlpHTTP))
 }

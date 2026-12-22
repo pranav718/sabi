@@ -4,7 +4,9 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"sync"
 
+	"github.com/pranav718/sabi/internal/alerts"
 	"github.com/pranav718/sabi/internal/index"
 	"github.com/pranav718/sabi/internal/ingest"
 	"github.com/pranav718/sabi/internal/model"
@@ -15,9 +17,11 @@ import (
 
 type Server struct {
 	ingest.Sink
-	engine *storage.Engine
-	tail   *pubsub.Hub
-	mux    *http.ServeMux
+	engine    *storage.Engine
+	tail      *pubsub.Hub
+	mux       *http.ServeMux
+	alertsMu  sync.RWMutex
+	alertsFn  func() []alerts.RuleStatus
 }
 
 func New(engine *storage.Engine, capacity int) *Server {
@@ -30,6 +34,7 @@ func New(engine *storage.Engine, capacity int) *Server {
 	s.mux.HandleFunc("GET /api/diff", s.diff)
 	s.mux.HandleFunc("GET /api/topology", s.topology)
 	s.mux.HandleFunc("GET /api/services", s.services)
+	s.mux.HandleFunc("GET /api/alerts", s.alerts)
 	s.mux.Handle("GET /ws/tail", s.tail)
 	uiHandler := ui.Handler()
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -50,6 +55,12 @@ func New(engine *storage.Engine, capacity int) *Server {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) SetAlertStatuses(fn func() []alerts.RuleStatus) {
+	s.alertsMu.Lock()
+	s.alertsFn = fn
+	s.alertsMu.Unlock()
 }
 
 func (s *Server) Close() { s.tail.Close() }

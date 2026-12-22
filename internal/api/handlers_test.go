@@ -17,6 +17,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+	"github.com/pranav718/sabi/internal/alerts"
 	"github.com/pranav718/sabi/internal/model"
 	"github.com/pranav718/sabi/internal/storage"
 	"github.com/pranav718/sabi/internal/topology"
@@ -540,5 +541,52 @@ func TestEmbeddedUIRouting(t *testing.T) {
 	s.ServeHTTP(postUI, httptest.NewRequest(http.MethodPost, "/", nil))
 	if postUI.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("POST /: %d", postUI.Code)
+	}
+}
+
+func TestAlertsHandler(t *testing.T) {
+	s := fixture(t)
+	var empty struct {
+		Rules []alerts.RuleStatus `json:"rules"`
+	}
+	get(t, s, "/api/alerts", 200, &empty)
+	if len(empty.Rules) != 0 {
+		t.Fatalf("expected empty rules, got %+v", empty.Rules)
+	}
+
+	rules, err := alerts.ParseConfig([]byte(`{"rules":[{"name":"err","query":"status=error","condition":"gt","threshold":0}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := alerts.NewManager(s.engine, rules)
+	mgr.EvaluateOnce(t.Context(), time.Unix(1, 0))
+	s.SetAlertStatuses(mgr.Statuses)
+
+	var active struct {
+		Rules []alerts.RuleStatus `json:"rules"`
+	}
+	get(t, s, "/api/alerts", 200, &active)
+	if len(active.Rules) != 1 || active.Rules[0].State != alerts.StateFiring {
+		t.Fatalf("unexpected active alert rules: %+v", active.Rules)
+	}
+
+	// Non-finite aggregate metrics in alert rules must still JSON-encode cleanly over HTTP 200.
+	if err := s.WriteSpans(t.Context(), []model.Span{{
+		TraceID: model.TraceID{9}, SpanID: model.SpanID{9},
+		ServiceName: "infsvc", Name: "op", StartTime: 100, EndTime: 200,
+		Attributes: []model.Attribute{model.FloatAttr("score", math.Inf(1))},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	infRules, err := alerts.ParseConfig([]byte(`{"rules":[{"name":"inf","query":"service=infsvc | max(score) by service","condition":"gt","threshold":1}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	infMgr := alerts.NewManager(s.engine, infRules)
+	infMgr.EvaluateOnce(t.Context(), time.Unix(1, 0))
+	s.SetAlertStatuses(infMgr.Statuses)
+	get(t, s, "/api/alerts", 200, &active)
+	if len(active.Rules) != 1 || active.Rules[0].LastValue != "+Inf" {
+		t.Fatalf("unexpected non-finite alert JSON: %+v", active.Rules)
 	}
 }
