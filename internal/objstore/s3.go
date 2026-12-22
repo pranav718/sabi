@@ -10,6 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -19,8 +22,11 @@ import (
 )
 
 const (
-	emptySHA256    = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-	unsignedSHA256 = "UNSIGNED-PAYLOAD"
+	emptySHA256       = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	unsignedSHA256    = "UNSIGNED-PAYLOAD"
+	defaultMaxRetries = 3
+	defaultRetryDelay = 100 * time.Millisecond
+	maxRetryDelay     = 5 * time.Second
 )
 
 type S3Config struct {
@@ -32,6 +38,8 @@ type S3Config struct {
 	SecretKey  string
 	PathStyle  bool
 	HTTPClient *http.Client
+	MaxRetries int
+	RetryDelay time.Duration
 	Now        func() time.Time
 }
 
@@ -44,7 +52,55 @@ type S3Store struct {
 	secretKey  string
 	pathStyle  bool
 	httpClient *http.Client
+	maxRetries int
+	retryDelay time.Duration
 	now        func() time.Time
+}
+
+type S3Error struct {
+	StatusCode int
+	Code       string
+	Message    string
+	RequestID  string
+	Raw        string
+}
+
+func (e *S3Error) Error() string {
+	if e.Code != "" {
+		if e.Message != "" {
+			return fmt.Sprintf("objstore: s3 status %d (%s): %s", e.StatusCode, e.Code, e.Message)
+		}
+		return fmt.Sprintf("objstore: s3 status %d (%s)", e.StatusCode, e.Code)
+	}
+	if e.Raw != "" {
+		return fmt.Sprintf("objstore: s3 status %d: %s", e.StatusCode, e.Raw)
+	}
+	return fmt.Sprintf("objstore: s3 status %d", e.StatusCode)
+}
+
+func (e *S3Error) Unwrap() error {
+	if e.StatusCode == http.StatusNotFound || e.Code == "NoSuchKey" || e.Code == "NoSuchBucket" {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func defaultS3HTTPClient() *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			DialContext: (&net.Dialer{
+				Timeout:   10 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          128,
+			MaxIdleConnsPerHost:   32,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		},
+	}
 }
 
 func NewS3Store(cfg S3Config) (*S3Store, error) {
@@ -64,7 +120,17 @@ func NewS3Store(cfg S3Config) (*S3Store, error) {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 60 * time.Second}
+		client = defaultS3HTTPClient()
+	}
+	maxRetries := cfg.MaxRetries
+	if maxRetries == 0 {
+		maxRetries = defaultMaxRetries
+	} else if maxRetries < 0 {
+		maxRetries = 0
+	}
+	retryDelay := cfg.RetryDelay
+	if retryDelay <= 0 {
+		retryDelay = defaultRetryDelay
 	}
 	nowFn := cfg.Now
 	if nowFn == nil {
@@ -80,6 +146,8 @@ func NewS3Store(cfg S3Config) (*S3Store, error) {
 		secretKey:  cfg.SecretKey,
 		pathStyle:  cfg.PathStyle,
 		httpClient: client,
+		maxRetries: maxRetries,
+		retryDelay: retryDelay,
 		now:        nowFn,
 	}, nil
 }
@@ -123,52 +191,84 @@ func (s *S3Store) Put(ctx context.Context, key string, r io.Reader, size int64) 
 	if err != nil {
 		return err
 	}
-	var payloadHash string
-	var body io.Reader = r
-	var contentLen int64 = size
 
-	if rs, ok := r.(io.ReadSeeker); ok && size >= 0 {
+	var payloadHash string
+	var contentLen int64
+	var makeBody func() (io.Reader, error)
+	canRetry := true
+
+	if rs, ok := r.(io.ReadSeeker); ok {
+		startOff, err := rs.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return err
+		}
 		h := sha256.New()
 		n, err := io.Copy(h, rs)
 		if err != nil {
 			return err
 		}
-		if _, err := rs.Seek(0, io.SeekStart); err != nil {
+		if size >= 0 && n != size {
+			return fmt.Errorf("objstore: read %d bytes, expected %d", n, size)
+		}
+		if _, err := rs.Seek(startOff, io.SeekStart); err != nil {
 			return err
 		}
 		payloadHash = hex.EncodeToString(h.Sum(nil))
 		contentLen = n
+		makeBody = func() (io.Reader, error) {
+			if _, err := rs.Seek(startOff, io.SeekStart); err != nil {
+				return nil, err
+			}
+			// Prevent httpClient.Do from closing caller-owned closers (e.g. *os.File) between retries.
+			return io.NopCloser(rs), nil
+		}
+	} else if size >= 0 {
+		// Stream known-size non-seekers without buffering; a consumed stream cannot retry.
+		payloadHash = unsignedSHA256
+		contentLen = size
+		canRetry = false
+		makeBody = func() (io.Reader, error) {
+			return io.LimitReader(r, size), nil
+		}
 	} else {
 		data, err := io.ReadAll(r)
 		if err != nil {
 			return err
 		}
-		if size >= 0 && int64(len(data)) != size {
-			return fmt.Errorf("objstore: read %d bytes, expected %d", len(data), size)
-		}
 		sum := sha256.Sum256(data)
 		payloadHash = hex.EncodeToString(sum[:])
-		body = bytes.NewReader(data)
 		contentLen = int64(len(data))
+		makeBody = func() (io.Reader, error) {
+			return bytes.NewReader(data), nil
+		}
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, s.objectURL(fk, nil), body)
+	maxRetries := s.maxRetries
+	if !canRetry {
+		maxRetries = 0
+	}
+	targetURL := s.objectURL(fk, nil)
+	resp, err := s.doWithRetry(ctx, maxRetries, func() (*http.Request, error) {
+		body, err := makeBody()
+		if err != nil {
+			return nil, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, targetURL, body)
+		if err != nil {
+			return nil, err
+		}
+		req.ContentLength = contentLen
+		req.Header.Set("Content-Type", "application/octet-stream")
+		s.signRequest(req, payloadHash)
+		return req, nil
+	})
 	if err != nil {
 		return err
 	}
-	req.ContentLength = contentLen
-	req.Header.Set("Content-Type", "application/octet-stream")
-	s.signRequest(req, payloadHash)
-
-	resp, err := s.httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return s3StatusError(resp)
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
 	return nil
 }
 
@@ -177,29 +277,31 @@ func (s *S3Store) Get(ctx context.Context, key string) (io.ReadCloser, error) {
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.objectURL(fk, nil), nil)
-	if err != nil {
-		return nil, err
-	}
-	s.signRequest(req, emptySHA256)
-
-	resp, err := s.httpClient.Do(req)
+	targetURL := s.objectURL(fk, nil)
+	resp, err := s.doWithRetry(ctx, s.maxRetries, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		s.signRequest(req, emptySHA256)
+		return req, nil
+	})
 	if err != nil {
 		return nil, err
 	}
 	if resp.StatusCode == http.StatusNotFound {
-		resp.Body.Close()
+		drainAndClose(resp.Body)
 		return nil, ErrNotFound
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		defer resp.Body.Close()
+		defer drainAndClose(resp.Body)
 		return nil, s3StatusError(resp)
 	}
 	return resp.Body, nil
 }
 
 func (s *S3Store) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
-	if offset < 0 || length < 0 {
+	if offset < 0 || length < 0 || (length > 0 && offset > math.MaxInt64-(length-1)) {
 		return nil, fmt.Errorf("objstore: invalid range offset=%d length=%d", offset, length)
 	}
 	if length == 0 {
@@ -209,40 +311,53 @@ func (s *S3Store) GetRange(ctx context.Context, key string, offset, length int64
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.objectURL(fk, nil), nil)
+	targetURL := s.objectURL(fk, nil)
+	rangeHeader := fmt.Sprintf("bytes=%d-%d", offset, offset+length-1)
+	resp, err := s.doWithRetry(ctx, s.maxRetries, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Range", rangeHeader)
+		s.signRequest(req, emptySHA256)
+		return req, nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	end := offset + length - 1
-	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, end))
-	s.signRequest(req, emptySHA256)
+	defer drainAndClose(resp.Body)
 
-	resp, err := s.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound {
+	switch resp.StatusCode {
+	case http.StatusNotFound:
 		return nil, ErrNotFound
-	}
-	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
+	case http.StatusRequestedRangeNotSatisfiable:
+		return nil, nil
+	case http.StatusPartialContent:
+		limit := length
+		if limit < math.MaxInt64 {
+			limit++
+		}
+		data, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(data)) > length {
+			return nil, fmt.Errorf("objstore: s3 range response exceeded %d bytes", length)
+		}
+		return data, nil
+	case http.StatusOK:
+		if offset > 0 {
+			if _, err := io.CopyN(io.Discard, resp.Body, offset); err != nil {
+				if errors.Is(err, io.EOF) {
+					return nil, nil
+				}
+				return nil, err
+			}
+		}
+		return io.ReadAll(io.LimitReader(resp.Body, length))
+	default:
 		return nil, s3StatusError(resp)
 	}
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode == http.StatusOK {
-		if offset >= int64(len(data)) {
-			return nil, nil
-		}
-		sliceEnd := offset + length
-		if sliceEnd > int64(len(data)) {
-			sliceEnd = int64(len(data))
-		}
-		return data[offset:sliceEnd], nil
-	}
-	return data, nil
 }
 
 func (s *S3Store) Delete(ctx context.Context, key string) error {
@@ -250,24 +365,25 @@ func (s *S3Store) Delete(ctx context.Context, key string) error {
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, s.objectURL(fk, nil), nil)
+	targetURL := s.objectURL(fk, nil)
+	resp, err := s.doWithRetry(ctx, s.maxRetries, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodDelete, targetURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		s.signRequest(req, emptySHA256)
+		return req, nil
+	})
 	if err != nil {
 		return err
 	}
-	s.signRequest(req, emptySHA256)
-
-	resp, err := s.httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode == http.StatusNotFound {
 		return nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return s3StatusError(resp)
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
 	return nil
 }
 
@@ -280,17 +396,19 @@ func (s *S3Store) Stat(ctx context.Context, key string) (ObjectInfo, error) {
 	if err != nil {
 		return ObjectInfo{}, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, s.objectURL(fk, nil), nil)
+	targetURL := s.objectURL(fk, nil)
+	resp, err := s.doWithRetry(ctx, s.maxRetries, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodHead, targetURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		s.signRequest(req, emptySHA256)
+		return req, nil
+	})
 	if err != nil {
 		return ObjectInfo{}, err
 	}
-	s.signRequest(req, emptySHA256)
-
-	resp, err := s.httpClient.Do(req)
-	if err != nil {
-		return ObjectInfo{}, err
-	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode == http.StatusNotFound {
 		return ObjectInfo{}, ErrNotFound
 	}
@@ -328,13 +446,38 @@ type listBucketResult struct {
 	} `xml:"Contents"`
 }
 
+func cleanPrefix(prefix string) (string, error) {
+	if prefix == "" {
+		return "", nil
+	}
+	if strings.ContainsRune(prefix, '\\') || strings.ContainsRune(prefix, 0) {
+		return "", ErrInvalidKey
+	}
+	trailing := strings.HasSuffix(prefix, "/")
+	cleaned, err := cleanKey(prefix)
+	if err != nil {
+		if strings.Trim(prefix, "/") == "" {
+			return "", nil
+		}
+		return "", err
+	}
+	if trailing {
+		return cleaned + "/", nil
+	}
+	return cleaned, nil
+}
+
 func (s *S3Store) List(ctx context.Context, prefix string) ([]ObjectInfo, error) {
-	fullPrefix := prefix
+	cleanedPrefix, err := cleanPrefix(prefix)
+	if err != nil {
+		return nil, err
+	}
+	fullPrefix := cleanedPrefix
 	if s.prefix != "" {
-		if prefix == "" {
+		if cleanedPrefix == "" {
 			fullPrefix = s.prefix + "/"
 		} else {
-			fullPrefix = s.prefix + "/" + strings.TrimPrefix(prefix, "/")
+			fullPrefix = s.prefix + "/" + cleanedPrefix
 		}
 	}
 
@@ -349,22 +492,26 @@ func (s *S3Store) List(ctx context.Context, prefix string) ([]ObjectInfo, error)
 		if token != "" {
 			q.Set("continuation-token", token)
 		}
+		targetURL := s.objectURL("", q)
 
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.objectURL("", q), nil)
+		resp, err := s.doWithRetry(ctx, s.maxRetries, func() (*http.Request, error) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+			if err != nil {
+				return nil, err
+			}
+			s.signRequest(req, emptySHA256)
+			return req, nil
+		})
 		if err != nil {
 			return nil, err
 		}
-		s.signRequest(req, emptySHA256)
-
-		resp, err := s.httpClient.Do(req)
-		if err != nil {
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			err := s3StatusError(resp)
+			drainAndClose(resp.Body)
 			return nil, err
 		}
 		body, readErr := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return nil, fmt.Errorf("objstore: s3 list status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-		}
+		drainAndClose(resp.Body)
 		if readErr != nil {
 			return nil, readErr
 		}
@@ -390,8 +537,11 @@ func (s *S3Store) List(ctx context.Context, prefix string) ([]ObjectInfo, error)
 				ModTime: modTime,
 			})
 		}
-		if !res.IsTruncated || res.NextContinuationToken == "" {
+		if !res.IsTruncated {
 			break
+		}
+		if res.NextContinuationToken == "" {
+			return nil, errors.New("objstore: truncated s3 list missing continuation token")
 		}
 		token = res.NextContinuationToken
 	}
@@ -402,7 +552,158 @@ func (s *S3Store) List(ctx context.Context, prefix string) ([]ObjectInfo, error)
 	return out, nil
 }
 
+func (s *S3Store) doWithRetry(ctx context.Context, maxRetries int, buildReq func() (*http.Request, error)) (*http.Response, error) {
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		req, err := buildReq()
+		if err != nil {
+			return nil, err
+		}
+		resp, err := s.httpClient.Do(req)
+		if err == nil && !mayRetryStatus(resp.StatusCode) {
+			return resp, nil
+		}
+		if err == nil {
+			parsedErr := s3StatusError(resp)
+			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), s.now())
+			drainAndClose(resp.Body)
+			if attempt >= maxRetries || !isRetryableS3Err(parsedErr) {
+				return nil, parsedErr
+			}
+			if waitErr := sleepWithContext(ctx, s.backoffDelay(attempt, retryAfter)); waitErr != nil {
+				return nil, waitErr
+			}
+			continue
+		}
+		if attempt >= maxRetries || !isRetryableTransportErr(ctx, err) {
+			return nil, err
+		}
+		if waitErr := sleepWithContext(ctx, s.backoffDelay(attempt, 0)); waitErr != nil {
+			return nil, waitErr
+		}
+	}
+}
+
+func (s *S3Store) backoffDelay(attempt int, retryAfter time.Duration) time.Duration {
+	shift := min(attempt, 6)
+	base := s.retryDelay << shift
+	if base > maxRetryDelay {
+		base = maxRetryDelay
+	}
+	half := base / 2
+	jittered := base
+	if half > 0 {
+		jittered = half + time.Duration(rand.Int64N(int64(half)+1))
+	}
+	if retryAfter > jittered {
+		if retryAfter > maxRetryDelay {
+			return maxRetryDelay
+		}
+		return retryAfter
+	}
+	return jittered
+}
+
+func parseRetryAfter(val string, now time.Time) time.Duration {
+	if val == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(val); err == nil {
+		if d := t.Sub(now); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func mayRetryStatus(code int) bool {
+	return isRetryableStatus(code) || code == http.StatusBadRequest || code == http.StatusConflict
+}
+
+func isRetryableStatus(code int) bool {
+	switch code {
+	case http.StatusRequestTimeout, http.StatusTooManyRequests,
+		http.StatusInternalServerError, http.StatusBadGateway,
+		http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func isRetryableS3Err(err error) bool {
+	var s3Err *S3Error
+	if !errors.As(err, &s3Err) {
+		return false
+	}
+	if isRetryableStatus(s3Err.StatusCode) {
+		return true
+	}
+	switch s3Err.Code {
+	case "SlowDown", "RequestTimeout", "InternalError", "ServiceUnavailable", "OperationAborted":
+		return true
+	default:
+		return false
+	}
+}
+
+func isRetryableTransportErr(ctx context.Context, err error) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		err = urlErr.Err
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+func drainAndClose(body io.ReadCloser) {
+	if body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 8192))
+	_ = body.Close()
+}
+
 func (s *S3Store) signRequest(req *http.Request, payloadHash string) {
+	if s.accessKey == "" || s.secretKey == "" {
+		return
+	}
 	if payloadHash == "" {
 		payloadHash = unsignedSHA256
 	}
@@ -412,10 +713,6 @@ func (s *S3Store) signRequest(req *http.Request, payloadHash string) {
 
 	req.Header.Set("X-Amz-Date", amzDate)
 	req.Header.Set("X-Amz-Content-Sha256", payloadHash)
-
-	if s.accessKey == "" || s.secretKey == "" {
-		return
-	}
 
 	host := req.Host
 	if host == "" {
@@ -534,7 +831,27 @@ func awsURIEncode(s string) string {
 	return b.String()
 }
 
+type s3ErrorXML struct {
+	Code      string `xml:"Code"`
+	Message   string `xml:"Message"`
+	RequestID string `xml:"RequestId"`
+}
+
 func s3StatusError(resp *http.Response) error {
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	return fmt.Errorf("objstore: s3 status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	raw := strings.TrimSpace(string(body))
+	var x s3ErrorXML
+	if len(body) > 0 && xml.Unmarshal(body, &x) == nil && (x.Code != "" || x.Message != "") {
+		return &S3Error{
+			StatusCode: resp.StatusCode,
+			Code:       x.Code,
+			Message:    x.Message,
+			RequestID:  x.RequestID,
+			Raw:        raw,
+		}
+	}
+	return &S3Error{
+		StatusCode: resp.StatusCode,
+		Raw:        raw,
+	}
 }

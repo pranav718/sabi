@@ -67,6 +67,13 @@ func (e *Engine) TierColdSegments(ctx context.Context, now time.Time) (int, erro
 	tiered := 0
 	var firstErr error
 	for _, sr := range cands {
+		if err := ctx.Err(); err != nil {
+			e.releaseCompactingRef(sr)
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
 		id := sr.Meta().ID
 		objKey := coldObjectKey(e.storeID, id)
 
@@ -390,7 +397,10 @@ func (e *Engine) deleteColdObjects(keys []string) error {
 	if e.opts.ObjStore == nil || len(keys) == 0 {
 		return nil
 	}
-	ctx := context.Background()
+	ctx := e.stopCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var failed []string
 	var firstErr error
 	for _, key := range keys {
@@ -398,8 +408,10 @@ func (e *Engine) deleteColdObjects(keys []string) error {
 			continue
 		}
 		if err := e.opts.ObjStore.Delete(ctx, key); err != nil {
-			e.retentionErrors.Add(1)
-			e.recordError("retention", err)
+			if !errors.Is(err, context.Canceled) {
+				e.retentionErrors.Add(1)
+				e.recordError("retention", err)
+			}
 			failed = append(failed, key)
 			if firstErr == nil {
 				firstErr = err
