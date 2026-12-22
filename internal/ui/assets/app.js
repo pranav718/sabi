@@ -6,6 +6,15 @@
     tailPaused: false,
     tailRows: [],
   };
+  const reqSeq = {
+    search: 0,
+    trace: 0,
+    diff: 0,
+    topo: 0,
+    logs: 0,
+    metrics: 0,
+    alerts: 0,
+  };
 
   const $ = (id) => document.getElementById(id);
 
@@ -147,6 +156,7 @@
 
   async function runSearch(e) {
     if (e) e.preventDefault();
+    const seq = ++reqSeq.search;
     let q = $("search-query").value.trim();
     const svc = $("search-service").value;
     if (svc) {
@@ -161,8 +171,10 @@
     $("search-status").textContent = "Querying...";
     try {
       const data = await apiJSON(url);
+      if (seq !== reqSeq.search) return;
       renderSearchResults(data);
     } catch (err) {
+      if (seq !== reqSeq.search) return;
       $("search-status").textContent = "Error: " + err.message;
       clear($("search-head"));
       clear($("search-body"));
@@ -240,6 +252,7 @@
     if (e) e.preventDefault();
     const id = $("trace-id-input").value.trim();
     if (!id) return;
+    const seq = ++reqSeq.trace;
     state.selectedTrace = id;
     state.selectedSpanID = "";
     const withLogs = $("trace-include-logs").checked;
@@ -251,8 +264,10 @@
 
     try {
       const data = await apiJSON("/api/traces/" + encodeURIComponent(id) + (withLogs ? "?logs=1" : ""));
+      if (seq !== reqSeq.trace) return;
       renderTrace(data);
     } catch (err) {
+      if (seq !== reqSeq.trace) return;
       $("trace-summary").textContent = "Error: " + err.message;
     }
   }
@@ -418,11 +433,13 @@
     const base = $("diff-base-input").value.trim();
     const target = $("diff-target-input").value.trim();
     if (!base || !target) return;
+    const seq = ++reqSeq.diff;
     $("diff-summary").textContent = "Comparing traces...";
     const body = $("diff-body");
-    clear(body);
     try {
       const d = await apiJSON("/api/diff?base=" + encodeURIComponent(base) + "&target=" + encodeURIComponent(target));
+      if (seq !== reqSeq.diff) return;
+      clear(body);
       const sign = d.duration_delta_ns > 0 ? "+" : "";
       $("diff-summary").textContent =
         "Base " + fmtDur(d.base_duration_ns) + " -> Target " + fmtDur(d.target_duration_ns) +
@@ -441,19 +458,23 @@
         body.appendChild(tr);
       });
     } catch (err) {
+      if (seq !== reqSeq.diff) return;
+      clear(body);
       $("diff-summary").textContent = "Error: " + err.message;
     }
   }
 
   async function loadTopology() {
+    const seq = ++reqSeq.topo;
     const win = $("topo-window").value;
     $("topo-status").textContent = "Loading topology...";
     const canvas = $("topo-canvas");
     const tbody = $("topo-edges-body");
-    clear(canvas);
-    clear(tbody);
     try {
       const g = await apiJSON("/api/topology" + (win !== "0" ? "?" + timeWindowParams(win).slice(1) : ""));
+      if (seq !== reqSeq.topo) return;
+      clear(canvas);
+      clear(tbody);
       const nodes = g.nodes || [];
       const edges = g.edges || [];
       $("topo-status").textContent = nodes.length + " services, " + edges.length + " edges";
@@ -471,6 +492,9 @@
         tbody.appendChild(tr);
       });
     } catch (err) {
+      if (seq !== reqSeq.topo) return;
+      clear(canvas);
+      clear(tbody);
       $("topo-status").textContent = "Error: " + err.message;
     }
   }
@@ -485,7 +509,8 @@
     const h = 300;
     const cx = w / 2;
     const cy = h / 2;
-    const rx = Math.min(280, nodes.length * 42);
+    const maxNodeW = Math.max(...nodes.map((n) => Math.max(88, n.service.length * 8 + 24)));
+    const rx = Math.max(0, Math.min(280, nodes.length * 42, w / 2 - maxNodeW / 2 - 16));
     const ry = Math.min(105, nodes.length * 24);
     const pos = new Map();
     nodes.forEach((n, idx) => {
@@ -606,48 +631,63 @@
     $("tail-connect").textContent = "Disconnect";
     $("tail-status").textContent = "Connecting...";
 
-    ws.onopen = () => { $("tail-status").textContent = "Streaming live spans"; };
+    ws.onopen = () => {
+      if (state.tailSocket !== ws) return;
+      $("tail-status").textContent = "Streaming live spans";
+    };
     ws.onclose = () => {
+      if (state.tailSocket !== ws) return;
       state.tailSocket = null;
       $("tail-connect").textContent = "Connect";
       if (!tailFailed) $("tail-status").textContent = "Disconnected";
     };
     ws.onerror = () => {
+      if (state.tailSocket !== ws) return;
       tailFailed = true;
       $("tail-status").textContent = "WebSocket error";
     };
     ws.onmessage = (evt) => {
-      if (state.tailPaused) return;
+      if (state.tailSocket !== ws || state.tailPaused) return;
       try {
         const s = JSON.parse(evt.data);
         state.tailRows.unshift(s);
         if (state.tailRows.length > 200) state.tailRows.length = 200;
-        renderTailRows();
+        prependTailRow(s);
       } catch {
       }
     };
   }
 
+  function buildTailRow(s) {
+    const tr = el("tr");
+    const tc = el("td");
+    const btn = el("button", "link-btn", s.trace_id.slice(0, 16) + "...");
+    btn.type = "button";
+    btn.addEventListener("click", () => openTrace(s.trace_id));
+    tc.appendChild(btn);
+    tr.appendChild(tc);
+    tr.appendChild(el("td", "mono", s.service));
+    tr.appendChild(el("td", "mono", s.name));
+    const sc = el("td");
+    sc.appendChild(pill(s.status, statusKind(s.status)));
+    tr.appendChild(sc);
+    tr.appendChild(el("td", "mono", fmtDur(s.duration_ns)));
+    tr.appendChild(el("td", "mono", s.events ? s.events.length : 0));
+    return tr;
+  }
+
+  function prependTailRow(s) {
+    const body = $("tail-body");
+    body.insertBefore(buildTailRow(s), body.firstChild);
+    while (body.children.length > 200) {
+      body.removeChild(body.lastChild);
+    }
+  }
+
   function renderTailRows() {
     const body = $("tail-body");
     clear(body);
-    state.tailRows.forEach((s) => {
-      const tr = el("tr");
-      const tc = el("td");
-      const btn = el("button", "link-btn", s.trace_id.slice(0, 16) + "...");
-      btn.type = "button";
-      btn.addEventListener("click", () => openTrace(s.trace_id));
-      tc.appendChild(btn);
-      tr.appendChild(tc);
-      tr.appendChild(el("td", "mono", s.service));
-      tr.appendChild(el("td", "mono", s.name));
-      const sc = el("td");
-      sc.appendChild(pill(s.status, statusKind(s.status)));
-      tr.appendChild(sc);
-      tr.appendChild(el("td", "mono", fmtDur(s.duration_ns)));
-      tr.appendChild(el("td", "mono", s.events ? s.events.length : 0));
-      body.appendChild(tr);
-    });
+    state.tailRows.forEach((s) => body.appendChild(buildTailRow(s)));
   }
 
   function fmtAttrs(attrs) {
@@ -660,6 +700,7 @@
 
   async function loadLogs(e) {
     if (e) e.preventDefault();
+    const seq = ++reqSeq.logs;
     const params = ["limit=" + encodeURIComponent($("logs-limit").value)];
     const bodyQ = $("logs-query").value.trim();
     const svc = $("logs-service").value;
@@ -671,9 +712,10 @@
 
     $("logs-status").textContent = "Querying logs...";
     const body = $("logs-body");
-    clear(body);
     try {
       const data = await apiJSON(url);
+      if (seq !== reqSeq.logs) return;
+      clear(body);
       const rows = data.logs || [];
       $("logs-status").textContent = "Matched " + (data.matched || 0) + " logs • showing " + rows.length;
       rows.forEach((l) => {
@@ -699,12 +741,15 @@
         body.appendChild(tr);
       });
     } catch (err) {
+      if (seq !== reqSeq.logs) return;
+      clear(body);
       $("logs-status").textContent = "Error: " + err.message;
     }
   }
 
   async function loadMetrics(e) {
     if (e) e.preventDefault();
+    const seq = ++reqSeq.metrics;
     const params = ["limit=" + encodeURIComponent($("metrics-limit").value)];
     const nameQ = $("metrics-name").value.trim();
     const svc = $("metrics-service").value;
@@ -714,9 +759,10 @@
 
     $("metrics-status").textContent = "Querying metrics...";
     const body = $("metrics-body");
-    clear(body);
     try {
       const data = await apiJSON(url);
+      if (seq !== reqSeq.metrics) return;
+      clear(body);
       const rows = data.metrics || [];
       $("metrics-status").textContent = "Matched " + (data.matched || 0) + " points • showing " + rows.length;
       rows.forEach((m) => {
@@ -732,16 +778,20 @@
         body.appendChild(tr);
       });
     } catch (err) {
+      if (seq !== reqSeq.metrics) return;
+      clear(body);
       $("metrics-status").textContent = "Error: " + err.message;
     }
   }
 
   async function loadAlerts() {
+    const seq = ++reqSeq.alerts;
     $("alerts-status").textContent = "Loading alert rules...";
     const body = $("alerts-body");
-    clear(body);
     try {
       const data = await apiJSON("/api/alerts");
+      if (seq !== reqSeq.alerts) return;
+      clear(body);
       const rules = data.rules || [];
       const firing = rules.filter((r) => r.state === "firing").length;
       const pending = rules.filter((r) => r.state === "pending").length;
@@ -760,6 +810,7 @@
         const qBtn = el("button", "link-btn", r.query);
         qBtn.type = "button";
         qBtn.addEventListener("click", () => {
+          $("search-service").value = "";
           $("search-query").value = r.query;
           switchTab("search");
           runSearch();
@@ -776,6 +827,8 @@
         body.appendChild(tr);
       });
     } catch (err) {
+      if (seq !== reqSeq.alerts) return;
+      clear(body);
       $("alerts-status").textContent = "Error: " + err.message;
     }
   }
