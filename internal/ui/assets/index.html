@@ -18,6 +18,7 @@
       <button class="tab" data-tab="trace" type="button">Trace</button>
       <button class="tab" data-tab="diff" type="button">Diff</button>
       <button class="tab" data-tab="topology" type="button">Topology</button>
+      <button class="tab" data-tab="alerts" type="button">Alerts</button>
       <button class="tab" data-tab="tail" type="button">Live Tail</button>
     </nav>
   </header>
@@ -141,6 +142,29 @@
             </tr>
           </thead>
           <tbody id="topo-edges-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="tab-alerts" class="panel">
+      <div class="toolbar">
+        <button id="alerts-refresh" class="btn primary" type="button">Refresh Rules</button>
+      </div>
+      <div id="alerts-status" class="status-line"></div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Rule</th>
+              <th>State</th>
+              <th>Value</th>
+              <th>Fires</th>
+              <th>Evaluated</th>
+              <th>Query</th>
+              <th>Details</th>
+            </tr>
+          </thead>
+          <tbody id="alerts-body"></tbody>
         </table>
       </div>
     </section>

@@ -54,8 +54,8 @@
 
   function statusKind(s) {
     const v = String(s || "").toLowerCase();
-    if (v === "error" || v === "fatal") return "pill-err";
-    if (v === "warn") return "pill-warn";
+    if (v === "error" || v === "fatal" || v === "firing") return "pill-err";
+    if (v === "warn" || v === "pending") return "pill-warn";
     if (v === "ok" || v === "info") return "pill-ok";
     return "pill-muted";
   }
@@ -68,6 +68,7 @@
       p.classList.toggle("active", p.id === "tab-" + name);
     });
     if (name === "topology") loadTopology();
+    if (name === "alerts") loadAlerts();
   }
 
   document.querySelectorAll(".tab").forEach((btn) => {
@@ -644,10 +645,55 @@
     });
   }
 
+  async function loadAlerts() {
+    $("alerts-status").textContent = "Loading alert rules...";
+    const body = $("alerts-body");
+    clear(body);
+    try {
+      const data = await apiJSON("/api/alerts");
+      const rules = data.rules || [];
+      const firing = rules.filter((r) => r.state === "firing").length;
+      const pending = rules.filter((r) => r.state === "pending").length;
+      $("alerts-status").textContent = rules.length + " rules • firing:" + firing + " pending:" + pending;
+      rules.forEach((r) => {
+        const tr = el("tr");
+        tr.appendChild(el("td", "mono", r.name));
+        const st = el("td");
+        st.appendChild(pill(r.state, statusKind(r.state)));
+        tr.appendChild(st);
+        const valText = typeof r.last_value === "number" ? Number(r.last_value).toFixed(2).replace(/\.00$/, "") : String(r.last_value ?? "-");
+        tr.appendChild(el("td", "mono", valText + (r.matching_group ? " (" + r.matching_group + ")" : "")));
+        tr.appendChild(el("td", "mono", r.fires || 0));
+        tr.appendChild(el("td", "mono", r.last_evaluated ? r.last_evaluated.replace("T", " ").replace("Z", "") : "-"));
+        const qCell = el("td");
+        const qBtn = el("button", "link-btn", r.query);
+        qBtn.type = "button";
+        qBtn.addEventListener("click", () => {
+          $("search-query").value = r.query;
+          switchTab("search");
+          runSearch();
+        });
+        qCell.appendChild(qBtn);
+        tr.appendChild(qCell);
+        const notes = [];
+        if (r.labels) {
+          notes.push(Object.entries(r.labels).map(([k, v]) => k + "=" + v).join(", "));
+        }
+        if (r.last_error) notes.push("eval_err: " + r.last_error);
+        if (r.last_webhook_error) notes.push("webhook_err: " + r.last_webhook_error);
+        tr.appendChild(el("td", "mono", notes.join(" | ") || "-"));
+        body.appendChild(tr);
+      });
+    } catch (err) {
+      $("alerts-status").textContent = "Error: " + err.message;
+    }
+  }
+
   $("search-form").addEventListener("submit", runSearch);
   $("trace-form").addEventListener("submit", loadTrace);
   $("diff-form").addEventListener("submit", runDiff);
   $("topo-refresh").addEventListener("click", loadTopology);
+  $("alerts-refresh").addEventListener("click", loadAlerts);
   $("tail-form").addEventListener("submit", toggleTail);
   $("tail-pause").addEventListener("click", () => {
     state.tailPaused = !state.tailPaused;
