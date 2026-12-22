@@ -191,14 +191,14 @@ func decodeColdBlock(name string, br BlockRange, comp []byte, scratch *[]byte) (
 }
 
 func (cr *ColdSegmentReader) SpanIndex(ctx context.Context) (*index.SegmentIndex, error) {
-	return cr.loadIndex(ctx, cr.manifestSeg.SpanCount, colSpanIndex, &cr.spanIdxLoaded, &cr.spanIdx)
+	return cr.loadIndex(ctx, cr.manifestSeg.SpanCount, colSpanIndex, func(m *SegmentMeta) uint32 { return m.SpanCount }, &cr.spanIdxLoaded, &cr.spanIdx)
 }
 
 func (cr *ColdSegmentReader) LogIndex(ctx context.Context) (*index.SegmentIndex, error) {
-	return cr.loadIndex(ctx, cr.manifestSeg.LogCount, colLogIndex, &cr.logIdxLoaded, &cr.logIdx)
+	return cr.loadIndex(ctx, cr.manifestSeg.LogCount, colLogIndex, func(m *SegmentMeta) uint32 { return m.LogCount }, &cr.logIdxLoaded, &cr.logIdx)
 }
 
-func (cr *ColdSegmentReader) loadIndex(ctx context.Context, count uint32, blockName string, loaded *bool, dst **index.SegmentIndex) (*index.SegmentIndex, error) {
+func (cr *ColdSegmentReader) loadIndex(ctx context.Context, count uint32, blockName string, metaCount func(*SegmentMeta) uint32, loaded *bool, dst **index.SegmentIndex) (*index.SegmentIndex, error) {
 	if count == 0 {
 		return nil, nil
 	}
@@ -214,6 +214,10 @@ func (cr *ColdSegmentReader) loadIndex(ctx context.Context, count uint32, blockN
 	if err != nil {
 		return nil, err
 	}
+	wantCount := metaCount(meta)
+	if wantCount != count {
+		return nil, fmt.Errorf("%w: manifest/footer count mismatch %d != %d", ErrCorruptSegment, count, wantCount)
+	}
 	if _, ok := meta.Blocks[blockName]; !ok {
 		cr.mu.Lock()
 		*loaded = true
@@ -227,6 +231,9 @@ func (cr *ColdSegmentReader) loadIndex(ctx context.Context, count uint32, blockN
 	idx, err := index.UnmarshalSegmentIndex(raw)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrCorruptSegment, err)
+	}
+	if idx.RowCount != wantCount {
+		return nil, fmt.Errorf("%w: index row count %d != %d", ErrCorruptSegment, idx.RowCount, wantCount)
 	}
 
 	cr.mu.Lock()
@@ -257,6 +264,9 @@ func (cr *ColdSegmentReader) spanGranuleRowCount(meta *SegmentMeta, g int) int {
 	}
 	start := g * granuleRows
 	rem := int(meta.SpanCount) - start
+	if rem <= 0 {
+		return 0
+	}
 	if rem > granuleRows {
 		return granuleRows
 	}
@@ -278,7 +288,7 @@ func (cr *ColdSegmentReader) FindSpansByTraceID(ctx context.Context, traceID mod
 	if err != nil {
 		return nil, err
 	}
-	if idx != nil && !idx.MayContainTraceID(traceID) {
+	if idx != nil && !traceID.IsZero() && !idx.MayContainTraceID(traceID) {
 		return nil, nil
 	}
 	meta, err := cr.loadMeta(ctx)
@@ -289,7 +299,7 @@ func (cr *ColdSegmentReader) FindSpansByTraceID(ctx context.Context, traceID mod
 	numGranules, _ := cr.spanGranuleInfo(meta)
 	var candidates []int
 	for g := range numGranules {
-		if idx == nil || idx.MayContainTraceIDInGranule(g, traceID) {
+		if idx == nil || traceID.IsZero() || idx.MayContainTraceIDInGranule(g, traceID) {
 			candidates = append(candidates, g)
 		}
 	}

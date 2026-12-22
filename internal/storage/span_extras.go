@@ -231,6 +231,9 @@ func decodeSpanEventsColumn(data []byte, expectedRows int, rows []uint32) ([][]m
 	if err != nil {
 		return nil, err
 	}
+	if totalEvents > encoding.MaxEncodedCount || uint64(totalSelected) > uint64(totalEvents) || uint64(totalEvents)*4 > uint64(len(encAttrs)) {
+		return nil, fmt.Errorf("%w: span events count exceeds payload", ErrCorruptSegment)
+	}
 
 	itemRows := buildSelectedItemRows(selected, totalSelected)
 	ts, err := encoding.DecodeTimestampsAt(encTS, itemRows)
@@ -255,7 +258,7 @@ func decodeSpanEventsColumn(data []byte, expectedRows int, rows []uint32) ([][]m
 		}
 	}
 	for _, sr := range selected {
-		out[sr.outIdx] = flat[sr.offset : sr.offset+sr.count]
+		out[sr.outIdx] = flat[sr.offset : sr.offset+sr.count : sr.offset+sr.count]
 	}
 	return out, nil
 }
@@ -293,6 +296,9 @@ func decodeSpanLinksColumn(data []byte, expectedRows int, rows []uint32) ([][]mo
 	if err != nil {
 		return nil, err
 	}
+	if totalLinks > encoding.MaxEncodedCount || uint64(totalSelected) > uint64(totalLinks) || uint64(totalLinks)*4 > uint64(len(encAttrs)) {
+		return nil, fmt.Errorf("%w: span links count exceeds payload", ErrCorruptSegment)
+	}
 
 	itemRows := buildSelectedItemRows(selected, totalSelected)
 	states, err := encoding.DecodeDictAt(encStates, itemRows)
@@ -313,24 +319,9 @@ func decodeSpanLinksColumn(data []byte, expectedRows int, rows []uint32) ([][]mo
 		flat[i].Attributes = attrs[i]
 	}
 	for _, sr := range selected {
-		out[sr.outIdx] = flat[sr.offset : sr.offset+sr.count]
+		out[sr.outIdx] = flat[sr.offset : sr.offset+sr.count : sr.offset+sr.count]
 	}
 	return out, nil
-}
-
-func hasSpanExtras(meta *SegmentMeta, suffix string) bool {
-	if _, ok := meta.Blocks[colSpanEvents+suffix]; ok {
-		return true
-	}
-	_, ok := meta.Blocks[colSpanLinks+suffix]
-	return ok
-}
-
-func clearSpanExtras(out []model.Span) {
-	for i := range out {
-		out[i].Events = nil
-		out[i].Links = nil
-	}
 }
 
 func readSpanExtras(meta *SegmentMeta, suffix string, read func(string) ([]byte, error), out []model.Span, n int, rows []uint32) error {

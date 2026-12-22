@@ -33,10 +33,6 @@ var highCardKeys = map[string]struct{}{
 	"x-correlation-id": {},
 }
 
-func IsHighCardinalityField(field string) bool {
-	return isHighCardinalityField(NormalizeTerm(field))
-}
-
 func isHighCardinalityField(field string) bool {
 	_, ok := highCardKeys[strings.TrimPrefix(field, "attr.")]
 	return ok
@@ -317,7 +313,7 @@ func UnmarshalPostings(data []byte) (*PostingsIndex, error) {
 			return nil, err
 		}
 		termCount, err := readU32()
-		if err != nil || termCount > maxPostingsTerms {
+		if err != nil || termCount > maxPostingsTerms || uint64(termCount)*8 > uint64(len(data)-pos) {
 			return nil, ErrCorruptPostings
 		}
 		terms := make(map[string]*roaring.Bitmap, termCount)
@@ -332,6 +328,9 @@ func UnmarshalPostings(data []byte) (*PostingsIndex, error) {
 			}
 			bm := roaring.New()
 			if err := bm.UnmarshalBinary(data[pos : pos+int(bmLen)]); err != nil {
+				return nil, ErrCorruptPostings
+			}
+			if !bm.IsEmpty() && bm.Maximum() >= rowCount {
 				return nil, ErrCorruptPostings
 			}
 			pos += int(bmLen)

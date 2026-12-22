@@ -330,3 +330,10 @@ func TestSpanEventsAndLinksRoundTrip(t *testing.T) {
 		t.Fatalf("links-only mismatch: %v %+v", err, gotLk)
 	}
 }
+
+func TestSpanDurationNanosClampsOverflow(t *testing.T) {
+	s := Span{StartTime: math.MinInt64, EndTime: 1}
+	if got := s.DurationNanos(); got != math.MaxInt64 {
+		t.Fatalf("DurationNanos() = %d, want math.MaxInt64", got)
+	}
+}

@@ -86,7 +86,7 @@ type Engine struct {
 	writeMu          sync.Mutex
 	manifestMu       sync.Mutex
 	manifest         *Manifest
-	manifestDirDirty bool
+	manifestDirDirty atomic.Bool
 
 	mu                 sync.RWMutex
 	flushCond          *sync.Cond
@@ -137,6 +137,9 @@ func Open(dir string, opts Options) (*Engine, error) {
 	}
 	if opts.CompactionMaxBatch <= 0 {
 		opts.CompactionMaxBatch = DefaultCompactionMaxBatch
+	}
+	if opts.CompactionMaxBatch < opts.CompactionMinSegments {
+		opts.CompactionMaxBatch = opts.CompactionMinSegments
 	}
 	if opts.CompactionMaxLevel <= 0 {
 		opts.CompactionMaxLevel = DefaultCompactionMaxLevel
@@ -506,7 +509,7 @@ func (e *Engine) Flush() error {
 				e.mu.Unlock()
 				e.writeMu.Unlock()
 				e.manifestMu.Lock()
-				if !e.manifestDirDirty {
+				if !e.manifestDirDirty.Load() {
 					e.manifestMu.Unlock()
 					return nil
 				}
@@ -864,7 +867,7 @@ func (e *Engine) Stats() EngineStats {
 	localSegments := len(e.segments)
 	coldSegments := len(e.coldSegments)
 	lastErr := e.lastErr
-	degraded := e.flushErr != nil || walErr != nil
+	degraded := e.flushErr != nil || walErr != nil || e.manifestDirDirty.Load()
 	e.mu.RUnlock()
 
 	if lastErr == "" && walErr != nil {
@@ -906,6 +909,12 @@ func (e *Engine) Close() error {
 	e.stopCancel()
 	close(e.stopCh)
 	e.wg.Wait()
+
+	var firstErr error
+	if err := e.wal.Close(); err != nil {
+		firstErr = err
+	}
+
 	if e.errCh != nil {
 		e.mu.Lock()
 		e.errChClosed = true
@@ -913,13 +922,15 @@ func (e *Engine) Close() error {
 		e.mu.Unlock()
 	}
 
-	var firstErr error
-	if err := e.wal.Close(); err != nil {
-		firstErr = err
-	}
-
 	e.manifestMu.Lock()
+	syncErr := e.ensureManifestDurableLocked()
+	if syncErr != nil && firstErr == nil {
+		firstErr = syncErr
+	}
 	e.mu.Lock()
+	if syncErr == nil && isManifestSyncError(e.flushErr) {
+		e.flushErr = nil
+	}
 	segs := e.segments
 	e.segments = nil
 	e.coldSegments = nil
@@ -1129,7 +1140,7 @@ func (e *Engine) drainFlushingSlot() {
 		err = saveManifest(e.dir, candidate)
 		if err == nil || isManifestSyncError(err) {
 			syncErr := err
-			e.manifestDirDirty = syncErr != nil
+			e.manifestDirDirty.Store(syncErr != nil)
 			e.manifest = candidate
 			e.mu.Lock()
 			e.segments = append(e.segments, sr)
@@ -1266,6 +1277,9 @@ func applyWALBatch(m *Memtable, lsn uint64, payload []byte) error {
 	tag := payload[0]
 	count := binary.LittleEndian.Uint32(payload[1:5])
 	pos := 5
+	if uint64(count)*4 > uint64(len(payload)-pos) {
+		return fmt.Errorf("%w: count %d exceeds payload size %d", ErrCorruptWAL, count, len(payload)-pos)
+	}
 
 	nextRecord := func() ([]byte, error) {
 		if len(payload)-pos < 4 {

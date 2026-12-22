@@ -100,3 +100,27 @@ func TestDeltaWidthBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestDecodeAtRejectsUnsortedRows(t *testing.T) {
+	tsData, err := EncodeTimestamps(nil, []int64{10, 20, 30})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeTimestampsAt(tsData, []uint32{2, 0}); err != ErrCorrupt {
+		t.Fatalf("DecodeTimestampsAt unsorted err = %v, want ErrCorrupt", err)
+	}
+	if _, err := DecodeTimestampsAt(tsData, []uint32{99, 0}); err != ErrCorrupt {
+		t.Fatalf("DecodeTimestampsAt out-of-range+unsorted err = %v, want ErrCorrupt", err)
+	}
+
+	fltData, err := EncodeFloats(nil, []float64{1.5, 2.5, 3.5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeFloatsAt(fltData, []uint32{2, 0}); err != ErrCorrupt {
+		t.Fatalf("DecodeFloatsAt unsorted err = %v, want ErrCorrupt", err)
+	}
+	if _, err := DecodeFloatsAt(fltData, []uint32{99, 0}); err != ErrCorrupt {
+		t.Fatalf("DecodeFloatsAt out-of-range+unsorted err = %v, want ErrCorrupt", err)
+	}
+}

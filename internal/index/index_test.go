@@ -1,11 +1,14 @@
 package index
 
 import (
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"reflect"
 	"testing"
 
+	"github.com/RoaringBitmap/roaring/v2"
 	"github.com/pranav718/sabi/internal/model"
 )
 
@@ -325,5 +328,48 @@ func fillTraceID(rng *rand.Rand, id *model.TraceID) {
 	for i := 0; i < 8; i++ {
 		id[i] = byte(v1 >> (i * 8))
 		id[8+i] = byte(v2 >> (i * 8))
+	}
+}
+
+func TestUnmarshalPostingsRejectsCorruptBounds(t *testing.T) {
+	// Huge termCount with tiny payload should fail immediately without OOM.
+	var oom []byte
+	oom = binary.LittleEndian.AppendUint32(oom, 1) // rowCount
+	oom = binary.LittleEndian.AppendUint32(oom, 1) // maxCard
+	oom = binary.LittleEndian.AppendUint32(oom, 0) // droppedCount
+	oom = binary.LittleEndian.AppendUint32(oom, 1) // fieldCount
+	oom = binary.LittleEndian.AppendUint32(oom, 0) // field name len
+	oom = binary.LittleEndian.AppendUint32(oom, maxPostingsTerms)
+	if _, err := UnmarshalPostings(oom); !errors.Is(err, ErrCorruptPostings) {
+		t.Fatalf("UnmarshalPostings huge termCount err = %v, want ErrCorruptPostings", err)
+	}
+
+	// Bitmap containing row ID >= rowCount must be rejected.
+	bm := roaring.BitmapOf(50)
+	bmBytes, err := bm.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var badRow []byte
+	badRow = binary.LittleEndian.AppendUint32(badRow, 10) // rowCount = 10
+	badRow = binary.LittleEndian.AppendUint32(badRow, 10)
+	badRow = binary.LittleEndian.AppendUint32(badRow, 0)
+	badRow = binary.LittleEndian.AppendUint32(badRow, 1)
+	badRow = appendIdxString(badRow, "service")
+	badRow = binary.LittleEndian.AppendUint32(badRow, 1)
+	badRow = appendIdxString(badRow, "api")
+	badRow = binary.LittleEndian.AppendUint32(badRow, uint32(len(bmBytes)))
+	badRow = append(badRow, bmBytes...)
+	if _, err := UnmarshalPostings(badRow); !errors.Is(err, ErrCorruptPostings) {
+		t.Fatalf("UnmarshalPostings row >= rowCount err = %v, want ErrCorruptPostings", err)
+	}
+}
+
+func TestEmptyContainsNotExactForCrossSignalFields(t *testing.T) {
+	spans := []model.Span{{ServiceName: "api", Name: "GET /", StartTime: 100, EndTime: 200}}
+	idx := BuildSpanIndex(spans, 0)
+	_, exact := idx.Eval(Contains("body", ""))
+	if exact {
+		t.Fatal("expected empty Contains on cross-signal field to be non-exact")
 	}
 }
