@@ -45,7 +45,7 @@ func window(w http.ResponseWriter, r *http.Request) (int64, int64, bool) {
 		}
 		bounds[i] = v
 	}
-	if bounds[1] != 0 && bounds[0] > bounds[1] {
+	if params.Has("end") && bounds[0] > bounds[1] {
 		fail(w, 400, "start exceeds end")
 		return 0, 0, false
 	}

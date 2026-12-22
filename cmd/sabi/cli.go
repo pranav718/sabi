@@ -342,7 +342,11 @@ func runTrace(ctx context.Context, out io.Writer, addr, traceID string, includeL
 	if trimmedID == "" {
 		return errors.New("trace ID is required")
 	}
-	path := "/api/traces/" + url.PathEscape(trimmedID)
+	tid, err := model.ParseTraceID(trimmedID)
+	if err != nil {
+		return fmt.Errorf("invalid trace ID %q: %w", trimmedID, err)
+	}
+	path := "/api/traces/" + url.PathEscape(tid.String())
 	if includeLogs {
 		path += "?logs=1"
 	}
@@ -482,13 +486,21 @@ func runStatus(ctx context.Context, out io.Writer, addr string, jsonOut bool) er
 		return err
 	}
 	if jsonOut {
+		healthVal := healthRaw
+		if !json.Valid(healthVal) {
+			quoted, err := json.Marshal(strings.TrimSpace(string(healthRaw)))
+			if err != nil {
+				return err
+			}
+			healthVal = quoted
+		}
 		combined := struct {
 			HealthCode int             `json:"health_http_status"`
 			Health     json.RawMessage `json:"health"`
 			Stats      json.RawMessage `json:"stats"`
 		}{
 			HealthCode: healthCode,
-			Health:     healthRaw,
+			Health:     healthVal,
 			Stats:      statsRaw,
 		}
 		enc, err := json.MarshalIndent(combined, "", "  ")

@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -283,5 +284,160 @@ func TestManagerLifecycleAndWebhooks(t *testing.T) {
 	nanMgr.EvaluateOnce(canceled, base2)
 	if nst[1].LastError != "" {
 		t.Fatalf("expected canceled eval not to overwrite inf-attr LastError, got %+v", nst[1])
+	}
+}
+
+func TestAlertsAuditRegressions(t *testing.T) {
+	// 1. Trailing brace/bracket and hostless webhook URL rejected by ParseConfig.
+	if _, err := ParseConfig([]byte(`{"rules":[]}}`)); err == nil {
+		t.Fatal("expected ParseConfig to reject trailing '}'")
+	}
+	if _, err := ParseConfig([]byte(`{"rules":[{"name":"r","query":"status=error","condition":"gt","threshold":1,"webhook_url":"http://:8080/hook"}]}`)); err == nil {
+		t.Fatal("expected ParseConfig to reject hostless webhook_url")
+	}
+
+	// 2. Webhook transport errors must never leak secret webhook URLs into LastWebhookError.
+	eng, err := storage.Open(t.TempDir(), storage.Options{
+		SyncMode:                    wal.SyncAlways,
+		FlushBytes:                  1 << 20,
+		FlushInterval:               time.Hour,
+		DisableBackgroundCompaction: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	base := time.Date(2026, 12, 22, 14, 0, 0, 0, time.UTC)
+	if err := eng.WriteSpans(t.Context(), []model.Span{{
+		TraceID:     model.TraceID{1},
+		SpanID:      model.SpanID{1},
+		ServiceName: "auth",
+		Name:        "POST /login",
+		StartTime:   base.Add(-5 * time.Second).UnixNano(),
+		EndTime:     base.Add(-4 * time.Second).UnixNano(),
+		Status:      model.StatusError,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Closed test server gives deterministic connection-refused *url.Error.
+	closedSrv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closedURL := closedSrv.URL + "/services/T00/B00/TOP_SECRET?token=LEAKME"
+	closedSrv.Close()
+
+	secretMgr := NewManager(eng, []Rule{{
+		Name:       "secret-hook",
+		Query:      "status = error | count()",
+		Condition:  OpGTE,
+		Threshold:  1,
+		WebhookURL: closedURL,
+	}})
+	secretMgr.EvaluateOnce(t.Context(), base)
+	st := secretMgr.Statuses()
+	if len(st) != 1 || st[0].State != StateFiring {
+		t.Fatalf("expected firing rule (with default window), got %+v", st)
+	}
+	if st[0].LastWebhookError == "" {
+		t.Fatal("expected LastWebhookError to be populated")
+	}
+	if strings.Contains(st[0].LastWebhookError, "TOP_SECRET") || strings.Contains(st[0].LastWebhookError, "LEAKME") {
+		t.Fatalf("LastWebhookError leaked secret webhook URL: %q", st[0].LastWebhookError)
+	}
+
+	// 3. Per-group state prevents `for` bypass across groups and emits resolve + fire webhooks independently.
+	var mu sync.Mutex
+	var events []WebhookPayload
+	hookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p WebhookPayload
+		if err := json.NewDecoder(r.Body).Decode(&p); err == nil {
+			mu.Lock()
+			events = append(events, p)
+			mu.Unlock()
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer hookSrv.Close()
+
+	groupedEng, err := storage.Open(t.TempDir(), storage.Options{
+		SyncMode:                    wal.SyncAlways,
+		FlushBytes:                  1 << 20,
+		FlushInterval:               time.Hour,
+		DisableBackgroundCompaction: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer groupedEng.Close()
+
+	t0 := time.Date(2026, 12, 22, 15, 0, 0, 0, time.UTC)
+	writeErrSpan := func(svc string, at time.Time, id byte) {
+		if err := groupedEng.WriteSpans(t.Context(), []model.Span{{
+			TraceID:     model.TraceID{id},
+			SpanID:      model.SpanID{id},
+			ServiceName: svc,
+			Name:        "op",
+			StartTime:   at.UnixNano(),
+			EndTime:     at.Add(time.Millisecond).UnixNano(),
+			Status:      model.StatusError,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mgr := NewManager(groupedEng, []Rule{{
+		Name:       "grouped-errors",
+		Query:      "status = error | count() by service",
+		Window:     Duration(20 * time.Second),
+		For:        Duration(60 * time.Second),
+		Condition:  OpGTE,
+		Threshold:  1,
+		WebhookURL: hookSrv.URL,
+	}})
+
+	// t0: auth breaches -> pending.
+	writeErrSpan("auth", t0.Add(-5*time.Second), 1)
+	mgr.EvaluateOnce(t.Context(), t0)
+	if got := mgr.Statuses()[0]; got.State != StatePending || got.MatchingGroup != "auth" {
+		t.Fatalf("t0 status = %+v, want pending auth", got)
+	}
+
+	// t0+30s: auth outside 20s window, checkout breaches -> checkout must start its own pending timer.
+	t30 := t0.Add(30 * time.Second)
+	writeErrSpan("checkout", t30.Add(-5*time.Second), 2)
+	mgr.EvaluateOnce(t.Context(), t30)
+	if got := mgr.Statuses()[0]; got.State != StatePending || got.MatchingGroup != "checkout" {
+		t.Fatalf("t30 status = %+v, want pending checkout", got)
+	}
+
+	// t0+60s: only 30s since checkout started pending -> MUST still be pending (not firing!).
+	t60 := t0.Add(60 * time.Second)
+	writeErrSpan("checkout", t60.Add(-5*time.Second), 3)
+	mgr.EvaluateOnce(t.Context(), t60)
+	if got := mgr.Statuses()[0]; got.State != StatePending || got.MatchingGroup != "checkout" {
+		t.Fatalf("t60 status = %+v, want pending checkout (for=60s not elapsed)", got)
+	}
+
+	// t0+90s: 60s elapsed for checkout -> checkout fires!
+	t90 := t0.Add(90 * time.Second)
+	writeErrSpan("checkout", t90.Add(-5*time.Second), 4)
+	mgr.EvaluateOnce(t.Context(), t90)
+	if got := mgr.Statuses()[0]; got.State != StateFiring || got.MatchingGroup != "checkout" {
+		t.Fatalf("t90 status = %+v, want firing checkout", got)
+	}
+
+	// t0+120s: checkout recovers, billing breaches -> checkout must emit resolved webhook while billing enters pending.
+	t120 := t0.Add(120 * time.Second)
+	writeErrSpan("billing", t120.Add(-5*time.Second), 5)
+	mgr.EvaluateOnce(t.Context(), t120)
+	if got := mgr.Statuses()[0]; got.State != StatePending || got.MatchingGroup != "billing" {
+		t.Fatalf("t120 status = %+v, want pending billing", got)
+	}
+
+	mu.Lock()
+	gotEvents := append([]WebhookPayload(nil), events...)
+	mu.Unlock()
+	if len(gotEvents) != 2 || gotEvents[0].Status != "firing" || gotEvents[0].Group != "checkout" || gotEvents[1].Status != "resolved" || gotEvents[1].Group != "checkout" {
+		t.Fatalf("unexpected webhook sequence: %+v", gotEvents)
 	}
 }

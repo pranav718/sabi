@@ -448,3 +448,33 @@ func TestCLILogsMetricsAndTopology(t *testing.T) {
 		t.Fatal("expected error for negative topology since")
 	}
 }
+
+func TestCLIAuditRegressions(t *testing.T) {
+	// 1. sabi trace validates trace IDs before building URL path (preventing '..' path traversal).
+	if _, err := runCLICmd(t.Context(), "trace", "--addr", "http://127.0.0.1:1", ".."); err == nil || !strings.Contains(err.Error(), "invalid trace ID") {
+		t.Fatalf("expected invalid trace ID error for '..', got %v", err)
+	}
+
+	// 2. sabi status --json handles non-JSON /healthz proxy responses cleanly.
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/healthz":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("OK\n"))
+		case "/api/stats":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"local_segments":0}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer proxySrv.Close()
+
+	out, err := runCLICmd(t.Context(), "status", "--addr", proxySrv.URL, "--json")
+	if err != nil {
+		t.Fatalf("sabi status --json failed on non-JSON /healthz: %v", err)
+	}
+	if !strings.Contains(out, `"health": "OK"`) {
+		t.Fatalf("unexpected status --json output:\n%s", out)
+	}
+}
