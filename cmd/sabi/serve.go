@@ -184,7 +184,7 @@ func buildStorageOptions(opts serveOptions, logErr func(string, error)) (storage
 	case opts.s3Bucket != "":
 		if opts.s3Endpoint != "" {
 			u, err := url.Parse(opts.s3Endpoint)
-			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 				return storage.Options{}, fmt.Errorf("invalid --s3-endpoint %q: must be an http or https URL with a host", opts.s3Endpoint)
 			}
 		} else if opts.s3Region == "" {
@@ -446,8 +446,23 @@ func serve(ctx context.Context, opts serveOptions, out io.Writer) (err error) {
 		handler.SetAlertStatuses(mgr.Statuses)
 		stopAlerts = mgr.Start(ctx)
 	}
-	apiHTTP := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
-	otlpHTTP := &http.Server{Handler: ingest.NewHTTPServer(handler, 0).Handler(), ReadHeaderTimeout: 10 * time.Second}
+	srvCtx, srvCancel := context.WithCancel(context.Background())
+	defer srvCancel()
+	baseCtx := func(net.Listener) context.Context { return srvCtx }
+	apiHTTP := &http.Server{
+		Handler:           handler,
+		BaseContext:       baseCtx,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	otlpHTTP := &http.Server{
+		Handler:           ingest.NewHTTPServer(handler, 0).Handler(),
+		BaseContext:       baseCtx,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 	grpcServer := ingest.NewGRPCServer(handler)
 	failures := make(chan error, len(listeners))
 	go func() { failures <- apiHTTP.Serve(listeners[0]) }()
@@ -458,9 +473,11 @@ func serve(ctx context.Context, opts serveOptions, out io.Writer) (err error) {
 	case <-ctx.Done():
 	case err = <-failures:
 	}
-	stopAlerts()
 	handler.Close()
-	return errors.Join(err, shutdown(grpcServer, apiHTTP, otlpHTTP))
+	srvCancel()
+	shutdownErr := shutdown(grpcServer, apiHTTP, otlpHTTP)
+	stopAlerts()
+	return errors.Join(err, shutdownErr)
 }
 
 func shutdown(grpcServer *ingest.GRPCServer, servers ...*http.Server) error {
@@ -483,6 +500,7 @@ func shutdown(grpcServer *ingest.GRPCServer, servers ...*http.Server) error {
 	case <-grpcDone:
 	case <-ctx.Done():
 		grpcServer.Stop()
+		<-grpcDone
 		err = ctx.Err()
 	}
 	for range servers {
