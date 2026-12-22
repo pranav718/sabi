@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/pranav718/sabi/internal/alerts"
 	"github.com/pranav718/sabi/internal/model"
 	"github.com/pranav718/sabi/internal/query"
 	"github.com/pranav718/sabi/internal/topology"
@@ -283,4 +284,19 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 		TailSubscribers:  ts.Subscribers,
 		TailDropped:      ts.Dropped,
 	})
+}
+
+func (s *Server) alerts(w http.ResponseWriter, _ *http.Request) {
+	s.alertsMu.RLock()
+	fn := s.alertsFn
+	s.alertsMu.RUnlock()
+
+	var rules []alerts.RuleStatus
+	if fn != nil {
+		rules = fn()
+	}
+	if rules == nil {
+		rules = []alerts.RuleStatus{}
+	}
+	respond(w, http.StatusOK, map[string]any{"rules": rules})
 }

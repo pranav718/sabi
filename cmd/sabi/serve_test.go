@@ -719,3 +719,61 @@ func TestServeColdTierAndFlags(t *testing.T) {
 		t.Fatal("shutdown timed out")
 	}
 }
+
+func TestServeWithAlertsConfig(t *testing.T) {
+	dir := t.TempDir()
+	badPath := filepath.Join(dir, "bad-alerts.json")
+	if err := os.WriteFile(badPath, []byte(`{"rules":[{"name":"x","query":"status=error","condition":"invalid","threshold":1}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := serve(t.Context(), serveOptions{
+		dataDir: dir, apiAddr: "127.0.0.1:0", grpcAddr: "127.0.0.1:0", httpAddr: "127.0.0.1:0",
+		tailCapacity: 4, alertsConfig: badPath,
+	}, io.Discard); err == nil {
+		t.Fatal("expected invalid alerts-config error")
+	}
+
+	cfgPath := filepath.Join(dir, "alerts.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"rules":[{"name":"errors","query":"status=error","interval":"20ms","condition":"gt","threshold":0}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	log := make(startupLog, 1)
+	cmd := newRootCmd()
+	cmd.SetArgs([]string{
+		"serve", "--data-dir", dir,
+		"--api-addr", "127.0.0.1:0", "--otlp-grpc-addr", "127.0.0.1:0", "--otlp-http-addr", "127.0.0.1:0",
+		"--alerts-config", cfgPath,
+	})
+	cmd.SetErr(log)
+	done := make(chan error, 1)
+	go func() { done <- cmd.ExecuteContext(ctx) }()
+
+	var apiAddr, grpcAddr, httpAddr string
+	select {
+	case line := <-log:
+		if _, err := fmt.Sscanf(line, "sabi api=%s otlp-grpc=%s otlp-http=%s", &apiAddr, &grpcAddr, &httpAddr); err != nil {
+			t.Fatalf("startup: %q: %v", line, err)
+		}
+	case err := <-done:
+		t.Fatalf("serve failed: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+
+	resp, err := http.Get("http://" + apiAddr + "/api/alerts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"errors"`) {
+		t.Fatalf("unexpected /api/alerts response: %d %s", resp.StatusCode, body)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
