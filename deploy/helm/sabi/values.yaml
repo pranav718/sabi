@@ -1,0 +1,57 @@
+image:
+  repository: ghcr.io/pranav718/sabi
+  tag: ""
+  pullPolicy: IfNotPresent
+
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+service:
+  type: ClusterIP
+  apiPort: 8080
+  otlpGrpcPort: 4317
+  otlpHttpPort: 4318
+
+persistence:
+  enabled: true
+  storageClassName: ""
+  accessModes:
+    - ReadWriteOnce
+  size: 10Gi
+
+sabi:
+  walSync: batch
+  retention: ""
+  maxDiskBytes: 0
+  coldTierAfter: ""
+  s3:
+    bucket: ""
+    region: ""
+    endpoint: ""
+    prefix: ""
+    pathStyle: false
+    existingSecret: ""
+    accessKeyKey: access-key-id
+    secretKeyKey: secret-access-key
+  extraArgs: []
+
+alerts:
+  enabled: false
+  rules: []
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    memory: 1Gi
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}

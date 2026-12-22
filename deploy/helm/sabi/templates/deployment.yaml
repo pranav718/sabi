@@ -1,0 +1,145 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "sabi.fullname" . }}
+  labels:
+    {{- include "sabi.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "sabi.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "sabi.selectorLabels" . | nindent 8 }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "sabi.serviceAccountName" . }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+      containers:
+        - name: sabi
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - serve
+            - --data-dir=/var/lib/sabi
+            - --api-addr=0.0.0.0:8080
+            - --otlp-grpc-addr=0.0.0.0:4317
+            - --otlp-http-addr=0.0.0.0:4318
+            - --wal-sync={{ .Values.sabi.walSync }}
+            {{- if .Values.sabi.retention }}
+            - --retention={{ .Values.sabi.retention }}
+            {{- end }}
+            {{- if gt (int .Values.sabi.maxDiskBytes) 0 }}
+            - --max-disk-bytes={{ int64 .Values.sabi.maxDiskBytes }}
+            {{- end }}
+            {{- if .Values.sabi.coldTierAfter }}
+            - --cold-tier-after={{ .Values.sabi.coldTierAfter }}
+            {{- end }}
+            {{- if .Values.sabi.s3.bucket }}
+            - --s3-bucket={{ .Values.sabi.s3.bucket }}
+            {{- end }}
+            {{- if .Values.sabi.s3.region }}
+            - --s3-region={{ .Values.sabi.s3.region }}
+            {{- end }}
+            {{- if .Values.sabi.s3.endpoint }}
+            - --s3-endpoint={{ .Values.sabi.s3.endpoint }}
+            {{- end }}
+            {{- if .Values.sabi.s3.prefix }}
+            - --s3-prefix={{ .Values.sabi.s3.prefix }}
+            {{- end }}
+            {{- if .Values.sabi.s3.pathStyle }}
+            - --s3-path-style
+            {{- end }}
+            {{- if .Values.alerts.enabled }}
+            - --alerts-config=/etc/sabi/alerts.json
+            {{- end }}
+            {{- range .Values.sabi.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          {{- if .Values.sabi.s3.existingSecret }}
+          env:
+            - name: SABI_S3_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.sabi.s3.existingSecret }}
+                  key: {{ .Values.sabi.s3.accessKeyKey }}
+            - name: SABI_S3_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.sabi.s3.existingSecret }}
+                  key: {{ .Values.sabi.s3.secretKeyKey }}
+          {{- end }}
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: otlp-grpc
+              containerPort: 4317
+              protocol: TCP
+            - name: otlp-http
+              containerPort: 4318
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/sabi
+            {{- if .Values.alerts.enabled }}
+            - name: alerts
+              mountPath: /etc/sabi
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: data
+          {{- if .Values.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "sabi.fullname" . }}-data
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        {{- if .Values.alerts.enabled }}
+        - name: alerts
+          configMap:
+            name: {{ include "sabi.fullname" . }}-alerts
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
