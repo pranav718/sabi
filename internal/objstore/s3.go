@@ -510,10 +510,14 @@ func (s *S3Store) List(ctx context.Context, prefix string) ([]ObjectInfo, error)
 			drainAndClose(resp.Body)
 			return nil, err
 		}
-		body, readErr := io.ReadAll(resp.Body)
+		const maxS3ListXMLBytes = 16 << 20
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxS3ListXMLBytes+1))
 		drainAndClose(resp.Body)
 		if readErr != nil {
 			return nil, readErr
+		}
+		if len(body) > maxS3ListXMLBytes {
+			return nil, fmt.Errorf("objstore: s3 list response exceeds %d bytes", maxS3ListXMLBytes)
 		}
 
 		var res listBucketResult
