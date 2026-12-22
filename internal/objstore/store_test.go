@@ -663,3 +663,32 @@ func BenchmarkS3StoreConcurrentGetRange(b *testing.B) {
 		}
 	})
 }
+
+func TestS3StoreListResponseTooLarge(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		chunk := bytes.Repeat([]byte("a"), 64<<10)
+		for written := 0; written <= (16<<20)+len(chunk); written += len(chunk) {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	store, err := NewS3Store(S3Config{
+		Endpoint:   srv.URL,
+		Region:     "us-east-1",
+		Bucket:     "test",
+		AccessKey:  "AKIA",
+		SecretKey:  "SECRET",
+		PathStyle:  true,
+		MaxRetries: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.List(t.Context(), "segments/"); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("expected size-limit error on oversized List response, got %v", err)
+	}
+}

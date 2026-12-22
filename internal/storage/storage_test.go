@@ -2,9 +2,11 @@ package storage
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"math"
 	"math/rand/v2"
 	"os"
@@ -16,8 +18,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pranav718/sabi/internal/encoding"
 	"github.com/pranav718/sabi/internal/ingest"
 	"github.com/pranav718/sabi/internal/model"
+	"github.com/pranav718/sabi/internal/objstore"
 	"github.com/pranav718/sabi/internal/wal"
 )
 
@@ -1483,5 +1487,89 @@ func TestEngineMaintenanceRestoresManifestSyncDegradedState(t *testing.T) {
 	}
 	if err := eng.Close(); err != nil {
 		t.Fatalf("Close after compaction recovery returned stale error: %v", err)
+	}
+}
+
+func TestCorruptUncompressedLenRejected(t *testing.T) {
+	dir := t.TempDir()
+	segDir, meta, err := WriteSegmentData(dir, 1, []model.Span{makeSpan(1)}, nil, nil, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origBytes, err := os.ReadFile(filepath.Join(segDir, segmentDataFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	footerLen := int(binary.LittleEndian.Uint32(origBytes[len(origBytes)-segmentTrailerSize : len(origBytes)-segmentTrailerSize+4]))
+	payloadEnd := len(origBytes) - segmentTrailerSize - footerLen
+
+	var targetKey string
+	for k := range meta.Blocks {
+		targetKey = k
+		break
+	}
+
+	for _, badLen := range []uint64{uint64(encoding.DefaultMaxDecompressSize) + 1, (uint64(1) << 63) + 1} {
+		corruptMeta := meta
+		corruptMeta.Blocks = make(map[string]BlockRange, len(meta.Blocks))
+		for k, v := range meta.Blocks {
+			if k == targetKey {
+				v.UncompressedLen = badLen
+			}
+			corruptMeta.Blocks[k] = v
+		}
+		footerJSON, err := json.Marshal(corruptMeta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rebuilt := append([]byte(nil), origBytes[:payloadEnd]...)
+		rebuilt = append(rebuilt, footerJSON...)
+		rebuilt = binary.LittleEndian.AppendUint32(rebuilt, uint32(len(footerJSON)))
+		rebuilt = binary.LittleEndian.AppendUint32(rebuilt, crc32.Checksum(footerJSON, segCastagnoli))
+		rebuilt = append(rebuilt, segmentFooterMagic...)
+
+		sub := t.TempDir()
+		if err := os.WriteFile(filepath.Join(sub, segmentDataFile), rebuilt, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if sr, err := OpenSegment(sub); !errors.Is(err, ErrCorruptSegment) {
+			if sr != nil {
+				_ = sr.Close()
+			}
+			t.Fatalf("badLen=%d OpenSegment err = %v, want ErrCorruptSegment", badLen, err)
+		}
+
+		store, err := objstore.NewLocalStore(filepath.Dir(sub))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cr := NewColdSegmentReader(store, ManifestSegment{
+			ObjectKey: filepath.Join(filepath.Base(sub), segmentDataFile),
+			SpanCount: meta.SpanCount,
+			Tier:      TierCold,
+		})
+		if _, err := cr.SpanIndex(t.Context()); !errors.Is(err, ErrCorruptSegment) {
+			t.Fatalf("badLen=%d cold loadMeta err = %v, want ErrCorruptSegment", badLen, err)
+		}
+	}
+
+	// Direct block reader guards must also reject mutated huge UncompressedLen.
+	sr, err := OpenSegment(segDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sr.Close()
+	br := sr.meta.Blocks[targetKey]
+	br.UncompressedLen = (uint64(1) << 63) + 1
+	sr.meta.Blocks[targetKey] = br
+	if _, _, err := sr.readBlockPooled(targetKey); !errors.Is(err, ErrCorruptSegment) {
+		t.Fatalf("readBlockPooled err = %v, want ErrCorruptSegment", err)
+	}
+	if _, err := sr.readBlockInto(targetKey, nil); !errors.Is(err, ErrCorruptSegment) {
+		t.Fatalf("readBlockInto err = %v, want ErrCorruptSegment", err)
+	}
+	if _, err := decodeColdBlock(targetKey, br, nil, nil); !errors.Is(err, ErrCorruptSegment) {
+		t.Fatalf("decodeColdBlock err = %v, want ErrCorruptSegment", err)
 	}
 }

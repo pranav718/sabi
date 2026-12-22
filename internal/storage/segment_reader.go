@@ -98,10 +98,8 @@ func OpenSegment(dir string) (*SegmentReader, error) {
 		return fail("invalid footer json")
 	}
 
-	for name, br := range meta.Blocks {
-		if br.Offset < uint64(len(segmentHeaderMagic)) || br.Offset+br.Length > uint64(footerStart) || br.Offset+br.Length < br.Offset {
-			return fail("block out of bounds: " + name)
-		}
+	if msg := validateSegmentBlocks(&meta, footerStart); msg != "" {
+		return fail(msg)
 	}
 
 	sr := &SegmentReader{
@@ -111,6 +109,18 @@ func OpenSegment(dir string) (*SegmentReader, error) {
 	}
 	sr.refs.Store(1)
 	return sr, nil
+}
+
+func validateSegmentBlocks(meta *SegmentMeta, footerStart int64) string {
+	for name, br := range meta.Blocks {
+		if br.Offset < uint64(len(segmentHeaderMagic)) || br.Offset+br.Length > uint64(footerStart) || br.Offset+br.Length < br.Offset {
+			return "block out of bounds: " + name
+		}
+		if br.UncompressedLen > uint64(encoding.DefaultMaxDecompressSize) {
+			return "block uncompressed size exceeds limit: " + name
+		}
+	}
+	return ""
 }
 
 func (sr *SegmentReader) Meta() SegmentMeta {
@@ -181,6 +191,9 @@ func (sr *SegmentReader) readBlockInto(name string, dst []byte) ([]byte, error) 
 	if !ok {
 		return nil, fmt.Errorf("%w: missing block %s", ErrCorruptSegment, name)
 	}
+	if br.UncompressedLen > uint64(encoding.DefaultMaxDecompressSize) {
+		return nil, fmt.Errorf("%w: block %s uncompressed size exceeds limit", ErrCorruptSegment, name)
+	}
 	comp := sr.data[br.Offset : br.Offset+br.Length]
 	if crc32.Checksum(comp, segCastagnoli) != br.CRC32 {
 		return nil, fmt.Errorf("%w: checksum mismatch in block %s", ErrCorruptSegment, name)
@@ -199,6 +212,9 @@ func (sr *SegmentReader) readBlockPooled(name string) ([]byte, func(), error) {
 	br, ok := sr.meta.Blocks[name]
 	if !ok {
 		return nil, nil, fmt.Errorf("%w: missing block %s", ErrCorruptSegment, name)
+	}
+	if br.UncompressedLen > uint64(encoding.DefaultMaxDecompressSize) {
+		return nil, nil, fmt.Errorf("%w: block %s uncompressed size exceeds limit", ErrCorruptSegment, name)
 	}
 	comp := sr.data[br.Offset : br.Offset+br.Length]
 	if crc32.Checksum(comp, segCastagnoli) != br.CRC32 {

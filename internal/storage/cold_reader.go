@@ -142,10 +142,8 @@ func (cr *ColdSegmentReader) loadMeta(ctx context.Context) (*SegmentMeta, error)
 	if err := json.Unmarshal(footerBytes, &meta); err != nil {
 		return nil, fmt.Errorf("%w: invalid cold footer json", ErrCorruptSegment)
 	}
-	for name, br := range meta.Blocks {
-		if br.Offset < uint64(len(segmentHeaderMagic)) || br.Offset+br.Length > uint64(footerStart) || br.Offset+br.Length < br.Offset {
-			return nil, fmt.Errorf("%w: cold block out of bounds: %s", ErrCorruptSegment, name)
-		}
+	if msg := validateSegmentBlocks(&meta, footerStart); msg != "" {
+		return nil, fmt.Errorf("%w: cold %s", ErrCorruptSegment, msg)
 	}
 
 	cr.mu.Lock()
@@ -170,6 +168,9 @@ func (cr *ColdSegmentReader) readBlock(ctx context.Context, meta *SegmentMeta, n
 }
 
 func decodeColdBlock(name string, br BlockRange, comp []byte, scratch *[]byte) ([]byte, error) {
+	if br.UncompressedLen > uint64(encoding.DefaultMaxDecompressSize) {
+		return nil, fmt.Errorf("%w: cold block %s uncompressed size exceeds limit", ErrCorruptSegment, name)
+	}
 	if uint64(len(comp)) != br.Length {
 		return nil, fmt.Errorf("%w: short cold block %s", ErrCorruptSegment, name)
 	}
