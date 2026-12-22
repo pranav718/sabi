@@ -62,67 +62,96 @@ type SegmentIndex struct {
 	Postings           *PostingsIndex
 }
 
+type SpanIndexBuilder struct {
+	idx         *SegmentIndex
+	fields      attributeFields
+	granuleRows uint32
+	rows        uint32
+}
+
+func NewSpanIndexBuilder(expectedRows, maxCardinality int, granuleRows uint32) *SpanIndexBuilder {
+	return &SpanIndexBuilder{
+		idx: &SegmentIndex{
+			GranuleRows:   granuleRows,
+			TraceBloom:    NewBloom(max(expectedRows, 1), DefaultBloomFPRate),
+			HighCardBloom: NewBloom(max(expectedRows, 1), DefaultBloomFPRate),
+			Postings:      NewPostingsIndex(uint32(max(expectedRows, 0)), maxCardinality),
+		},
+		fields:      make(attributeFields),
+		granuleRows: granuleRows,
+	}
+}
+
+func (b *SpanIndexBuilder) AddGranule(spans []model.Span) {
+	if len(spans) == 0 {
+		return
+	}
+	var gBloom *Bloom
+	if b.granuleRows > 0 {
+		gBloom = NewBloom(len(spans), DefaultBloomFPRate)
+		b.idx.GranuleTraceBlooms = append(b.idx.GranuleTraceBlooms, gBloom)
+	}
+	for i := range spans {
+		s := &spans[i]
+		rowID := b.rows
+		if rowID == 0 {
+			b.idx.MinTime = s.StartTime
+			b.idx.MaxTime = s.StartTime
+		} else {
+			if s.StartTime < b.idx.MinTime {
+				b.idx.MinTime = s.StartTime
+			}
+			if s.StartTime > b.idx.MaxTime {
+				b.idx.MaxTime = s.StartTime
+			}
+		}
+		if s.EndTime > b.idx.MaxTime {
+			b.idx.MaxTime = s.EndTime
+		}
+
+		if !s.TraceID.IsZero() {
+			b.idx.TraceBloom.AddTraceID(s.TraceID)
+			if gBloom != nil {
+				gBloom.AddTraceID(s.TraceID)
+			}
+		}
+
+		b.idx.Postings.addValue("service", s.ServiceName, rowID)
+		b.idx.Postings.addValue("name", s.Name, rowID)
+		b.idx.Postings.addValue("status", s.Status.String(), rowID)
+		b.idx.Postings.addValue("kind", s.Kind.String(), rowID)
+
+		b.idx.addTokens("tok.name", s.Name, rowID)
+		b.idx.addTokens("tok.status_msg", s.StatusMsg, rowID)
+		b.fields.add(b.idx, s.Attributes, rowID)
+		b.rows++
+	}
+}
+
+func (b *SpanIndexBuilder) Finish() *SegmentIndex {
+	b.idx.RowCount = b.rows
+	b.idx.Postings.SetRowCount(b.rows)
+	return b.idx
+}
+
 func BuildSpanIndex(spans []model.Span, maxCardinality int) *SegmentIndex {
 	return BuildSpanIndexWithGranules(spans, maxCardinality, 0)
 }
 
 func BuildSpanIndexWithGranules(spans []model.Span, maxCardinality int, granuleRows uint32) *SegmentIndex {
-	n := len(spans)
-	idx := &SegmentIndex{
-		RowCount:      uint32(n),
-		GranuleRows:   granuleRows,
-		TraceBloom:    NewBloom(max(n, 1), DefaultBloomFPRate),
-		HighCardBloom: NewBloom(max(n, 1), DefaultBloomFPRate),
-		Postings:      NewPostingsIndex(uint32(n), maxCardinality),
+	b := NewSpanIndexBuilder(len(spans), maxCardinality, granuleRows)
+	if len(spans) == 0 {
+		return b.Finish()
 	}
-	if n == 0 {
-		return idx
+	if granuleRows == 0 {
+		b.AddGranule(spans)
+		return b.Finish()
 	}
-
-	if granuleRows > 0 {
-		numGranules := (n + int(granuleRows) - 1) / int(granuleRows)
-		idx.GranuleTraceBlooms = make([]*Bloom, numGranules)
-		for g := 0; g < numGranules; g++ {
-			gRows := min(int(granuleRows), n-g*int(granuleRows))
-			idx.GranuleTraceBlooms[g] = NewBloom(max(gRows, 1), DefaultBloomFPRate)
-		}
+	step := int(granuleRows)
+	for start := 0; start < len(spans); start += step {
+		b.AddGranule(spans[start:min(start+step, len(spans))])
 	}
-
-	idx.MinTime = spans[0].StartTime
-	idx.MaxTime = spans[0].StartTime
-
-	fields := make(attributeFields)
-	for i := range spans {
-		s := &spans[i]
-		rowID := uint32(i)
-
-		if s.StartTime < idx.MinTime {
-			idx.MinTime = s.StartTime
-		}
-		if s.StartTime > idx.MaxTime {
-			idx.MaxTime = s.StartTime
-		}
-		if s.EndTime > idx.MaxTime {
-			idx.MaxTime = s.EndTime
-		}
-
-		if !s.TraceID.IsZero() {
-			idx.TraceBloom.AddTraceID(s.TraceID)
-			if granuleRows > 0 {
-				idx.GranuleTraceBlooms[i/int(granuleRows)].AddTraceID(s.TraceID)
-			}
-		}
-
-		idx.Postings.addValue("service", s.ServiceName, rowID)
-		idx.Postings.addValue("name", s.Name, rowID)
-		idx.Postings.addValue("status", s.Status.String(), rowID)
-		idx.Postings.addValue("kind", s.Kind.String(), rowID)
-
-		idx.addTokens("tok.name", s.Name, rowID)
-		idx.addTokens("tok.status_msg", s.StatusMsg, rowID)
-		fields.add(idx, s.Attributes, rowID)
-	}
-	return idx
+	return b.Finish()
 }
 
 func BuildLogIndex(logs []model.LogRecord, maxCardinality int) *SegmentIndex {
