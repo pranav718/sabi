@@ -692,3 +692,79 @@ func TestS3StoreListResponseTooLarge(t *testing.T) {
 		t.Fatalf("expected size-limit error on oversized List response, got %v", err)
 	}
 }
+
+func TestObjStoreAuditRegressions(t *testing.T) {
+	ctx := t.Context()
+
+	// 1. LocalStore: GetRange clamps allocation to file size, validates key on length=0, Get rejects dirs, List normalizes prefix.
+	local, err := NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := local.Put(ctx, "dir/file.bin", bytes.NewReader([]byte("hello")), 5); err != nil {
+		t.Fatal(err)
+	}
+	got, err := local.GetRange(ctx, "dir/file.bin", 0, 1<<40)
+	if err != nil || string(got) != "hello" {
+		t.Fatalf("LocalStore.GetRange huge length: got=%q err=%v", got, err)
+	}
+	if _, err := local.GetRange(ctx, "../escape", 0, 0); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("LocalStore.GetRange length=0 invalid key: got %v, want ErrInvalidKey", err)
+	}
+	if _, err := local.Get(ctx, "dir"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("LocalStore.Get on directory: got %v, want ErrNotFound", err)
+	}
+	listed, err := local.List(ctx, "/dir/")
+	if err != nil || len(listed) != 1 || listed[0].Key != "dir/file.bin" {
+		t.Fatalf("LocalStore.List normalized prefix: got %+v err=%v", listed, err)
+	}
+	if _, err := local.List(ctx, "../dir"); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("LocalStore.List traversal prefix: got %v, want ErrInvalidKey", err)
+	}
+
+	// 2. S3Store: 0-byte Put sends Content-Length: 0 (no chunked transfer), List query encodes spaces as %20, repeated token errors.
+	var sawPutLen int64 = -1
+	var sawPutTE []string
+	var sawListRawQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPut:
+			sawPutLen = r.ContentLength
+			sawPutTE = r.TransferEncoding
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			sawListRawQuery = r.URL.RawQuery
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>same-tok</NextContinuationToken></ListBucketResult>`))
+		}
+	}))
+	defer srv.Close()
+
+	s3s, err := NewS3Store(S3Config{
+		Endpoint:   srv.URL + "?ignored=1#frag",
+		Region:     "us-east-1",
+		Bucket:     "test",
+		AccessKey:  "AKIA",
+		SecretKey:  "SECRET",
+		PathStyle:  true,
+		MaxRetries: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s3s.Put(ctx, "empty.bin", bytes.NewReader(nil), 0); err != nil {
+		t.Fatalf("S3Store 0-byte Put: %v", err)
+	}
+	if sawPutLen != 0 || len(sawPutTE) != 0 {
+		t.Fatalf("S3Store 0-byte Put sent ContentLength=%d TransferEncoding=%v, want 0 and none", sawPutLen, sawPutTE)
+	}
+	if _, err := s3s.GetRange(ctx, "../escape", 0, 0); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("S3Store.GetRange length=0 invalid key: got %v, want ErrInvalidKey", err)
+	}
+	if _, err := s3s.List(ctx, "my prefix"); err == nil || !strings.Contains(err.Error(), "repeated continuation token") {
+		t.Fatalf("expected repeated continuation token error, got %v", err)
+	}
+	if !strings.Contains(sawListRawQuery, "prefix=my%20prefix") || strings.Contains(sawListRawQuery, "ignored=1") {
+		t.Fatalf("unexpected List RawQuery: %q", sawListRawQuery)
+	}
+}

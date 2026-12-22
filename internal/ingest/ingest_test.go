@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -507,5 +509,125 @@ func TestNormalizeEventsAndLinksProtobufAndJSON(t *testing.T) {
 	}
 	if len(gotJSON.Links) != 1 || gotJSON.Links[0].TraceID != gotPB.Links[0].TraceID || gotJSON.Links[0].SpanID != gotPB.Links[0].SpanID {
 		t.Fatalf("unexpected json links: %+v", gotJSON.Links)
+	}
+}
+
+func TestIngestAuditRegressions(t *testing.T) {
+	// 1. Snake_case trace_id / span_id / parent_span_id in OTLP JSON are preserved, and trailing JSON is rejected.
+	snakeBody := `{
+		"resource_spans": [{
+			"resource": {"attributes": [{"key": "service.name", "value": {"string_value": "orders"}}]},
+			"scope_spans": [{
+				"spans": [{
+					"trace_id": "0102030405060708090a0b0c0d0e0f10",
+					"span_id": "1112131415161718",
+					"parent_span_id": "2122232425262728",
+					"name": "GET /orders",
+					"start_time_unix_nano": "100",
+					"end_time_unix_nano": "200"
+				}]
+			}]
+		}]
+	}`
+	sink := &memSink{}
+	srv := NewHTTPServer(sink, 0)
+	req := httptest.NewRequest(http.MethodPost, "/v1/traces", bytes.NewBufferString(snakeBody))
+	req.Header.Set("Content-Type", contentTypeJSON)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || len(sink.spans) != 1 {
+		t.Fatalf("snake_case JSON failed: code=%d spans=%d body=%s", rec.Code, len(sink.spans), rec.Body.String())
+	}
+	wantTID, _ := model.ParseTraceID("0102030405060708090a0b0c0d0e0f10")
+	wantSID, _ := model.ParseSpanID("1112131415161718")
+	wantPID, _ := model.ParseSpanID("2122232425262728")
+	if sink.spans[0].TraceID != wantTID || sink.spans[0].SpanID != wantSID || sink.spans[0].ParentSpanID != wantPID {
+		t.Fatalf("snake_case IDs zeroed/mismatched: %+v", sink.spans[0])
+	}
+
+	trailReq := httptest.NewRequest(http.MethodPost, "/v1/traces", bytes.NewBufferString("{}{trailing"))
+	trailReq.Header.Set("Content-Type", contentTypeJSON)
+	trailRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(trailRec, trailReq)
+	if trailRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on trailing JSON, got %d", trailRec.Code)
+	}
+
+	// 2. High-bit timestamps clamp to MaxInt64, invalid enums clamp safely, and span attrs win over 1024 resource attrs.
+	resAttrs := make([]*commonv1.KeyValue, model.MaxAttrCount)
+	for i := range resAttrs {
+		resAttrs[i] = strKV(fmt.Sprintf("res.%d", i), "r")
+	}
+	spans := NormalizeTraces(&collectortracev1.ExportTraceServiceRequest{
+		ResourceSpans: []*tracev1.ResourceSpans{{
+			Resource: &resourcev1.Resource{Attributes: resAttrs},
+			ScopeSpans: []*tracev1.ScopeSpans{{
+				Spans: []*tracev1.Span{{
+					Name:              "clamped",
+					StartTimeUnixNano: math.MaxUint64,
+					EndTimeUnixNano:   math.MaxUint64,
+					Kind:              tracev1.Span_SpanKind(258),
+					Status:            &tracev1.Status{Code: tracev1.Status_StatusCode(258)},
+					Attributes: []*commonv1.KeyValue{
+						strKV("span.priority", "kept"),
+						{Key: "empty.any", Value: &commonv1.AnyValue{}},
+					},
+				}},
+			}},
+		}},
+	})
+	if len(spans) != 1 {
+		t.Fatalf("expected 1 span, got %d", len(spans))
+	}
+	s := spans[0]
+	if s.StartTime != math.MaxInt64 || s.EndTime != math.MaxInt64 {
+		t.Fatalf("timestamps wrapped: start=%d end=%d", s.StartTime, s.EndTime)
+	}
+	if s.Kind != model.SpanKindUnspecified || s.Status != model.StatusUnset {
+		t.Fatalf("enums wrapped: kind=%v status=%v", s.Kind, s.Status)
+	}
+	if attr, ok := model.FindAttr(s.Attributes, "span.priority"); !ok || attr.StrVal != "kept" {
+		t.Fatalf("span attr dropped under 1024 resource attrs")
+	}
+	if _, ok := model.FindAttr(s.Attributes, "empty.any"); !ok {
+		t.Fatalf("empty AnyValue attribute was dropped")
+	}
+
+	logs := NormalizeLogs(&collectorlogsv1.ExportLogsServiceRequest{
+		ResourceLogs: []*logsv1.ResourceLogs{{
+			ScopeLogs: []*logsv1.ScopeLogs{{
+				LogRecords: []*logsv1.LogRecord{{
+					SeverityNumber: logsv1.SeverityNumber(-1),
+					TimeUnixNano:   math.MaxUint64,
+				}},
+			}},
+		}},
+	})
+	if len(logs) != 1 || logs[0].Severity != model.SeverityUnspecified || logs[0].Timestamp != math.MaxInt64 {
+		t.Fatalf("log clamp failed: %+v", logs)
+	}
+
+	// 3. ExponentialHistogram metrics normalize to MetricHistogram.
+	sumVal := 42.5
+	metrics := NormalizeMetrics(&collectormetricsv1.ExportMetricsServiceRequest{
+		ResourceMetrics: []*metricsv1.ResourceMetrics{{
+			ScopeMetrics: []*metricsv1.ScopeMetrics{{
+				Metrics: []*metricsv1.Metric{{
+					Name: "http.exp_duration",
+					Data: &metricsv1.Metric_ExponentialHistogram{
+						ExponentialHistogram: &metricsv1.ExponentialHistogram{
+							DataPoints: []*metricsv1.ExponentialHistogramDataPoint{{
+								TimeUnixNano: 1000,
+								Sum:          &sumVal,
+								Count:        3,
+							}},
+						},
+					},
+				}},
+			}},
+		}},
+	})
+	if len(metrics) != 1 || metrics[0].Type != model.MetricHistogram || metrics[0].Value != 42.5 {
+		t.Fatalf("ExponentialHistogram normalization failed: %+v", metrics)
 	}
 }
