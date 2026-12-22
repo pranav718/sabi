@@ -62,15 +62,15 @@ type SegmentIndex struct {
 	Postings           *PostingsIndex
 }
 
-type SpanIndexBuilder struct {
+type segmentIndexBuilder struct {
 	idx         *SegmentIndex
 	fields      attributeFields
 	granuleRows uint32
 	rows        uint32
 }
 
-func NewSpanIndexBuilder(expectedRows, maxCardinality int, granuleRows uint32) *SpanIndexBuilder {
-	return &SpanIndexBuilder{
+func newSegmentIndexBuilder(expectedRows, maxCardinality int, granuleRows uint32) segmentIndexBuilder {
+	return segmentIndexBuilder{
 		idx: &SegmentIndex{
 			GranuleRows:   granuleRows,
 			TraceBloom:    NewBloom(max(expectedRows, 1), DefaultBloomFPRate),
@@ -82,15 +82,26 @@ func NewSpanIndexBuilder(expectedRows, maxCardinality int, granuleRows uint32) *
 	}
 }
 
+func (b *segmentIndexBuilder) granuleBloom(n int) *Bloom {
+	if b.granuleRows == 0 {
+		return nil
+	}
+	bloom := NewBloom(n, DefaultBloomFPRate)
+	b.idx.GranuleTraceBlooms = append(b.idx.GranuleTraceBlooms, bloom)
+	return bloom
+}
+
+type SpanIndexBuilder struct{ segmentIndexBuilder }
+
+func NewSpanIndexBuilder(expectedRows, maxCardinality int, granuleRows uint32) *SpanIndexBuilder {
+	return &SpanIndexBuilder{newSegmentIndexBuilder(expectedRows, maxCardinality, granuleRows)}
+}
+
 func (b *SpanIndexBuilder) AddGranule(spans []model.Span) {
 	if len(spans) == 0 {
 		return
 	}
-	var gBloom *Bloom
-	if b.granuleRows > 0 {
-		gBloom = NewBloom(len(spans), DefaultBloomFPRate)
-		b.idx.GranuleTraceBlooms = append(b.idx.GranuleTraceBlooms, gBloom)
-	}
+	gBloom := b.granuleBloom(len(spans))
 	for i := range spans {
 		s := &spans[i]
 		rowID := b.rows
@@ -128,7 +139,7 @@ func (b *SpanIndexBuilder) AddGranule(spans []model.Span) {
 	}
 }
 
-func (b *SpanIndexBuilder) Finish() *SegmentIndex {
+func (b *segmentIndexBuilder) Finish() *SegmentIndex {
 	b.idx.RowCount = b.rows
 	b.idx.Postings.SetRowCount(b.rows)
 	return b.idx
@@ -154,30 +165,35 @@ func BuildSpanIndexWithGranules(spans []model.Span, maxCardinality int, granuleR
 	return b.Finish()
 }
 
-func BuildLogIndex(logs []model.LogRecord, maxCardinality int) *SegmentIndex {
-	n := len(logs)
-	idx := &SegmentIndex{
-		RowCount:      uint32(n),
-		TraceBloom:    NewBloom(max(n, 1), DefaultBloomFPRate),
-		HighCardBloom: NewBloom(max(n, 1), DefaultBloomFPRate),
-		Postings:      NewPostingsIndex(uint32(n), maxCardinality),
-	}
-	if n == 0 {
-		return idx
-	}
+type LogIndexBuilder struct{ segmentIndexBuilder }
 
-	hasTime := false
-	fields := make(attributeFields)
+func NewLogIndexBuilder(expectedRows, maxCardinality int, granuleRows uint32) *LogIndexBuilder {
+	return &LogIndexBuilder{newSegmentIndexBuilder(expectedRows, maxCardinality, granuleRows)}
+}
+
+func BuildLogIndex(logs []model.LogRecord, maxCardinality int) *SegmentIndex {
+	b := NewLogIndexBuilder(len(logs), maxCardinality, 0)
+	b.AddGranule(logs)
+	return b.Finish()
+}
+
+func (b *LogIndexBuilder) AddGranule(logs []model.LogRecord) {
+	if len(logs) == 0 {
+		return
+	}
+	idx := b.idx
+	gBloom := b.granuleBloom(len(logs))
 	for i := range logs {
 		l := &logs[i]
-		rowID := uint32(i)
+		rowID := b.rows
+		b.rows++
 
 		ts := l.Timestamp
 		if ts == 0 {
 			ts = l.ObservedTime
 		}
-		if !hasTime {
-			idx.MinTime, idx.MaxTime, hasTime = ts, ts, true
+		if rowID == 0 {
+			idx.MinTime, idx.MaxTime = ts, ts
 		} else {
 			if ts < idx.MinTime {
 				idx.MinTime = ts
@@ -189,15 +205,17 @@ func BuildLogIndex(logs []model.LogRecord, maxCardinality int) *SegmentIndex {
 
 		if !l.TraceID.IsZero() {
 			idx.TraceBloom.AddTraceID(l.TraceID)
+			if gBloom != nil {
+				gBloom.AddTraceID(l.TraceID)
+			}
 		}
 
 		idx.Postings.addValue("service", l.ServiceName, rowID)
 		idx.Postings.addValue("severity", l.Severity.String(), rowID)
 
 		idx.addTokens("tok.body", l.Body, rowID)
-		fields.add(idx, l.Attributes, rowID)
+		b.fields.add(idx, l.Attributes, rowID)
 	}
-	return idx
 }
 
 func (idx *SegmentIndex) addTokens(field, text string, row uint32) {

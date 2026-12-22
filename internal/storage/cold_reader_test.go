@@ -203,9 +203,9 @@ func (store failLargeRange) GetRange(ctx context.Context, key string, offset, le
 func TestColdFallbackReadError(t *testing.T) {
 	reader, store, _ := coldFixture(t)
 	reader.store = failLargeRange{store}
-	block := reader.meta.Blocks[colLogTraceID]
+	block := reader.meta.Blocks[granuleBlockName(colLogTraceID, 0)]
 	block.Length = (4 << 20) + 1
-	reader.meta.Blocks[colLogTraceID] = block
+	reader.meta.Blocks[granuleBlockName(colLogTraceID, 0)] = block
 	if _, err := reader.ReadLogs(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("large column timeout: %v", err)
 	}

@@ -137,7 +137,7 @@ func (e *Engine) projectSpans(ctx context.Context, start, end int64, expr *index
 	var activeCold []*ColdSegmentReader
 	for _, cr := range cold {
 		ms := cr.manifestSeg
-		if !outsideSpanWindow(ms.SpanCount, ms.MinTime, ms.MaxTime, start, end) {
+		if !outsideTimeWindow(ms.SpanCount, ms.MinTime, ms.MaxTime, start, end) {
 			activeCold = append(activeCold, cr)
 		}
 	}
@@ -185,7 +185,7 @@ func (e *Engine) projectSpans(ctx context.Context, start, end int64, expr *index
 			return err
 		}
 		meta := &sr.meta
-		if outsideSpanWindow(meta.SpanCount, meta.MinTime, meta.MaxTime, start, end) {
+		if outsideTimeWindow(meta.SpanCount, meta.MinTime, meta.MaxTime, start, end) {
 			continue
 		}
 		var idx *index.SegmentIndex
@@ -227,7 +227,7 @@ func (e *Engine) projectSpans(ctx context.Context, start, end int64, expr *index
 	return ctx.Err()
 }
 
-func outsideSpanWindow(n uint32, minTime, maxTime, start, end int64) bool {
+func outsideTimeWindow(n uint32, minTime, maxTime, start, end int64) bool {
 	return n == 0 || start != 0 && maxTime < start || end != 0 && minTime > end
 }
 

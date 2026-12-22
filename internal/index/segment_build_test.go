@@ -188,3 +188,30 @@ func TestSpanIndexBuilderParity(t *testing.T) {
 		}
 	}
 }
+
+func TestLogIndexBuilderGranules(t *testing.T) {
+	logs := []model.LogRecord{
+		{Timestamp: 30, ServiceName: "edge", TraceID: model.TraceID{1}},
+		{Timestamp: 50, ServiceName: "db"},
+		{ObservedTime: 5, ServiceName: "edge", TraceID: model.TraceID{2}},
+	}
+	b := NewLogIndexBuilder(len(logs), DefaultMaxFieldCardinality, 2)
+	b.AddGranule(logs[:2])
+	b.AddGranule(nil)
+	b.AddGranule(logs[2:])
+	raw, err := b.Finish().MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := UnmarshalSegmentIndex(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, exact := idx.EvalRows(Eq("service", "edge"))
+	if !exact || !slices.Equal(rows, []uint32{0, 2}) || idx.MinTime != 5 || idx.MaxTime != 50 || idx.RowCount != 3 {
+		t.Fatalf("rows %v exact %v index %+v", rows, exact, idx)
+	}
+	if idx.GranuleRows != 2 || len(idx.GranuleTraceBlooms) != 2 || !idx.MayContainTraceIDInGranule(1, logs[2].TraceID) {
+		t.Fatal("missing granule trace bloom")
+	}
+}

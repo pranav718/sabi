@@ -23,12 +23,13 @@ import (
 )
 
 type SegmentReader struct {
-	dir             string
-	meta            SegmentMeta
-	data            []byte
-	refs            atomic.Int32
-	closed          atomic.Bool
-	deleteOnRelease atomic.Bool
+	dir               string
+	meta              SegmentMeta
+	data              []byte
+	refs              atomic.Int32
+	closed            atomic.Bool
+	deleteOnRelease   atomic.Bool
+	compactionLimited bool // protected by Engine.mu
 
 	mu       sync.Mutex
 	unmapped bool
@@ -136,55 +137,32 @@ func validateSegmentBlocks(meta *SegmentMeta, footerStart int64) string {
 			return "overlapping block ranges"
 		}
 	}
-	if meta.SpanCount > 0 {
-		if meta.SpanGranules > 0 {
-			if meta.SpanGranuleRows == 0 || meta.SpanGranuleRows > encoding.MaxEncodedCount {
-				return "invalid span granule rows"
-			}
-			wantGranules := (uint64(meta.SpanCount)-1)/uint64(meta.SpanGranuleRows) + 1
-			if uint64(meta.SpanGranules) != wantGranules {
-				return "span granule count mismatch"
-			}
-			for g := uint32(0); g < meta.SpanGranules; g++ {
-				start := uint64(g) * uint64(meta.SpanGranuleRows)
-				rem := uint64(meta.SpanCount) - start
-				if rem > uint64(meta.SpanGranuleRows) {
-					rem = uint64(meta.SpanGranuleRows)
-				}
-				name := granuleBlockName(colSpanTraceID, int(g))
-				br, ok := meta.Blocks[name]
-				if !ok || br.UncompressedLen != rem*16 {
-					return "span trace id block mismatch: " + name
-				}
-			}
-		} else {
-			if meta.SpanCount > encoding.MaxEncodedCount {
-				return "span count exceeds limit"
-			}
-			br, ok := meta.Blocks[colSpanTraceID]
-			if !ok || br.UncompressedLen != uint64(meta.SpanCount)*16 {
-				return "span trace id block mismatch: " + colSpanTraceID
-			}
-		}
-	} else if meta.SpanGranules > 0 {
-		return "non-zero span granules with zero span count"
+	if msg := validateGranules(meta, meta.SpanCount, meta.SpanGranules, meta.SpanGranuleRows, colSpanTraceID, 16); msg != "" {
+		return msg
 	}
-	if meta.LogCount > 0 {
-		if meta.LogCount > encoding.MaxEncodedCount {
-			return "log count exceeds limit"
-		}
-		br, ok := meta.Blocks[colLogTraceID]
-		if !ok || br.UncompressedLen != uint64(meta.LogCount)*16 {
-			return "log trace id block mismatch: " + colLogTraceID
-		}
+	if msg := validateGranules(meta, meta.LogCount, meta.LogGranules, meta.LogGranuleRows, colLogTraceID, 16); msg != "" {
+		return msg
 	}
-	if meta.MetricCount > 0 {
-		if meta.MetricCount > encoding.MaxEncodedCount {
-			return "metric count exceeds limit"
+	return validateGranules(meta, meta.MetricCount, meta.MetricGranules, meta.MetricGranuleRows, colMetricType, 1)
+}
+
+func validateGranules(meta *SegmentMeta, count, granules, rows uint32, col string, width uint64) string {
+	if granules == 0 {
+		if rows != 0 {
+			return "unexpected granule rows for legacy layout: " + col
 		}
-		br, ok := meta.Blocks[colMetricType]
-		if !ok || br.UncompressedLen != uint64(meta.MetricCount) {
-			return "metric type block mismatch: " + colMetricType
+		if count > encoding.MaxEncodedCount {
+			return "legacy row count exceeds limit: " + col
+		}
+	} else if count == 0 || rows == 0 || rows > encoding.MaxEncodedCount || granules != (count-1)/rows+1 {
+		return "invalid granule layout: " + col
+	}
+	layout := newGranuleLayout(count, granules, rows)
+	for g := range layout.count {
+		name := col + layout.suffix(g)
+		br, ok := meta.Blocks[name]
+		if !ok || br.UncompressedLen != uint64(layout.size(g))*width {
+			return "block row count mismatch: " + name
 		}
 	}
 	return ""
@@ -891,26 +869,6 @@ func (sr *SegmentReader) ReadSpans() ([]model.Span, error) {
 		out = out[:base+n]
 	}
 	return out, nil
-}
-
-func (sr *SegmentReader) ReadLogs() ([]model.LogRecord, error) {
-	n := int(sr.meta.LogCount)
-	if n == 0 {
-		return nil, nil
-	}
-	scratch := encoding.GetScratchBuf(0)
-	defer encoding.PutScratchBuf(scratch)
-	return decodeLogRecords(sr.localColumnReader(scratch, ""), n)
-}
-
-func (sr *SegmentReader) ReadMetrics() ([]model.MetricPoint, error) {
-	n := int(sr.meta.MetricCount)
-	if n == 0 {
-		return nil, nil
-	}
-	scratch := encoding.GetScratchBuf(0)
-	defer encoding.PutScratchBuf(scratch)
-	return decodeMetricPoints(sr.localColumnReader(scratch, ""), n)
 }
 
 func decodeAttrColumn(data []byte, expectedRows int) ([][]model.Attribute, error) {

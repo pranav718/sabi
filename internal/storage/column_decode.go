@@ -251,43 +251,44 @@ func readSpanIDsAndStatus(read func(string) ([]byte, error), out []model.Span) e
 	return nil
 }
 
-func decodeLogRecords(read func(string) ([]byte, error), n int) ([]model.LogRecord, error) {
+func decodeLogRecords(read func(string) ([]byte, error), out []model.LogRecord) error {
+	n := len(out)
 	rawTS, err := read(colLogTS)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	ts, err := encoding.DecodeTimestamps(rawTS)
 	if err != nil || len(ts) != n {
-		return nil, fmt.Errorf("%w: bad log timestamps", ErrCorruptSegment)
+		return fmt.Errorf("%w: bad log timestamps", ErrCorruptSegment)
 	}
 
 	rawObs, err := read(colLogObsTS)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	obs, err := encoding.DecodeTimestamps(rawObs)
 	if err != nil || len(obs) != n {
-		return nil, fmt.Errorf("%w: bad log observed timestamps", ErrCorruptSegment)
+		return fmt.Errorf("%w: bad log observed timestamps", ErrCorruptSegment)
 	}
 
 	traceIDs, err := read(colLogTraceID)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if len(traceIDs) != n*16 {
-		return nil, fmt.Errorf("%w: bad log trace ids", ErrCorruptSegment)
+		return fmt.Errorf("%w: bad log trace ids", ErrCorruptSegment)
 	}
-	out := make([]model.LogRecord, n)
+
 	for i := range out {
 		copy(out[i].TraceID[:], traceIDs[i*16:(i+1)*16])
 	}
 
 	spanIDs, err := read(colLogSpanID)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if len(spanIDs) != n*8 {
-		return nil, fmt.Errorf("%w: bad log span ids", ErrCorruptSegment)
+		return fmt.Errorf("%w: bad log span ids", ErrCorruptSegment)
 	}
 	for i := range out {
 		copy(out[i].SpanID[:], spanIDs[i*8:(i+1)*8])
@@ -295,46 +296,46 @@ func decodeLogRecords(read func(string) ([]byte, error), n int) ([]model.LogReco
 
 	rawSvc, err := read(colLogService)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	services, err := encoding.DecodeDict(rawSvc)
 	if err != nil || len(services) != n {
-		return nil, fmt.Errorf("%w: bad log services", ErrCorruptSegment)
+		return fmt.Errorf("%w: bad log services", ErrCorruptSegment)
 	}
 
 	rawSevText, err := read(colLogSevText)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	sevTexts, err := encoding.DecodeDict(rawSevText)
 	if err != nil || len(sevTexts) != n {
-		return nil, fmt.Errorf("%w: bad log severity text", ErrCorruptSegment)
+		return fmt.Errorf("%w: bad log severity text", ErrCorruptSegment)
 	}
 
 	rawBody, err := read(colLogBody)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	bodies, err := encoding.DecodeDict(rawBody)
 	if err != nil || len(bodies) != n {
-		return nil, fmt.Errorf("%w: bad log bodies", ErrCorruptSegment)
+		return fmt.Errorf("%w: bad log bodies", ErrCorruptSegment)
 	}
 
 	rawAttrs, err := read(colLogAttrs)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	attrs, err := decodeAttrColumn(rawAttrs, n)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	sevs, err := read(colLogSeverity)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if len(sevs) != n {
-		return nil, fmt.Errorf("%w: bad log severity", ErrCorruptSegment)
+		return fmt.Errorf("%w: bad log severity", ErrCorruptSegment)
 	}
 
 	for i := 0; i < n; i++ {
@@ -347,64 +348,64 @@ func decodeLogRecords(read func(string) ([]byte, error), n int) ([]model.LogReco
 		l.Severity = model.Severity(sevs[i])
 		l.Attributes = attrs[i]
 	}
-	return out, nil
+	return nil
 }
 
-func decodeMetricPoints(read func(string) ([]byte, error), n int) ([]model.MetricPoint, error) {
+func decodeMetricPoints(read func(string) ([]byte, error), out []model.MetricPoint) error {
+	n := len(out)
 	rawTS, err := read(colMetricTS)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	ts, err := encoding.DecodeTimestamps(rawTS)
 	if err != nil || len(ts) != n {
-		return nil, fmt.Errorf("%w: bad metric timestamps", ErrCorruptSegment)
+		return fmt.Errorf("%w: bad metric timestamps", ErrCorruptSegment)
 	}
 
 	rawVal, err := read(colMetricVal)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	vals, err := encoding.DecodeFloats(rawVal)
 	if err != nil || len(vals) != n {
-		return nil, fmt.Errorf("%w: bad metric values", ErrCorruptSegment)
+		return fmt.Errorf("%w: bad metric values", ErrCorruptSegment)
 	}
 
 	rawName, err := read(colMetricName)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	names, err := encoding.DecodeDict(rawName)
 	if err != nil || len(names) != n {
-		return nil, fmt.Errorf("%w: bad metric names", ErrCorruptSegment)
+		return fmt.Errorf("%w: bad metric names", ErrCorruptSegment)
 	}
 
 	rawSvc, err := read(colMetricService)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	services, err := encoding.DecodeDict(rawSvc)
 	if err != nil || len(services) != n {
-		return nil, fmt.Errorf("%w: bad metric services", ErrCorruptSegment)
+		return fmt.Errorf("%w: bad metric services", ErrCorruptSegment)
 	}
 
 	rawAttrs, err := read(colMetricAttrs)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	attrs, err := decodeAttrColumn(rawAttrs, n)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	types, err := read(colMetricType)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if len(types) != n {
-		return nil, fmt.Errorf("%w: bad metric types", ErrCorruptSegment)
+		return fmt.Errorf("%w: bad metric types", ErrCorruptSegment)
 	}
 
-	out := make([]model.MetricPoint, n)
 	for i := 0; i < n; i++ {
 		m := &out[i]
 		m.Timestamp = ts[i]
@@ -414,5 +415,5 @@ func decodeMetricPoints(read func(string) ([]byte, error), n int) ([]model.Metri
 		m.Type = model.MetricType(types[i])
 		m.Attributes = attrs[i]
 	}
-	return out, nil
+	return nil
 }

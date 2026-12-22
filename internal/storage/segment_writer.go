@@ -9,6 +9,7 @@ import (
 	"hash/crc32"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 
 	"github.com/pranav718/sabi/internal/encoding"
@@ -26,9 +27,11 @@ const (
 	segmentFooterMagic = "SABIFTR\x01"
 	segmentTrailerSize = 16
 
-	maxFooterSize   = 4 << 20
-	attrChunkSize   = 256 << 10
-	SpanGranuleRows = 4096
+	maxFooterSize     = 4 << 20
+	attrChunkSize     = 256 << 10
+	SpanGranuleRows   = 4096
+	LogGranuleRows    = 4096
+	MetricGranuleRows = 4096
 
 	colSpanStartTS    = "span.start_ts"
 	colSpanDuration   = "span.duration"
@@ -76,18 +79,22 @@ type BlockRange struct {
 }
 
 type SegmentMeta struct {
-	ID              uint64                `json:"id"`
-	MinLSN          uint64                `json:"min_lsn"`
-	MaxLSN          uint64                `json:"max_lsn"`
-	MinTime         int64                 `json:"min_time"`
-	MaxTime         int64                 `json:"max_time"`
-	SpanCount       uint32                `json:"span_count"`
-	SpanGranules    uint32                `json:"span_granules,omitempty"`
-	SpanGranuleRows uint32                `json:"span_granule_rows,omitempty"`
-	LogCount        uint32                `json:"log_count"`
-	MetricCount     uint32                `json:"metric_count"`
-	Sorted          bool                  `json:"sorted,omitempty"`
-	Blocks          map[string]BlockRange `json:"blocks"`
+	ID                uint64                `json:"id"`
+	MinLSN            uint64                `json:"min_lsn"`
+	MaxLSN            uint64                `json:"max_lsn"`
+	MinTime           int64                 `json:"min_time"`
+	MaxTime           int64                 `json:"max_time"`
+	SpanCount         uint32                `json:"span_count"`
+	SpanGranules      uint32                `json:"span_granules,omitempty"`
+	SpanGranuleRows   uint32                `json:"span_granule_rows,omitempty"`
+	LogCount          uint32                `json:"log_count"`
+	LogGranules       uint32                `json:"log_granules,omitempty"`
+	LogGranuleRows    uint32                `json:"log_granule_rows,omitempty"`
+	MetricCount       uint32                `json:"metric_count"`
+	MetricGranules    uint32                `json:"metric_granules,omitempty"`
+	MetricGranuleRows uint32                `json:"metric_granule_rows,omitempty"`
+	Sorted            bool                  `json:"sorted,omitempty"`
+	Blocks            map[string]BlockRange `json:"blocks"`
 }
 
 func granuleBlockName(col string, granule int) string {
@@ -149,6 +156,7 @@ type segmentStreamWriter struct {
 
 	granule    int
 	spanIdx    *index.SpanIndexBuilder
+	logIdx     *index.LogIndexBuilder
 	starts     []int64
 	durs       []int64
 	traceIDs   []byte
@@ -408,29 +416,79 @@ func (sw *segmentStreamWriter) finishSpans() error {
 }
 
 func (sw *segmentStreamWriter) writeLogs(logs []model.LogRecord) error {
+	sw.beginLogs(len(logs), LogGranuleRows)
+	for chunk := range slices.Chunk(logs, LogGranuleRows) {
+		if err := sw.writeLogGranule(chunk); err != nil {
+			return err
+		}
+	}
+	return sw.finishLogs()
+}
+
+func (sw *segmentStreamWriter) beginLogs(expected, rows int) {
+	if expected > 0 {
+		sw.logIdx = index.NewLogIndexBuilder(expected, index.DefaultMaxFieldCardinality, uint32(rows))
+		sw.meta.LogGranuleRows = uint32(rows)
+	}
+}
+
+func (sw *segmentStreamWriter) writeLogGranule(logs []model.LogRecord) error {
 	if len(logs) == 0 {
 		return nil
 	}
-	for i := range logs {
-		ts := logs[i].Timestamp
-		if ts == 0 {
-			ts = logs[i].ObservedTime
-		}
-		sw.recordTime(ts)
+	g := int(sw.meta.LogGranules)
+	if err := writeLogColumns(logs, func(col string, raw []byte) error {
+		return sw.writeBlock(granuleBlockName(col, g), raw)
+	}); err != nil {
+		return err
 	}
-	sw.meta.LogCount = uint32(len(logs))
-	return writeLogColumns(logs, sw.writeBlock)
+	for i := range logs {
+		sw.recordTime(logEffectiveTime(logs[i]))
+	}
+	sw.logIdx.AddGranule(logs)
+	sw.meta.LogGranules++
+	sw.meta.LogCount += uint32(len(logs))
+	return nil
+}
+
+func (sw *segmentStreamWriter) finishLogs() error {
+	if sw.logIdx == nil {
+		return nil
+	}
+	raw, err := sw.logIdx.Finish().MarshalBinary()
+	sw.logIdx = nil
+	if err != nil {
+		return err
+	}
+	return sw.writeBlock(colLogIndex, raw)
 }
 
 func (sw *segmentStreamWriter) writeMetrics(metrics []model.MetricPoint) error {
+	for chunk := range slices.Chunk(metrics, MetricGranuleRows) {
+		if err := sw.writeMetricGranule(chunk, MetricGranuleRows); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (sw *segmentStreamWriter) writeMetricGranule(metrics []model.MetricPoint, rows int) error {
 	if len(metrics) == 0 {
 		return nil
+	}
+	g := int(sw.meta.MetricGranules)
+	if err := writeMetricColumns(metrics, func(col string, raw []byte) error {
+		return sw.writeBlock(granuleBlockName(col, g), raw)
+	}); err != nil {
+		return err
 	}
 	for i := range metrics {
 		sw.recordTime(metrics[i].Timestamp)
 	}
-	sw.meta.MetricCount = uint32(len(metrics))
-	return writeMetricColumns(metrics, sw.writeBlock)
+	sw.meta.MetricGranuleRows = uint32(rows)
+	sw.meta.MetricGranules++
+	sw.meta.MetricCount += uint32(len(metrics))
+	return nil
 }
 
 func (sw *segmentStreamWriter) finish() (string, SegmentMeta, error) {
@@ -557,14 +615,7 @@ func writeLogColumns(logs []model.LogRecord, writeBlock func(string, []byte) err
 	if buf, err = encodeAttrColumn(buf[:0], attrs); err != nil {
 		return err
 	}
-	if err := writeBlock(colLogAttrs, buf); err != nil {
-		return err
-	}
-	idxBytes, err := index.BuildLogIndex(logs, index.DefaultMaxFieldCardinality).MarshalBinary()
-	if err != nil {
-		return err
-	}
-	return writeBlock(colLogIndex, idxBytes)
+	return writeBlock(colLogAttrs, buf)
 }
 
 func writeMetricColumns(metrics []model.MetricPoint, writeBlock func(string, []byte) error) error {

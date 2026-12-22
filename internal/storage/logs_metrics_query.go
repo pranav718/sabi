@@ -44,52 +44,63 @@ func (q LogQuery) indexExpr() *index.Expr {
 }
 
 func (sr *SegmentReader) ReadLogsByRows(rows []uint32) ([]model.LogRecord, error) {
-	n := int(sr.meta.LogCount)
-	if n == 0 || len(rows) == 0 {
-		return nil, nil
-	}
-	sortedRows, remap := normalizeRowLookup(rows)
-	if sortedRows[len(sortedRows)-1] >= uint32(n) {
-		return nil, fmt.Errorf("%w: log row index %d out of range [0, %d)", ErrCorruptSegment, sortedRows[len(sortedRows)-1], n)
-	}
-	scratch := encoding.GetScratchBuf(4096)
-	defer encoding.PutScratchBuf(scratch)
-
-	read, err := sr.columnReader(context.Background(), &sr.meta, scratch, "")
-	if err != nil {
-		return nil, err
-	}
-	out, err := readMatchedLogRows(read, n, sortedRows, nil)
-	if err != nil {
-		return nil, err
-	}
-	return reorderSelectedLogs(out, remap), nil
+	return readLogRows(context.Background(), logReader(&sr.meta, sr.columnReader, 1), rows, nil)
 }
 
 func (cr *ColdSegmentReader) ReadLogsByRows(ctx context.Context, rows []uint32) ([]model.LogRecord, error) {
 	if cr.manifestSeg.LogCount == 0 || len(rows) == 0 {
 		return nil, nil
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	meta, err := cr.loadMeta(ctx)
 	if err != nil {
 		return nil, err
 	}
-	n := int(meta.LogCount)
-	sortedRows, remap := normalizeRowLookup(rows)
-	if sortedRows[len(sortedRows)-1] >= uint32(n) {
-		return nil, fmt.Errorf("%w: log row index %d out of range [0, %d)", ErrCorruptSegment, sortedRows[len(sortedRows)-1], n)
-	}
-	scratch := encoding.GetScratchBuf(4096)
-	defer encoding.PutScratchBuf(scratch)
+	return readLogRows(ctx, logReader(meta, cr.columnReader, maxColdReadWorkers), rows, nil)
+}
 
-	read, err := cr.columnReader(ctx, meta, scratch, "", logAllCols...)
-	if err != nil {
-		return nil, err
+func readLogRows(ctx context.Context, r granuleReader[model.LogRecord], rows []uint32, knownTrace *model.TraceID) ([]model.LogRecord, error) {
+	if r.total == 0 || len(rows) == 0 {
+		return nil, nil
 	}
-	out, err := readMatchedLogRows(read, n, sortedRows, nil)
+	sorted, remap := normalizeRowLookup(rows)
+	if last := sorted[len(sorted)-1]; int(last) >= r.total {
+		return nil, fmt.Errorf("%w: log row index %d out of range [0, %d)", ErrCorruptSegment, last, r.total)
+	}
+	type task struct{ g, start, end int }
+	var tasks []task
+	for start := 0; start < len(sorted); {
+		g := int(sorted[start]) / r.rows
+		end := start + 1
+		for end < len(sorted) && int(sorted[end])/r.rows == g {
+			end++
+		}
+		tasks = append(tasks, task{g, start, end})
+		start = end
+	}
+	cols := logAllCols
+	if knownTrace != nil {
+		cols = logTraceValueCols
+	}
+	out := make([]model.LogRecord, len(sorted))
+	err := parallelDo(ctx, r.workers, len(tasks), func(ctx context.Context, k int) error {
+		t := tasks[k]
+		local := make([]uint32, t.end-t.start)
+		for i, row := range sorted[t.start:t.end] {
+			local[i] = row - uint32(t.g*r.rows)
+		}
+		scratch := encoding.GetScratchBuf(4096)
+		defer encoding.PutScratchBuf(scratch)
+		read, err := r.open(ctx, r.meta, scratch, r.suffix(t.g), cols...)
+		if err != nil {
+			return err
+		}
+		logs, err := readMatchedLogRows(read, r.size(t.g), local, knownTrace)
+		if err != nil {
+			return err
+		}
+		copy(out[t.start:t.end], logs)
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -113,111 +124,68 @@ func reorderSelectedLogs(selected []model.LogRecord, remap []int) []model.LogRec
 	return out
 }
 
-type logQueryTarget struct {
-	logCount    uint32
-	segMinTime  int64
-	segMaxTime  int64
-	logIndex    func() (*index.SegmentIndex, error)
-	findByTrace func(model.TraceID) ([]model.LogRecord, error)
-	readAll     func() ([]model.LogRecord, error)
-	readByRows  func([]uint32) ([]model.LogRecord, error)
-}
-
-func querySegmentLogs(t logQueryTarget, q LogQuery, expr *index.Expr, limit int) ([]model.LogRecord, int, error) {
-	if t.logCount == 0 {
+func querySegmentLogs(ctx context.Context, r granuleReader[model.LogRecord], idx *index.SegmentIndex, q LogQuery, expr *index.Expr, limit int) ([]model.LogRecord, int, error) {
+	if r.total == 0 {
 		return nil, 0, nil
 	}
-	if q.MinTime != 0 && t.segMaxTime < q.MinTime {
-		return nil, 0, nil
-	}
-	if q.MaxTime != 0 && t.segMinTime > q.MaxTime {
-		return nil, 0, nil
-	}
-
-	idx, err := t.logIndex()
-	if err != nil {
-		return nil, 0, err
-	}
+	minTime, maxTime := r.meta.MinTime, r.meta.MaxTime
 	if idx != nil {
-		if !idx.OverlapsTimeRange(q.MinTime, q.MaxTime) {
+		if !idx.OverlapsTimeRange(q.MinTime, q.MaxTime) || !q.TraceID.IsZero() && !idx.MayContainTraceID(q.TraceID) {
 			return nil, 0, nil
 		}
-		if !q.TraceID.IsZero() && !idx.MayContainTraceID(q.TraceID) {
+		minTime, maxTime = idx.MinTime, idx.MaxTime
+	}
+	filterTime := q.MinTime != 0 && q.MinTime > minTime || q.MaxTime != 0 && q.MaxTime < maxTime
+	var rows []uint32
+	exact := expr == nil
+	if expr != nil && idx != nil {
+		rows, exact = idx.EvalRows(*expr)
+		if len(rows) == 0 {
 			return nil, 0, nil
 		}
 	}
-
-	needTimeFilter := q.MinTime != 0 || q.MaxTime != 0
-	if idx != nil {
-		needTimeFilter = (q.MinTime != 0 && idx.MinTime < q.MinTime) || (q.MaxTime != 0 && idx.MaxTime > q.MaxTime)
-	}
-
-	if expr == nil {
-		if !q.TraceID.IsZero() {
-			found, err := t.findByTrace(q.TraceID)
-			if err != nil {
-				return nil, 0, err
-			}
-			if needTimeFilter {
-				found = filterLogs(found, q, nil)
-			}
-			return capLogSlice(found, limit), len(found), nil
+	if expr == nil && !q.TraceID.IsZero() {
+		if !filterTime {
+			return traceLogs(ctx, r, idx, q.TraceID, limit)
 		}
-		if !needTimeFilter {
-			matched := int(t.logCount)
-			if limit == 0 {
-				return nil, matched, nil
-			}
-			if limit > 0 && limit < matched {
-				rows := make([]uint32, limit)
-				for i := range rows {
-					rows[i] = uint32(i)
-				}
-				logs, err := t.readByRows(rows)
-				return logs, matched, err
-			}
-			all, err := t.readAll()
-			return all, len(all), err
-		}
-		all, err := t.readAll()
+		logs, _, err := traceLogs(ctx, r, idx, q.TraceID, -1)
 		if err != nil {
 			return nil, 0, err
 		}
-		filtered := filterLogs(all, q, nil)
-		return capLogSlice(filtered, limit), len(filtered), nil
-	}
-
-	if idx == nil {
-		all, err := t.readAll()
-		if err != nil {
-			return nil, 0, err
+		var out []model.LogRecord
+		matched := 0
+		for i := range logs {
+			if !logMatches(&logs[i], q, nil) {
+				continue
+			}
+			matched++
+			if limit < 0 || len(out) < limit {
+				out = append(out, logs[i])
+			}
 		}
-		filtered := filterLogs(all, q, expr)
-		return capLogSlice(filtered, limit), len(filtered), nil
+		return out, matched, nil
 	}
-
-	rows, exact := idx.EvalRows(*expr)
-	if len(rows) == 0 {
-		return nil, 0, nil
-	}
-	if exact && !needTimeFilter && q.TraceID.IsZero() {
+	if exact && !filterTime && q.TraceID.IsZero() {
+		if expr == nil {
+			if limit < 0 || limit >= r.total {
+				logs, err := r.prefix(ctx, -1)
+				return logs, r.total, err
+			}
+			rows = make([]uint32, limit)
+			for i := range rows {
+				rows[i] = uint32(i)
+			}
+			logs, err := readLogRows(ctx, r, rows, nil)
+			return logs, r.total, err
+		}
 		matched := len(rows)
-		if limit == 0 {
-			return nil, matched, nil
+		if limit >= 0 {
+			rows = rows[:min(limit, matched)]
 		}
-		if limit > 0 && limit < matched {
-			rows = rows[:limit]
-		}
-		logs, err := t.readByRows(rows)
+		logs, err := readLogRows(ctx, r, rows, nil)
 		return logs, matched, err
 	}
-
-	logs, err := t.readByRows(rows)
-	if err != nil {
-		return nil, 0, err
-	}
-	filtered := filterLogs(logs, q, expr)
-	return capLogSlice(filtered, limit), len(filtered), nil
+	return filterGranules(ctx, r, limit, func(l *model.LogRecord) bool { return logMatches(l, q, expr) }, rows)
 }
 
 func logMatches(l *model.LogRecord, q LogQuery, expr *index.Expr) bool {
@@ -234,48 +202,31 @@ func logMatches(l *model.LogRecord, q LogQuery, expr *index.Expr) bool {
 	return expr == nil || index.MatchLog(l, *expr)
 }
 
-func filterLogs(logs []model.LogRecord, q LogQuery, expr *index.Expr) []model.LogRecord {
-	out := logs[:0]
-	for i := range logs {
-		if logMatches(&logs[i], q, expr) {
-			out = append(out, logs[i])
-		}
-	}
-	return out
-}
-
-func capLogSlice(logs []model.LogRecord, limit int) []model.LogRecord {
-	if limit < 0 || len(logs) <= limit {
-		return logs
-	}
-	if limit == 0 {
-		return nil
-	}
-	return logs[:limit]
-}
-
 func (sr *SegmentReader) QueryLogsLimit(q LogQuery, expr *index.Expr, limit int) ([]model.LogRecord, int, error) {
-	return querySegmentLogs(logQueryTarget{
-		logCount:    sr.meta.LogCount,
-		segMinTime:  sr.meta.MinTime,
-		segMaxTime:  sr.meta.MaxTime,
-		logIndex:    sr.LogIndex,
-		findByTrace: sr.FindLogsByTraceID,
-		readAll:     sr.ReadLogs,
-		readByRows:  sr.ReadLogsByRows,
-	}, q, expr, limit)
+	if outsideTimeWindow(sr.meta.LogCount, sr.meta.MinTime, sr.meta.MaxTime, q.MinTime, q.MaxTime) {
+		return nil, 0, nil
+	}
+	idx, err := sr.LogIndex()
+	if err != nil {
+		return nil, 0, err
+	}
+	return querySegmentLogs(context.Background(), logReader(&sr.meta, sr.columnReader, 1), idx, q, expr, limit)
 }
 
 func (cr *ColdSegmentReader) QueryLogsLimit(ctx context.Context, q LogQuery, expr *index.Expr, limit int) ([]model.LogRecord, int, error) {
-	return querySegmentLogs(logQueryTarget{
-		logCount:    cr.manifestSeg.LogCount,
-		segMinTime:  cr.manifestSeg.MinTime,
-		segMaxTime:  cr.manifestSeg.MaxTime,
-		logIndex:    func() (*index.SegmentIndex, error) { return cr.LogIndex(ctx) },
-		findByTrace: func(id model.TraceID) ([]model.LogRecord, error) { return cr.FindLogsByTraceID(ctx, id) },
-		readAll:     func() ([]model.LogRecord, error) { return cr.ReadLogs(ctx) },
-		readByRows:  func(rows []uint32) ([]model.LogRecord, error) { return cr.ReadLogsByRows(ctx, rows) },
-	}, q, expr, limit)
+	m := cr.manifestSeg
+	if outsideTimeWindow(m.LogCount, m.MinTime, m.MaxTime, q.MinTime, q.MaxTime) {
+		return nil, 0, nil
+	}
+	idx, err := cr.LogIndex(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	meta, err := cr.loadMeta(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	return querySegmentLogs(ctx, logReader(meta, cr.columnReader, maxColdReadWorkers), idx, q, expr, limit)
 }
 
 func (e *Engine) QueryLogsLimitContext(ctx context.Context, q LogQuery) ([]model.LogRecord, int, error) {
@@ -439,42 +390,13 @@ func metricMatches(m *model.MetricPoint, minTime, maxTime int64, wantName, wantS
 	return true
 }
 
-func querySegmentMetrics(metricCount uint32, segMinTime, segMaxTime int64, readAll func() ([]model.MetricPoint, error), q MetricQuery, limit int) ([]model.MetricPoint, int, error) {
-	if metricCount == 0 {
-		return nil, 0, nil
+func querySegmentMetrics(ctx context.Context, r granuleReader[model.MetricPoint], q MetricQuery, limit int) ([]model.MetricPoint, int, error) {
+	wantName, wantSvc := strings.TrimSpace(q.Name), index.NormalizeTerm(q.Service)
+	if wantName == "" && wantSvc == "" && q.MinTime == 0 && q.MaxTime == 0 {
+		out, err := r.prefix(ctx, limit)
+		return out, r.total, err
 	}
-	if q.MinTime != 0 && segMaxTime < q.MinTime {
-		return nil, 0, nil
-	}
-	if q.MaxTime != 0 && segMinTime > q.MaxTime {
-		return nil, 0, nil
-	}
-
-	wantName := strings.TrimSpace(q.Name)
-	wantSvc := index.NormalizeTerm(q.Service)
-	if limit == 0 && wantName == "" && wantSvc == "" && q.MinTime == 0 && q.MaxTime == 0 {
-		return nil, int(metricCount), nil
-	}
-
-	all, err := readAll()
-	if err != nil {
-		return nil, 0, err
-	}
-	out := all[:0]
-	for i := range all {
-		if metricMatches(&all[i], q.MinTime, q.MaxTime, wantName, wantSvc) {
-			out = append(out, all[i])
-		}
-	}
-	matched := len(out)
-	if limit >= 0 && len(out) > limit {
-		if limit == 0 {
-			out = nil
-		} else {
-			out = out[:limit]
-		}
-	}
-	return out, matched, nil
+	return filterGranules(ctx, r, limit, func(m *model.MetricPoint) bool { return metricMatches(m, q.MinTime, q.MaxTime, wantName, wantSvc) }, nil)
 }
 
 func sortMetricPoints(metrics []model.MetricPoint) {
@@ -554,11 +476,23 @@ func (e *Engine) QueryMetricsLimitContext(ctx context.Context, q MetricQuery) ([
 }
 
 func (sr *SegmentReader) QueryMetricsLimit(q MetricQuery, limit int) ([]model.MetricPoint, int, error) {
-	return querySegmentMetrics(sr.meta.MetricCount, sr.meta.MinTime, sr.meta.MaxTime, sr.ReadMetrics, q, limit)
+	if outsideTimeWindow(sr.meta.MetricCount, sr.meta.MinTime, sr.meta.MaxTime, q.MinTime, q.MaxTime) {
+		return nil, 0, nil
+	}
+	return querySegmentMetrics(context.Background(), metricReader(&sr.meta, sr.columnReader, 1), q, limit)
 }
 
 func (cr *ColdSegmentReader) QueryMetricsLimit(ctx context.Context, q MetricQuery, limit int) ([]model.MetricPoint, int, error) {
-	return querySegmentMetrics(cr.manifestSeg.MetricCount, cr.manifestSeg.MinTime, cr.manifestSeg.MaxTime, func() ([]model.MetricPoint, error) {
-		return cr.ReadMetrics(ctx)
-	}, q, limit)
+	m := cr.manifestSeg
+	if outsideTimeWindow(m.MetricCount, m.MinTime, m.MaxTime, q.MinTime, q.MaxTime) {
+		return nil, 0, nil
+	}
+	if limit == 0 && q.MinTime == 0 && q.MaxTime == 0 && strings.TrimSpace(q.Name) == "" && index.NormalizeTerm(q.Service) == "" {
+		return nil, int(m.MetricCount), nil
+	}
+	meta, err := cr.loadMeta(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	return querySegmentMetrics(ctx, metricReader(meta, cr.columnReader, maxColdReadWorkers), q, limit)
 }
