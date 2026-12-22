@@ -450,3 +450,57 @@ func TestPubSubDisconnectedNoDrop(t *testing.T) {
 		}
 	})
 }
+
+func TestPubSubClonesEventsAndLinksAndBoundsTail(t *testing.T) {
+	h := New(4)
+	defer h.Close()
+
+	// 1. Mutating caller Events/Links after Publish must not mutate queued spans.
+	s := h.subscribe(nil, func() {})
+	defer h.unsubscribe(s)
+	events := []model.SpanEvent{{Name: "ev1", Attributes: []model.Attribute{model.StringAttr("k", "v1")}}}
+	links := []model.SpanLink{{TraceState: "st1", Attributes: []model.Attribute{model.StringAttr("lk", "lv1")}}}
+	h.Publish([]model.Span{{Name: "op", Events: events, Links: links}})
+	events[0].Name = "mutated"
+	events[0].Attributes[0].StrVal = "mutated"
+	links[0].TraceState = "mutated"
+	links[0].Attributes[0].StrVal = "mutated"
+
+	got, ok := h.pop(s)
+	if !ok {
+		t.Fatal("expected queued span")
+	}
+	if got.Events[0].Name != "ev1" || got.Events[0].Attributes[0].StrVal != "v1" {
+		t.Fatalf("event slice/attrs aliased caller: %+v", got.Events)
+	}
+	if got.Links[0].TraceState != "st1" || got.Links[0].Attributes[0].StrVal != "lv1" {
+		t.Fatalf("link slice/attrs aliased caller: %+v", got.Links)
+	}
+
+	// 2. Oversized tail query rejected with 400.
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/ws/tail?q="+strings.Repeat("a", maxTailQueryBytes+1), nil)
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("oversized tail query code = %d, want 400", w.Code)
+	}
+
+	// 3. Subscriber cap enforced.
+	capHub := New(1)
+	defer capHub.Close()
+	subs := make([]*subscriber, 0, maxSubscribers)
+	for range maxSubscribers {
+		sub := capHub.subscribe(nil, func() {})
+		if sub == nil {
+			t.Fatal("expected subscribe to succeed below cap")
+		}
+		subs = append(subs, sub)
+	}
+	if extra := capHub.subscribe(nil, func() {}); extra != nil {
+		capHub.unsubscribe(extra)
+		t.Fatal("expected subscribe above maxSubscribers to fail")
+	}
+	for _, sub := range subs {
+		capHub.unsubscribe(sub)
+	}
+}

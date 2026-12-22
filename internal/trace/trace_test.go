@@ -350,3 +350,16 @@ func TestDiffManySiblingGroups(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildTreeZeroDurationRootWithChild(t *testing.T) {
+	tid := model.TraceID{1}
+	rootID := model.SpanID{1}
+	childID := model.SpanID{2}
+	tree := BuildTree([]model.Span{
+		{TraceID: tid, SpanID: rootID, ServiceName: "api", Name: "enqueue", StartTime: 100, EndTime: 100},
+		{TraceID: tid, SpanID: childID, ParentSpanID: rootID, ServiceName: "worker", Name: "process", StartTime: 100, EndTime: 500},
+	})
+	if tree.StartTime != 100 || tree.EndTime != 500 || tree.DurationNanos != 400 {
+		t.Fatalf("unexpected tree timing for zero-duration root: start=%d end=%d dur=%d", tree.StartTime, tree.EndTime, tree.DurationNanos)
+	}
+}

@@ -3,6 +3,7 @@ package query
 import (
 	"fmt"
 	"strings"
+	"time"
 )
 
 type TokenKind uint8
@@ -95,7 +96,7 @@ func Lex(input string) ([]Token, error) {
 			tokens = append(tokens, Token{Kind: TokenString, Text: s, Pos: pos})
 			i = next
 		default:
-			if isDigit(c) {
+			if isDigit(c) || (c == '-' && i+1 < n && isDigit(input[i+1])) {
 				tok, next := lexNumberOrIdent(input, i)
 				tokens = append(tokens, tok)
 				i = next
@@ -160,6 +161,9 @@ func lexNumberOrIdent(input string, start int) (Token, int) {
 	n := len(input)
 	i := start
 
+	if i < n && input[i] == '-' {
+		i++
+	}
 	for i < n && isDigit(input[i]) {
 		i++
 	}
@@ -181,6 +185,9 @@ func lexNumberOrIdent(input string, start int) (Token, int) {
 
 	suffix := input[numEnd:i]
 	if isDurationUnit(suffix) {
+		return Token{Kind: TokenDuration, Text: input[start:i], Pos: pos}, i
+	}
+	if _, err := time.ParseDuration(input[start:i]); err == nil {
 		return Token{Kind: TokenDuration, Text: input[start:i], Pos: pos}, i
 	}
 	return Token{Kind: TokenIdent, Text: input[start:i], Pos: pos}, i

@@ -68,6 +68,9 @@ func (s *HTTPServer) ListenAndServe(addr string) error {
 		Addr:              addr,
 		Handler:           s.mux,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 	s.mu.Lock()
 	s.server = srv
@@ -220,6 +223,10 @@ func normalizeOTLPJSONIDs(data []byte) ([]byte, error) {
 	if err := dec.Decode(&root); err != nil {
 		return nil, err
 	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, errors.New("trailing json")
+	}
 	convertJSONIDFields(root)
 	return json.Marshal(root)
 }
@@ -229,13 +236,13 @@ func convertJSONIDFields(v any) {
 	case map[string]any:
 		for k, val := range node {
 			switch k {
-			case "traceId":
+			case "traceId", "trace_id":
 				if s, ok := val.(string); ok && len(s) == 32 {
 					if raw, err := hex.DecodeString(s); err == nil {
 						node[k] = base64.StdEncoding.EncodeToString(raw)
 					}
 				}
-			case "spanId", "parentSpanId":
+			case "spanId", "parentSpanId", "span_id", "parent_span_id":
 				if s, ok := val.(string); ok && len(s) == 16 {
 					if raw, err := hex.DecodeString(s); err == nil {
 						node[k] = base64.StdEncoding.EncodeToString(raw)

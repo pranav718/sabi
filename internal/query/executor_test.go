@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/pranav718/sabi/internal/index"
@@ -306,6 +307,107 @@ func TestProjectionRouting(t *testing.T) {
 	for _, q := range []string{"| count() by service", "| p99(duration) by name", "| p99(attr.duration)", "| avg(duration)", "duration>20ms | count()", "duration>20ms | p99(duration)"} {
 		if _, err := exec.Execute(q, ExecOptions{}); err != nil {
 			t.Fatalf("%s: %v", q, err)
+		}
+	}
+}
+
+func TestQueryAuditRegressions(t *testing.T) {
+	// 1. Numeric equality matches float scientific notation and int vs float formatting.
+	spans := queryTestStore{
+		{ServiceName: "api", Attributes: []model.Attribute{model.FloatAttr("latency", 1000000), model.IntAttr("retries", 1), model.IntAttr("temp", -10)}},
+		{ServiceName: "api", Attributes: []model.Attribute{model.FloatAttr("latency", 500), model.IntAttr("temp", 5)}, StartTime: 0, EndTime: 95_000_000_000},
+	}
+	for _, tc := range []struct {
+		q    string
+		want int
+	}{
+		{"latency = 1000000", 1},
+		{"retries = 1.0", 1},
+		{"retries != 1.0", 1},
+		{"temp < -5", 1},
+		{"temp = -10", 1},
+		{"duration > 1m30s", 1},
+	} {
+		res, err := NewExecutor(queryTestStore(slices.Clone(spans))).Execute(tc.q, ExecOptions{})
+		if err != nil {
+			t.Fatalf("%q: %v", tc.q, err)
+		}
+		if len(res.Spans) != tc.want {
+			t.Fatalf("%q: got %d spans, want %d", tc.q, len(res.Spans), tc.want)
+		}
+	}
+
+	// 2. Zero trace_id is not routed to bloom-pruned FindTrace.
+	qZero, err := Parse("trace_id = 00000000000000000000000000000000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan := Plan(qZero); plan.TraceID != nil {
+		t.Fatalf("expected nil Plan.TraceID for all-zero trace_id, got %s", plan.TraceID)
+	}
+
+	// 3. Percentile(NaN) returns NaN instead of panicking (including single-element slices).
+	if got := Percentile([]float64{42}, math.NaN()); !math.IsNaN(got) {
+		t.Fatalf("Percentile([42], NaN) = %v, want NaN", got)
+	}
+	if got := Percentile([]float64{1, 2, 3}, math.NaN()); !math.IsNaN(got) {
+		t.Fatalf("Percentile(NaN) = %v, want NaN", got)
+	}
+
+	// Built-in span fields must not be shadowed by numeric attributes of the same name.
+	shadowSpan := model.Span{
+		ServiceName: "api",
+		Name:        "404",
+		Status:      model.StatusOk,
+		Attributes:  []model.Attribute{model.IntAttr("status", 200), model.IntAttr("name", 200)},
+	}
+	qStatus, err := Parse("status = 200")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if MatchSpan(&shadowSpan, qStatus.Filter) || PrepareFilter(qStatus.Filter)(&shadowSpan) {
+		t.Fatal("status = 200 matched built-in status via attribute shadow")
+	}
+	qAttrStatus, err := Parse("attr.status = 200")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !MatchSpan(&shadowSpan, qAttrStatus.Filter) || !PrepareFilter(qAttrStatus.Filter)(&shadowSpan) {
+		t.Fatal("attr.status = 200 should still match explicit attribute")
+	}
+	qName, err := Parse("name = 404")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !MatchSpan(&shadowSpan, qName.Filter) || !PrepareFilter(qName.Filter)(&shadowSpan) {
+		t.Fatal("name = 404 failed due to numeric name attribute shadow")
+	}
+
+	// 4. min()/max() are order-independent with NaN.
+	nanFirst := queryTestStore{
+		{ServiceName: "a", Attributes: []model.Attribute{model.FloatAttr("x", math.NaN())}},
+		{ServiceName: "a", Attributes: []model.Attribute{model.FloatAttr("x", 10)}},
+	}
+	nanLast := queryTestStore{nanFirst[1], nanFirst[0]}
+	for _, fn := range []string{"| min(x) by service", "| max(x) by service"} {
+		r1, err := NewExecutor(nanFirst).Execute(fn, ExecOptions{})
+		if err != nil || len(r1.Groups) != 1 || !math.IsNaN(r1.Groups[0].Value) {
+			t.Fatalf("%s nanFirst: %+v err=%v", fn, r1, err)
+		}
+		r2, err := NewExecutor(nanLast).Execute(fn, ExecOptions{})
+		if err != nil || len(r2.Groups) != 1 || !math.IsNaN(r2.Groups[0].Value) {
+			t.Fatalf("%s nanLast: %+v err=%v", fn, r2, err)
+		}
+	}
+
+	// 5. Reject duplicate/misordered limit stages and oversized unparenthesized chains.
+	for _, bad := range []string{
+		"service = api | limit 5 | limit 10",
+		"service = api | limit 5 | count() by service",
+		strings.Repeat("a = 1 ", maxFilterNodes),
+	} {
+		if _, err := Parse(bad); err == nil {
+			t.Fatalf("expected syntax error for %q", bad[:min(len(bad), 40)])
 		}
 	}
 }

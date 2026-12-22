@@ -39,7 +39,7 @@ func extractTraceID(node FilterNode) (model.TraceID, bool) {
 		f := strings.ToLower(n.Field)
 		if (f == "trace_id" || f == "traceid") && n.Op == OpEq {
 			tid, err := model.ParseTraceID(strings.TrimSpace(n.Value.Str))
-			if err == nil {
+			if err == nil && !tid.IsZero() {
 				return tid, true
 			}
 		}
@@ -78,9 +78,15 @@ func buildIndexExpr(node FilterNode) (*index.Expr, bool) {
 		}
 		switch n.Op {
 		case OpEq:
+			if n.Value.Kind == ValNumber {
+				return nil, false
+			}
 			e := index.Eq(f, n.Value.Str)
 			return &e, true
 		case OpNeq:
+			if n.Value.Kind == ValNumber {
+				return nil, false
+			}
 			e := index.NotExpr(index.Eq(f, n.Value.Str))
 			return &e, true
 		case OpContains:
@@ -183,6 +189,15 @@ func PrepareFilter(node FilterNode) func(*model.Span) bool {
 			}
 			if f != "duration" {
 				want := index.NormalizeTerm(n.Value.Str)
+				if n.Value.Kind == ValNumber {
+					num := n.Value.Num
+					return func(s *model.Span) bool {
+						if v, ok := spanNumericField(s, f); ok {
+							return (v == num) == equal
+						}
+						return spanStringEquals(s, f, want) == equal
+					}
+				}
 				return func(s *model.Span) bool { return spanStringEquals(s, f, want) == equal }
 			}
 		}
@@ -212,7 +227,13 @@ func matchCompare(s *model.Span, c *CompareExpr) bool {
 		v, ok := spanStringField(s, f)
 		return ok && index.ContainsText(v, c.Value.Str)
 	case OpEq, OpNeq:
-		return spanStringEquals(s, f, index.NormalizeTerm(c.Value.Str)) == (c.Op == OpEq)
+		equal := c.Op == OpEq
+		if c.Value.Kind == ValNumber {
+			if v, ok := spanNumericField(s, f); ok {
+				return (v == c.Value.Num) == equal
+			}
+		}
+		return spanStringEquals(s, f, index.NormalizeTerm(c.Value.Str)) == equal
 	default:
 		return matchNumber(s, c, f)
 	}
@@ -317,8 +338,12 @@ func spanStringField(s *model.Span, field string) (string, bool) {
 }
 
 func spanNumericField(s *model.Span, field string) (float64, bool) {
-	if field == "duration" {
+	switch field {
+	case "duration":
 		return float64(s.DurationNanos()), true
+	case "service", "service.name", "name", "status", "status_msg", "kind",
+		"trace_id", "traceid", "span_id", "spanid", "parent_span_id", "parentspanid":
+		return 0, false
 	}
 	key := strings.TrimPrefix(field, "attr.")
 	for i := range s.Attributes {

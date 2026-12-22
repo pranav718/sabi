@@ -237,8 +237,8 @@ func FormatDiff(d *TraceDiff) string {
 	fmt.Fprintf(&b, "Trace Diff: %s -> %s\n", d.BaseTraceID.String(), d.TargetTraceID.String())
 	fmt.Fprintf(&b, "Duration:   %.1fms -> %.1fms (%+.1fms)\n", milliseconds(d.BaseDurationNs), milliseconds(d.TargetDurationNs), milliseconds(d.DurationDeltaNs))
 	fmt.Fprintf(&b, "Spans:      %d -> %d (%+d)\n", d.BaseSpans, d.TargetSpans, d.TargetSpans-d.BaseSpans)
-	for _, r := range d.Roots {
-		formatDiffNode(&b, r, "", true)
+	for i, r := range d.Roots {
+		formatDiffNode(&b, r, "", i == len(d.Roots)-1)
 	}
 	return b.String()
 }
