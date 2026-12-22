@@ -30,26 +30,43 @@ func Number(v float64) any {
 }
 
 func Span(s model.Span) SpanData {
-	out := SpanData{TraceID: s.TraceID.String(), SpanID: s.SpanID.String(), Service: s.ServiceName, Name: s.Name, Kind: s.Kind.String(), Status: s.Status.String(), StatusMsg: s.StatusMsg, Start: s.StartTime, End: s.EndTime, Duration: s.DurationNanos()}
+	out := SpanData{
+		TraceID:    s.TraceID.String(),
+		SpanID:     s.SpanID.String(),
+		Service:    s.ServiceName,
+		Name:       s.Name,
+		Kind:       s.Kind.String(),
+		Status:     s.Status.String(),
+		StatusMsg:  s.StatusMsg,
+		Start:      s.StartTime,
+		End:        s.EndTime,
+		Duration:   s.DurationNanos(),
+		Attributes: attrsToMap(s.Attributes),
+	}
 	if !s.ParentSpanID.IsZero() {
 		out.ParentSpanID = s.ParentSpanID.String()
 	}
-	if len(s.Attributes) > 0 {
-		out.Attributes = make(map[string]any, len(s.Attributes))
+	return out
+}
+
+func attrsToMap(attrs []model.Attribute) map[string]any {
+	if len(attrs) == 0 {
+		return nil
 	}
-	for _, a := range s.Attributes {
-		if _, ok := out.Attributes[a.Key]; ok {
+	out := make(map[string]any, len(attrs))
+	for _, a := range attrs {
+		if _, ok := out[a.Key]; ok {
 			continue
 		}
 		switch a.Type {
 		case model.AttrString:
-			out.Attributes[a.Key] = a.StrVal
+			out[a.Key] = a.StrVal
 		case model.AttrInt:
-			out.Attributes[a.Key] = a.IntVal
+			out[a.Key] = a.IntVal
 		case model.AttrFloat:
-			out.Attributes[a.Key] = Number(a.FltVal)
+			out[a.Key] = Number(a.FltVal)
 		case model.AttrBool:
-			out.Attributes[a.Key] = a.BoolVal
+			out[a.Key] = a.BoolVal
 		}
 	}
 	return out
