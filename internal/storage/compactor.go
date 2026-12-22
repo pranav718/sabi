@@ -96,97 +96,104 @@ func (e *Engine) abortCompactionPlan(plan *compactionPlan) {
 	releaseSegments(plan.inputs)
 }
 
-type spanCursor struct {
+type mergeCursor[T any] struct {
 	sr          *SegmentReader
 	order       int
-	sorted      bool
-	numGranules int
 	nextGranule int
-	buf         []model.Span
+	buf         []T
 	pos         int
 }
 
-func newSpanCursor(sr *SegmentReader, order int) (*spanCursor, error) {
-	meta := sr.Meta()
-	if meta.SpanCount == 0 {
-		return nil, nil
+type mergeHeap[T any] struct {
+	cursors []*mergeCursor[T]
+	compare func(*T, *T) int
+}
+
+func (h mergeHeap[T]) Len() int { return len(h.cursors) }
+func (h mergeHeap[T]) Less(i, j int) bool {
+	a, b := h.cursors[i], h.cursors[j]
+	if c := h.compare(&a.buf[a.pos], &b.buf[b.pos]); c != 0 {
+		return c < 0
 	}
-	numGranules, _ := sr.spanGranuleInfo()
-	c := &spanCursor{
-		sr:          sr,
-		order:       order,
-		sorted:      meta.Sorted,
-		numGranules: numGranules,
-		pos:         -1,
-	}
-	if !c.sorted {
-		all, err := sr.ReadSpans()
-		if err != nil {
-			return nil, err
+	return a.order < b.order
+}
+func (h mergeHeap[T]) Swap(i, j int) { h.cursors[i], h.cursors[j] = h.cursors[j], h.cursors[i] }
+func (h *mergeHeap[T]) Push(x any)   { h.cursors = append(h.cursors, x.(*mergeCursor[T])) }
+func (h *mergeHeap[T]) Pop() any {
+	n := h.Len() - 1
+	item := h.cursors[n]
+	h.cursors[n] = nil
+	h.cursors = h.cursors[:n]
+	return item
+}
+
+// Sorted inputs keep one reusable granule per cursor. Direct segment writes
+// and older unsorted segments need a stable sort before entering the heap.
+func mergeGranules[T any](inputs []*SegmentReader, rows int, compare func(*T, *T) int,
+	read func(*SegmentReader, int, []T) ([]T, error), readAll func(*SegmentReader) ([]T, error),
+	keep func(*T) bool, write func([]T) error) error {
+	h := mergeHeap[T]{compare: compare}
+	for i, sr := range inputs {
+		var buf []T
+		var err error
+		if sr.meta.Sorted {
+			buf, err = read(sr, 0, nil)
+		} else {
+			buf, err = readAll(sr)
+			if err == nil {
+				sort.SliceStable(buf, func(i, j int) bool { return compare(&buf[i], &buf[j]) < 0 })
+			}
 		}
-		c.buf = sortAndDedupSpans(all)
-		c.pos = 0
-		return c, nil
-	}
-	if err := c.advance(); err != nil {
-		return nil, err
-	}
-	return c, nil
-}
-
-func (c *spanCursor) current() *model.Span {
-	return &c.buf[c.pos]
-}
-
-func (c *spanCursor) advance() error {
-	c.pos++
-	if c.pos < len(c.buf) {
-		return nil
-	}
-	if !c.sorted {
-		c.buf = nil
-		return nil
-	}
-	for c.nextGranule < c.numGranules {
-		g := c.nextGranule
-		c.nextGranule++
-		rows, err := c.sr.ReadSpanGranule(g, c.buf[:0])
 		if err != nil {
 			return err
 		}
-		if len(rows) > 0 {
-			c.buf = rows
-			c.pos = 0
-			return nil
+		if len(buf) > 0 {
+			h.cursors = append(h.cursors, &mergeCursor[T]{sr: sr, order: i, nextGranule: 1, buf: buf})
 		}
 	}
-	c.buf = nil
-	return nil
-}
-
-func (c *spanCursor) exhausted() bool {
-	return c.pos >= len(c.buf)
-}
-
-type spanMergeHeap []*spanCursor
-
-func (h spanMergeHeap) Len() int { return len(h) }
-func (h spanMergeHeap) Less(i, j int) bool {
-	a, b := h[i].current(), h[j].current()
-	if c := cmpSpanKey(a, b); c != 0 {
-		return c < 0
+	if h.Len() == 0 {
+		return nil
 	}
-	return h[i].order < h[j].order
-}
-func (h spanMergeHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
-func (h *spanMergeHeap) Push(x any)   { *h = append(*h, x.(*spanCursor)) }
-func (h *spanMergeHeap) Pop() any {
-	old := *h
-	n := len(old)
-	item := old[n-1]
-	old[n-1] = nil
-	*h = old[:n-1]
-	return item
+	heap.Init(&h)
+	out := make([]T, 0, rows)
+	for h.Len() > 0 {
+		c := h.cursors[0]
+		row := &c.buf[c.pos]
+		if keep == nil || keep(row) {
+			out = append(out, *row)
+			if len(out) == rows {
+				if err := write(out); err != nil {
+					return err
+				}
+				clear(out)
+				out = out[:0]
+			}
+		}
+		c.pos++
+		if c.pos == len(c.buf) {
+			if !c.sr.meta.Sorted {
+				heap.Pop(&h)
+				continue
+			}
+			clear(c.buf)
+			next, err := read(c.sr, c.nextGranule, c.buf[:0])
+			if err != nil {
+				return err
+			}
+			if len(next) == 0 {
+				heap.Pop(&h)
+				continue
+			}
+			c.buf = next
+			c.nextGranule++
+			c.pos = 0
+		}
+		heap.Fix(&h, 0)
+	}
+	if len(out) > 0 {
+		return write(out)
+	}
+	return nil
 }
 
 func cmpSpanKey(a, b *model.Span) int {
@@ -200,21 +207,6 @@ func cmpSpanKey(a, b *model.Span) int {
 }
 
 func streamCompactSpans(inputs []*SegmentReader, sw *segmentStreamWriter) error {
-	var h spanMergeHeap
-	for i, sr := range inputs {
-		c, err := newSpanCursor(sr, i)
-		if err != nil {
-			return err
-		}
-		if c != nil && !c.exhausted() {
-			h = append(h, c)
-		}
-	}
-	if len(h) == 0 {
-		return sw.finishSpans()
-	}
-	heap.Init(&h)
-
 	type spanKey struct {
 		traceID model.TraceID
 		spanID  model.SpanID
@@ -224,45 +216,24 @@ func streamCompactSpans(inputs []*SegmentReader, sw *segmentStreamWriter) error 
 	var lastKey spanKey
 	hasLastKey := false
 	seen := make(map[spanKey]struct{})
-	out := make([]model.Span, 0, SpanGranuleRows)
-
-	for len(h) > 0 {
-		top := h[0]
-		s := *top.current()
-		if err := top.advance(); err != nil {
-			return err
-		}
-		if top.exhausted() {
-			heap.Pop(&h)
-		} else {
-			heap.Fix(&h, 0)
-		}
-
+	keep := func(s *model.Span) bool {
 		if s.TraceID != zeroTrace && s.SpanID != zeroSpan {
 			k := spanKey{traceID: s.TraceID, spanID: s.SpanID}
 			if hasLastKey && k == lastKey {
-				continue
+				return false
 			}
 			if _, dup := seen[k]; dup {
-				continue
+				return false
 			}
 			seen[k] = struct{}{}
 			lastKey = k
 			hasLastKey = true
 		}
 
-		out = append(out, s)
-		if len(out) == SpanGranuleRows {
-			if err := sw.writeSpanGranule(out); err != nil {
-				return err
-			}
-			out = out[:0]
-		}
+		return true
 	}
-	if len(out) > 0 {
-		if err := sw.writeSpanGranule(out); err != nil {
-			return err
-		}
+	if err := mergeGranules(inputs, SpanGranuleRows, cmpSpanKey, (*SegmentReader).ReadSpanGranule, (*SegmentReader).ReadSpans, keep, sw.writeSpanGranule); err != nil {
+		return err
 	}
 	return sw.finishSpans()
 }
@@ -274,7 +245,7 @@ func (e *Engine) CompactOnce() (bool, error) {
 	}
 
 	var minLSN, maxLSN uint64
-	var expectedSpans int
+	var expectedSpans, expectedLogs int
 	for _, sr := range plan.inputs {
 		meta := sr.Meta()
 		if meta.MinLSN > 0 && (minLSN == 0 || meta.MinLSN < minLSN) {
@@ -284,6 +255,7 @@ func (e *Engine) CompactOnce() (bool, error) {
 			maxLSN = meta.MaxLSN
 		}
 		expectedSpans += int(meta.SpanCount)
+		expectedLogs += int(meta.LogCount)
 	}
 
 	sw, err := newSegmentStreamWriter(e.segmentsDir, plan.newID, minLSN, maxLSN, true, expectedSpans)
@@ -297,41 +269,22 @@ func (e *Engine) CompactOnce() (bool, error) {
 		return false, err
 	}
 
-	var allLogs []model.LogRecord
-	for _, sr := range plan.inputs {
-		logs, err := sr.ReadLogs()
-		if err != nil {
-			sw.abort()
-			e.abortCompactionPlan(plan)
-			return false, err
-		}
-		allLogs = append(allLogs, logs...)
-	}
-	sortLogsForCompaction(allLogs)
-	if err := sw.writeLogs(allLogs); err != nil {
+	sw.beginLogs(expectedLogs)
+	if err := mergeGranules(plan.inputs, LogGranuleRows, cmpLogKey, (*SegmentReader).ReadLogGranule, (*SegmentReader).ReadLogs, nil, sw.writeLogGranule); err != nil {
 		sw.abort()
 		e.abortCompactionPlan(plan)
 		return false, err
 	}
-	allLogs = nil
-
-	var allMetrics []model.MetricPoint
-	for _, sr := range plan.inputs {
-		metrics, err := sr.ReadMetrics()
-		if err != nil {
-			sw.abort()
-			e.abortCompactionPlan(plan)
-			return false, err
-		}
-		allMetrics = append(allMetrics, metrics...)
-	}
-	sortMetricsForCompaction(allMetrics)
-	if err := sw.writeMetrics(allMetrics); err != nil {
+	if err := sw.finishLogs(); err != nil {
 		sw.abort()
 		e.abortCompactionPlan(plan)
 		return false, err
 	}
-	allMetrics = nil
+	if err := mergeGranules(plan.inputs, MetricGranuleRows, cmpMetricKey, (*SegmentReader).ReadMetricGranule, (*SegmentReader).ReadMetrics, nil, sw.writeMetricGranule); err != nil {
+		sw.abort()
+		e.abortCompactionPlan(plan)
+		return false, err
+	}
 
 	newDir, _, err := sw.finish()
 	if err != nil {
@@ -463,34 +416,24 @@ func sortAndDedupSpans(spans []model.Span) []model.Span {
 	return out
 }
 
-func sortLogsForCompaction(logs []model.LogRecord) {
-	if len(logs) <= 1 {
-		return
+func cmpLogKey(a, b *model.LogRecord) int {
+	return cmp.Compare(logEffectiveTime(*a), logEffectiveTime(*b))
+}
+
+func cmpMetricKey(a, b *model.MetricPoint) int {
+	if c := cmp.Compare(a.Name, b.Name); c != 0 {
+		return c
 	}
-	sort.SliceStable(logs, func(i, j int) bool {
-		ti := logs[i].Timestamp
-		if ti == 0 {
-			ti = logs[i].ObservedTime
-		}
-		tj := logs[j].Timestamp
-		if tj == 0 {
-			tj = logs[j].ObservedTime
-		}
-		return ti < tj
-	})
+	if c := cmp.Compare(a.ServiceName, b.ServiceName); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.Timestamp, b.Timestamp)
+}
+
+func sortLogsForCompaction(logs []model.LogRecord) {
+	sort.SliceStable(logs, func(i, j int) bool { return cmpLogKey(&logs[i], &logs[j]) < 0 })
 }
 
 func sortMetricsForCompaction(metrics []model.MetricPoint) {
-	if len(metrics) <= 1 {
-		return
-	}
-	sort.SliceStable(metrics, func(i, j int) bool {
-		if c := cmp.Compare(metrics[i].Name, metrics[j].Name); c != 0 {
-			return c < 0
-		}
-		if c := cmp.Compare(metrics[i].ServiceName, metrics[j].ServiceName); c != 0 {
-			return c < 0
-		}
-		return metrics[i].Timestamp < metrics[j].Timestamp
-	})
+	sort.SliceStable(metrics, func(i, j int) bool { return cmpMetricKey(&metrics[i], &metrics[j]) < 0 })
 }

@@ -231,3 +231,98 @@ func BenchmarkStreamingCompaction(b *testing.B) {
 	}
 	b.ReportMetric(float64(len(spans))*float64(b.N)/b.Elapsed().Seconds(), "spans/s")
 }
+
+func TestStreamingLogMetricCompaction(t *testing.T) {
+	dir := t.TempDir()
+	// Seed an unsorted pre-granule segment, then add two overlapping sorted runs.
+	data, err := os.ReadFile("testdata/logs-metrics-db1b740/data.col")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "segments", segmentDirName(1))
+	if err = os.MkdirAll(path, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(path, segmentDataFile), data, 0644); err != nil {
+		t.Fatal(err)
+	}
+	sr, err := OpenSegment(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs, err := sr.ReadLogs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	metrics, err := sr.ReadMetrics()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := Manifest{Version: manifestVersion, NextSegID: 2, MaxLSN: 2, Segments: []ManifestSegment{manifestSegmentFromReader(sr, 0)}}
+	sr.Close()
+	if err = saveManifest(dir, &m); err != nil {
+		t.Fatal(err)
+	}
+	eng, err := Open(dir, Options{SyncMode: wal.SyncOff, FlushInterval: time.Hour, DisableBackgroundCompaction: true, CompactionMinSegments: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	const n = LogGranuleRows + 11
+	for seg := range 2 {
+		batch := make([]model.LogRecord, n)
+		points := make([]model.MetricPoint, n)
+		for i := range n {
+			// Equal keys must preserve both segment order and within-run order.
+			ts := time.Unix(1, int64(i/2))
+			seq := seg*n + i
+			batch[i] = makeTimedLog(seq, ts, "edge")
+			if i%3 == 0 {
+				batch[i].Timestamp = 0
+			}
+			points[i] = makeTimedMetric(seq, ts, "edge")
+			if i%5 == 0 {
+				points[i].Name = "calls"
+			}
+			if i%7 == 0 {
+				points[i].ServiceName = "db"
+			}
+		}
+		logs = append(logs, batch...)
+		metrics = append(metrics, points...)
+		if err = eng.WriteLogs(t.Context(), batch); err != nil {
+			t.Fatal(err)
+		}
+		if err = eng.WriteMetrics(t.Context(), points); err != nil {
+			t.Fatal(err)
+		}
+		if err = eng.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if did, err := eng.CompactOnce(); err != nil || !did {
+		t.Fatalf("CompactOnce: %v, %v", did, err)
+	}
+	if len(eng.segments) != 1 {
+		t.Fatalf("segments: %d", len(eng.segments))
+	}
+	out := eng.segments[0]
+	if !out.meta.Sorted || out.meta.LogGranules != 3 || out.meta.MetricGranules != 3 {
+		t.Fatal("expected three sorted granules per signal")
+	}
+	sortLogsForCompaction(logs)
+	sortMetricsForCompaction(metrics)
+	got, err := out.ReadLogs()
+	if err != nil || !reflect.DeepEqual(got, logs) {
+		t.Fatalf("compacted logs: %d, %v", len(got), err)
+	}
+	gotMetrics, err := out.ReadMetrics()
+	if err != nil || !reflect.DeepEqual(gotMetrics, metrics) {
+		t.Fatalf("compacted metrics: %d, %v", len(gotMetrics), err)
+	}
+	q := LogQuery{Service: "edge"}
+	got, total, err := out.QueryLogsLimit(q, q.indexExpr(), n)
+	if err != nil || total != len(logs)-1 || !reflect.DeepEqual(got, logs[1:n+1]) {
+		t.Fatalf("compacted log index: %d/%d, %v", len(got), total, err)
+	}
+}
