@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1198,6 +1199,19 @@ func (e *Engine) drainFlushingSlot() {
 		err = e.wal.WaitSynced(snap.maxLSN)
 	}
 	if err == nil {
+		// Clone before sorting so concurrent readers scanning the flushing memtable do not race.
+		if len(snap.spans) > 0 {
+			snap.spans = sortAndDedupSpans(slices.Clone(snap.spans))
+		}
+		if len(snap.logs) > 0 {
+			snap.logs = slices.Clone(snap.logs)
+			sortLogsForCompaction(snap.logs)
+		}
+		if len(snap.metrics) > 0 {
+			snap.metrics = slices.Clone(snap.metrics)
+			sortMetricsForCompaction(snap.metrics)
+		}
+		snap.sorted = true
 		segDir, _, err = writeSegment(e.segmentsDir, segID, snap)
 	}
 	if err == nil {

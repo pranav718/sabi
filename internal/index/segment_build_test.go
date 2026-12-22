@@ -1,6 +1,7 @@
 package index
 
 import (
+	"bytes"
 	"fmt"
 	"slices"
 	"testing"
@@ -141,4 +142,49 @@ func FuzzContainsTokens(f *testing.F) {
 			t.Fatal("changed reusable query tokens")
 		}
 	})
+}
+
+func TestSpanIndexBuilderParity(t *testing.T) {
+	spans := benchmarkIndexSpans(9000, false)
+	wantIdx := BuildSpanIndexWithGranules(spans, DefaultMaxFieldCardinality, 4096)
+	want, err := wantIdx.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	buildWith := func(expected int) ([]byte, *SegmentIndex) {
+		b := NewSpanIndexBuilder(expected, DefaultMaxFieldCardinality, 4096)
+		for start := 0; start < len(spans); start += 4096 {
+			b.AddGranule(spans[start:min(start+4096, len(spans))])
+		}
+		idx := b.Finish()
+		raw, err := idx.MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw, idx
+	}
+
+	gotExact, _ := buildWith(len(spans))
+	if !bytes.Equal(gotExact, want) {
+		t.Fatalf("exact incremental index bytes mismatch: got=%d want=%d", len(gotExact), len(want))
+	}
+
+	rawOver, overIdx := buildWith(len(spans) + 200)
+	decoded, err := UnmarshalSegmentIndex(rawOver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decoded.RowCount != uint32(len(spans)) || decoded.Postings.RowCount() != uint32(len(spans)) ||
+		decoded.MinTime != wantIdx.MinTime || decoded.MaxTime != wantIdx.MaxTime ||
+		len(decoded.GranuleTraceBlooms) != len(wantIdx.GranuleTraceBlooms) {
+		t.Fatalf("overestimated builder metadata mismatch: got=%+v want=%+v", decoded, wantIdx)
+	}
+	for _, expr := range []Expr{Eq("service", "checkout"), Eq("status", "error"), Contains("name", "pay")} {
+		gotRows, gotExactFlag := overIdx.EvalRows(expr)
+		wantRows, wantExactFlag := wantIdx.EvalRows(expr)
+		if gotExactFlag != wantExactFlag || !slices.Equal(gotRows, wantRows) {
+			t.Fatalf("EvalRows(%v) mismatch", expr)
+		}
+	}
 }

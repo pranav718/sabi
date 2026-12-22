@@ -84,6 +84,7 @@ type SegmentMeta struct {
 	SpanGranuleRows uint32                `json:"span_granule_rows,omitempty"`
 	LogCount        uint32                `json:"log_count"`
 	MetricCount     uint32                `json:"metric_count"`
+	Sorted          bool                  `json:"sorted,omitempty"`
 	Blocks          map[string]BlockRange `json:"blocks"`
 }
 
@@ -96,249 +97,358 @@ func segmentDirName(id uint64) string {
 }
 
 func WriteSegmentData(segmentsDir string, id uint64, spans []model.Span, logs []model.LogRecord, metrics []model.MetricPoint, minLSN, maxLSN uint64) (string, SegmentMeta, error) {
-	minTime, maxTime := computeTimeRange(spans, logs, metrics)
 	return writeSegment(segmentsDir, id, memtableSnapshot{
 		spans:   spans,
 		logs:    logs,
 		metrics: metrics,
 		minLSN:  minLSN,
 		maxLSN:  maxLSN,
-		minTime: minTime,
-		maxTime: maxTime,
 	})
 }
 
 func writeSegment(segmentsDir string, id uint64, snap memtableSnapshot) (string, SegmentMeta, error) {
-	if err := os.MkdirAll(segmentsDir, 0o755); err != nil {
+	sw, err := newSegmentStreamWriter(segmentsDir, id, snap.minLSN, snap.maxLSN, snap.sorted, len(snap.spans))
+	if err != nil {
 		return "", SegmentMeta{}, err
 	}
+	for start := 0; start < len(snap.spans); start += SpanGranuleRows {
+		end := min(start+SpanGranuleRows, len(snap.spans))
+		if err := sw.writeSpanGranule(snap.spans[start:end]); err != nil {
+			sw.abort()
+			return "", SegmentMeta{}, err
+		}
+	}
+	if err := sw.finishSpans(); err != nil {
+		sw.abort()
+		return "", SegmentMeta{}, err
+	}
+	if err := sw.writeLogs(snap.logs); err != nil {
+		sw.abort()
+		return "", SegmentMeta{}, err
+	}
+	if err := sw.writeMetrics(snap.metrics); err != nil {
+		sw.abort()
+		return "", SegmentMeta{}, err
+	}
+	return sw.finish()
+}
 
+type segmentStreamWriter struct {
+	segmentsDir string
+	finalDir    string
+	tmpDir      string
+	f           *os.File
+	bw          *bufio.Writer
+	meta        SegmentMeta
+	hasTime     bool
+	offset      uint64
+	compBuf     []byte
+	colBuf      []byte
+
+	granule    int
+	spanIdx    *index.SpanIndexBuilder
+	starts     []int64
+	durs       []int64
+	traceIDs   []byte
+	spanIDs    []byte
+	parentIDs  []byte
+	services   []string
+	names      []string
+	statusMsgs []string
+	kindStatus []byte
+	attrs      [][]model.Attribute
+}
+
+func newSegmentStreamWriter(segmentsDir string, id, minLSN, maxLSN uint64, sorted bool, expectedSpans int) (*segmentStreamWriter, error) {
+	if err := os.MkdirAll(segmentsDir, 0o755); err != nil {
+		return nil, err
+	}
 	finalDir := filepath.Join(segmentsDir, segmentDirName(id))
 	tmpDir := finalDir + segmentTmpSuffix
 	if err := os.RemoveAll(tmpDir); err != nil {
-		return "", SegmentMeta{}, err
+		return nil, err
 	}
 	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
-		return "", SegmentMeta{}, err
+		return nil, err
 	}
-
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.RemoveAll(tmpDir)
-		}
-	}()
-
 	dataPath := filepath.Join(tmpDir, segmentDataFile)
 	f, err := os.OpenFile(dataPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
-		return "", SegmentMeta{}, err
+		_ = os.RemoveAll(tmpDir)
+		return nil, err
 	}
-
 	bw := bufio.NewWriterSize(f, 64<<10)
 	if _, err := bw.WriteString(segmentHeaderMagic); err != nil {
-		f.Close()
-		return "", SegmentMeta{}, err
+		_ = f.Close()
+		_ = os.RemoveAll(tmpDir)
+		return nil, err
 	}
-
-	spanGranules := uint32(0)
-	spanGranuleRows := uint32(0)
-	if len(snap.spans) > 0 {
-		spanGranuleRows = SpanGranuleRows
-		spanGranules = uint32((len(snap.spans) + SpanGranuleRows - 1) / SpanGranuleRows)
+	var spanIdx *index.SpanIndexBuilder
+	if expectedSpans > 0 {
+		spanIdx = index.NewSpanIndexBuilder(expectedSpans, index.DefaultMaxFieldCardinality, SpanGranuleRows)
 	}
+	return &segmentStreamWriter{
+		segmentsDir: segmentsDir,
+		finalDir:    finalDir,
+		tmpDir:      tmpDir,
+		f:           f,
+		bw:          bw,
+		offset:      uint64(len(segmentHeaderMagic)),
+		spanIdx:     spanIdx,
+		meta: SegmentMeta{
+			ID:     id,
+			MinLSN: minLSN,
+			MaxLSN: maxLSN,
+			Sorted: sorted,
+			Blocks: make(map[string]BlockRange),
+		},
+	}, nil
+}
 
-	meta := SegmentMeta{
-		ID:              id,
-		MinLSN:          snap.minLSN,
-		MaxLSN:          snap.maxLSN,
-		MinTime:         snap.minTime,
-		MaxTime:         snap.maxTime,
-		SpanCount:       uint32(len(snap.spans)),
-		SpanGranules:    spanGranules,
-		SpanGranuleRows: spanGranuleRows,
-		LogCount:        uint32(len(snap.logs)),
-		MetricCount:     uint32(len(snap.metrics)),
-		Blocks:          make(map[string]BlockRange),
+func (sw *segmentStreamWriter) abort() {
+	if sw.f != nil {
+		_ = sw.f.Close()
+		sw.f = nil
 	}
+	if sw.tmpDir != "" {
+		_ = os.RemoveAll(sw.tmpDir)
+	}
+}
 
-	offset := uint64(len(segmentHeaderMagic))
-	var compBuf []byte
+func (sw *segmentStreamWriter) recordTime(t int64) {
+	if !sw.hasTime {
+		sw.meta.MinTime, sw.meta.MaxTime, sw.hasTime = t, t, true
+		return
+	}
+	if t < sw.meta.MinTime {
+		sw.meta.MinTime = t
+	}
+	if t > sw.meta.MaxTime {
+		sw.meta.MaxTime = t
+	}
+}
 
-	writeBlock := func(name string, raw []byte) error {
-		comp, err := encoding.CompressBlock(compBuf[:0], raw)
-		if err != nil {
-			return err
-		}
-		compBuf = comp
-		if _, err := bw.Write(comp); err != nil {
-			return err
-		}
-		meta.Blocks[name] = BlockRange{
-			Offset:          offset,
-			Length:          uint64(len(comp)),
-			UncompressedLen: uint64(len(raw)),
-			CRC32:           crc32.Checksum(comp, segCastagnoli),
-		}
-		offset += uint64(len(comp))
+func (sw *segmentStreamWriter) writeBlock(name string, raw []byte) error {
+	comp, err := encoding.CompressBlock(sw.compBuf[:0], raw)
+	if err != nil {
+		return err
+	}
+	sw.compBuf = comp
+	if _, err := sw.bw.Write(comp); err != nil {
+		return err
+	}
+	sw.meta.Blocks[name] = BlockRange{
+		Offset:          sw.offset,
+		Length:          uint64(len(comp)),
+		UncompressedLen: uint64(len(raw)),
+		CRC32:           crc32.Checksum(comp, segCastagnoli),
+	}
+	sw.offset += uint64(len(comp))
+	return nil
+}
+
+func (sw *segmentStreamWriter) ensureSpanScratch(n int) {
+	if cap(sw.starts) >= n {
+		return
+	}
+	sw.starts = make([]int64, n)
+	sw.durs = make([]int64, n)
+	sw.traceIDs = make([]byte, n*16)
+	sw.spanIDs = make([]byte, n*8)
+	sw.parentIDs = make([]byte, n*8)
+	sw.services = make([]string, n)
+	sw.names = make([]string, n)
+	sw.statusMsgs = make([]string, n)
+	sw.kindStatus = make([]byte, n*2)
+	sw.attrs = make([][]model.Attribute, n)
+}
+
+func (sw *segmentStreamWriter) writeSpanGranule(chunk []model.Span) error {
+	n := len(chunk)
+	if n == 0 {
 		return nil
 	}
+	if sw.spanIdx == nil {
+		sw.spanIdx = index.NewSpanIndexBuilder(n, index.DefaultMaxFieldCardinality, SpanGranuleRows)
+	}
+	sw.ensureSpanScratch(n)
+	g := sw.granule
+	sw.granule++
 
-	if err := writeSpanColumns(snap.spans, writeBlock); err != nil {
-		f.Close()
-		return "", SegmentMeta{}, err
-	}
-	if err := writeLogColumns(snap.logs, writeBlock); err != nil {
-		f.Close()
-		return "", SegmentMeta{}, err
-	}
-	if err := writeMetricColumns(snap.metrics, writeBlock); err != nil {
-		f.Close()
-		return "", SegmentMeta{}, err
+	for i := range chunk {
+		s := &chunk[i]
+		sw.recordTime(s.StartTime)
+		if s.EndTime > s.StartTime {
+			sw.recordTime(s.EndTime)
+		}
+		sw.starts[i] = s.StartTime
+		sw.durs[i] = int64(uint64(s.EndTime) - uint64(s.StartTime))
+		copy(sw.traceIDs[i*16:(i+1)*16], s.TraceID[:])
+		copy(sw.spanIDs[i*8:(i+1)*8], s.SpanID[:])
+		copy(sw.parentIDs[i*8:(i+1)*8], s.ParentSpanID[:])
+		sw.services[i] = s.ServiceName
+		sw.names[i] = s.Name
+		sw.statusMsgs[i] = s.StatusMsg
+		sw.kindStatus[i*2] = byte(s.Kind)
+		sw.kindStatus[i*2+1] = byte(s.Status)
+		sw.attrs[i] = s.Attributes
 	}
 
-	footerJSON, err := json.Marshal(&meta)
+	if err := sw.writeBlock(granuleBlockName(colSpanTraceID, g), sw.traceIDs[:n*16]); err != nil {
+		return err
+	}
+	var err error
+	if sw.colBuf, err = encoding.EncodeTimestamps(sw.colBuf[:0], sw.starts[:n]); err != nil {
+		return err
+	}
+	if err := sw.writeBlock(granuleBlockName(colSpanStartTS, g), sw.colBuf); err != nil {
+		return err
+	}
+	if sw.colBuf, err = encoding.EncodeTimestamps(sw.colBuf[:0], sw.durs[:n]); err != nil {
+		return err
+	}
+	if err := sw.writeBlock(granuleBlockName(colSpanDuration, g), sw.colBuf); err != nil {
+		return err
+	}
+	if err := sw.writeBlock(granuleBlockName(colSpanSpanID, g), sw.spanIDs[:n*8]); err != nil {
+		return err
+	}
+	if err := sw.writeBlock(granuleBlockName(colSpanParentID, g), sw.parentIDs[:n*8]); err != nil {
+		return err
+	}
+	if sw.colBuf, err = encoding.EncodeDict(sw.colBuf[:0], sw.services[:n]); err != nil {
+		return err
+	}
+	if err := sw.writeBlock(granuleBlockName(colSpanService, g), sw.colBuf); err != nil {
+		return err
+	}
+	if sw.colBuf, err = encoding.EncodeDict(sw.colBuf[:0], sw.names[:n]); err != nil {
+		return err
+	}
+	if err := sw.writeBlock(granuleBlockName(colSpanName, g), sw.colBuf); err != nil {
+		return err
+	}
+	if sw.colBuf, err = encoding.EncodeDict(sw.colBuf[:0], sw.statusMsgs[:n]); err != nil {
+		return err
+	}
+	if err := sw.writeBlock(granuleBlockName(colSpanStatusMsg, g), sw.colBuf); err != nil {
+		return err
+	}
+	if err := sw.writeBlock(granuleBlockName(colSpanKindStatus, g), sw.kindStatus[:n*2]); err != nil {
+		return err
+	}
+	if sw.colBuf, err = encodeAttrColumn(sw.colBuf[:0], sw.attrs[:n]); err != nil {
+		return err
+	}
+	if err := sw.writeBlock(granuleBlockName(colSpanAttrs, g), sw.colBuf); err != nil {
+		return err
+	}
+
+	sw.spanIdx.AddGranule(chunk)
+	sw.meta.SpanCount += uint32(n)
+	return nil
+}
+
+func (sw *segmentStreamWriter) finishSpans() error {
+	if sw.meta.SpanCount == 0 {
+		sw.spanIdx = nil
+		return nil
+	}
+	sw.meta.SpanGranules = uint32(sw.granule)
+	sw.meta.SpanGranuleRows = SpanGranuleRows
+	idxBytes, err := sw.spanIdx.Finish().MarshalBinary()
+	sw.spanIdx = nil
+	sw.starts = nil
+	sw.durs = nil
+	sw.traceIDs = nil
+	sw.spanIDs = nil
+	sw.parentIDs = nil
+	sw.services = nil
+	sw.names = nil
+	sw.statusMsgs = nil
+	sw.kindStatus = nil
+	sw.attrs = nil
 	if err != nil {
-		f.Close()
+		return err
+	}
+	return sw.writeBlock(colSpanIndex, idxBytes)
+}
+
+func (sw *segmentStreamWriter) writeLogs(logs []model.LogRecord) error {
+	if len(logs) == 0 {
+		return nil
+	}
+	for i := range logs {
+		ts := logs[i].Timestamp
+		if ts == 0 {
+			ts = logs[i].ObservedTime
+		}
+		sw.recordTime(ts)
+	}
+	sw.meta.LogCount = uint32(len(logs))
+	return writeLogColumns(logs, sw.writeBlock)
+}
+
+func (sw *segmentStreamWriter) writeMetrics(metrics []model.MetricPoint) error {
+	if len(metrics) == 0 {
+		return nil
+	}
+	for i := range metrics {
+		sw.recordTime(metrics[i].Timestamp)
+	}
+	sw.meta.MetricCount = uint32(len(metrics))
+	return writeMetricColumns(metrics, sw.writeBlock)
+}
+
+func (sw *segmentStreamWriter) finish() (string, SegmentMeta, error) {
+	footerJSON, err := json.Marshal(&sw.meta)
+	if err != nil {
+		sw.abort()
 		return "", SegmentMeta{}, err
 	}
 	if len(footerJSON) > maxFooterSize {
-		f.Close()
+		sw.abort()
 		return "", SegmentMeta{}, encoding.ErrLimitExceeded
 	}
-	if _, err := bw.Write(footerJSON); err != nil {
-		f.Close()
+	if _, err := sw.bw.Write(footerJSON); err != nil {
+		sw.abort()
 		return "", SegmentMeta{}, err
 	}
-
 	var trailer [segmentTrailerSize]byte
 	binary.LittleEndian.PutUint32(trailer[0:4], uint32(len(footerJSON)))
 	binary.LittleEndian.PutUint32(trailer[4:8], crc32.Checksum(footerJSON, segCastagnoli))
 	copy(trailer[8:16], segmentFooterMagic)
-	if _, err := bw.Write(trailer[:]); err != nil {
-		f.Close()
+	if _, err := sw.bw.Write(trailer[:]); err != nil {
+		sw.abort()
 		return "", SegmentMeta{}, err
 	}
-
-	if err := bw.Flush(); err != nil {
-		f.Close()
+	if err := sw.bw.Flush(); err != nil {
+		sw.abort()
 		return "", SegmentMeta{}, err
 	}
-	if err := f.Sync(); err != nil {
-		f.Close()
+	if err := sw.f.Sync(); err != nil {
+		sw.abort()
 		return "", SegmentMeta{}, err
 	}
+	f := sw.f
+	sw.f = nil
 	if err := f.Close(); err != nil {
+		sw.abort()
 		return "", SegmentMeta{}, err
 	}
-	if err := syncDir(tmpDir); err != nil {
+	if err := syncDir(sw.tmpDir); err != nil {
+		sw.abort()
 		return "", SegmentMeta{}, err
 	}
-	if err := os.Rename(tmpDir, finalDir); err != nil {
+	if err := os.Rename(sw.tmpDir, sw.finalDir); err != nil {
+		sw.abort()
 		return "", SegmentMeta{}, err
 	}
-	cleanup = false
-	if err := syncDir(segmentsDir); err != nil {
+	sw.tmpDir = ""
+	if err := syncDir(sw.segmentsDir); err != nil {
 		return "", SegmentMeta{}, err
 	}
-	return finalDir, meta, nil
-}
-
-func writeSpanColumns(spans []model.Span, writeBlock func(string, []byte) error) error {
-	total := len(spans)
-	if total == 0 {
-		return nil
-	}
-
-	capRows := min(total, SpanGranuleRows)
-	starts := make([]int64, capRows)
-	durs := make([]int64, capRows)
-	traceIDs := make([]byte, capRows*16)
-	spanIDs := make([]byte, capRows*8)
-	parentIDs := make([]byte, capRows*8)
-	services := make([]string, capRows)
-	names := make([]string, capRows)
-	statusMsgs := make([]string, capRows)
-	kindStatus := make([]byte, capRows*2)
-	attrs := make([][]model.Attribute, capRows)
-	var buf []byte
-
-	for g, start := 0, 0; start < total; g, start = g+1, start+SpanGranuleRows {
-		end := min(start+SpanGranuleRows, total)
-		chunk := spans[start:end]
-		n := len(chunk)
-
-		for i := range chunk {
-			s := &chunk[i]
-			starts[i] = s.StartTime
-			durs[i] = int64(uint64(s.EndTime) - uint64(s.StartTime))
-			copy(traceIDs[i*16:(i+1)*16], s.TraceID[:])
-			copy(spanIDs[i*8:(i+1)*8], s.SpanID[:])
-			copy(parentIDs[i*8:(i+1)*8], s.ParentSpanID[:])
-			services[i] = s.ServiceName
-			names[i] = s.Name
-			statusMsgs[i] = s.StatusMsg
-			kindStatus[i*2] = byte(s.Kind)
-			kindStatus[i*2+1] = byte(s.Status)
-			attrs[i] = s.Attributes
-		}
-
-		if err := writeBlock(granuleBlockName(colSpanTraceID, g), traceIDs[:n*16]); err != nil {
-			return err
-		}
-		var err error
-		if buf, err = encoding.EncodeTimestamps(buf[:0], starts[:n]); err != nil {
-			return err
-		}
-		if err := writeBlock(granuleBlockName(colSpanStartTS, g), buf); err != nil {
-			return err
-		}
-		if buf, err = encoding.EncodeTimestamps(buf[:0], durs[:n]); err != nil {
-			return err
-		}
-		if err := writeBlock(granuleBlockName(colSpanDuration, g), buf); err != nil {
-			return err
-		}
-		if err := writeBlock(granuleBlockName(colSpanSpanID, g), spanIDs[:n*8]); err != nil {
-			return err
-		}
-		if err := writeBlock(granuleBlockName(colSpanParentID, g), parentIDs[:n*8]); err != nil {
-			return err
-		}
-		if buf, err = encoding.EncodeDict(buf[:0], services[:n]); err != nil {
-			return err
-		}
-		if err := writeBlock(granuleBlockName(colSpanService, g), buf); err != nil {
-			return err
-		}
-		if buf, err = encoding.EncodeDict(buf[:0], names[:n]); err != nil {
-			return err
-		}
-		if err := writeBlock(granuleBlockName(colSpanName, g), buf); err != nil {
-			return err
-		}
-		if buf, err = encoding.EncodeDict(buf[:0], statusMsgs[:n]); err != nil {
-			return err
-		}
-		if err := writeBlock(granuleBlockName(colSpanStatusMsg, g), buf); err != nil {
-			return err
-		}
-		if err := writeBlock(granuleBlockName(colSpanKindStatus, g), kindStatus[:n*2]); err != nil {
-			return err
-		}
-		if buf, err = encodeAttrColumn(buf[:0], attrs[:n]); err != nil {
-			return err
-		}
-		if err := writeBlock(granuleBlockName(colSpanAttrs, g), buf); err != nil {
-			return err
-		}
-	}
-
-	idxBytes, err := index.BuildSpanIndexWithGranules(spans, index.DefaultMaxFieldCardinality, SpanGranuleRows).MarshalBinary()
-	if err != nil {
-		return err
-	}
-	return writeBlock(colSpanIndex, idxBytes)
+	return sw.finalDir, sw.meta, nil
 }
 
 func writeLogColumns(logs []model.LogRecord, writeBlock func(string, []byte) error) error {

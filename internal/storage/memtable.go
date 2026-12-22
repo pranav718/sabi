@@ -160,8 +160,7 @@ type memtableSnapshot struct {
 	metrics []model.MetricPoint
 	minLSN  uint64
 	maxLSN  uint64
-	minTime int64
-	maxTime int64
+	sorted  bool
 }
 
 func (m *Memtable) snapshot() memtableSnapshot {
@@ -173,8 +172,6 @@ func (m *Memtable) snapshot() memtableSnapshot {
 		metrics: m.metrics,
 		minLSN:  m.minLSN,
 		maxLSN:  m.maxLSN,
-		minTime: m.minTime,
-		maxTime: m.maxTime,
 	}
 }
 

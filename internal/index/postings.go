@@ -65,6 +65,10 @@ func (p *PostingsIndex) RowCount() uint32 {
 	return p.rowCount
 }
 
+func (p *PostingsIndex) SetRowCount(n uint32) {
+	p.rowCount = n
+}
+
 func (p *PostingsIndex) Add(field, term string, rowID uint32) {
 	f := NormalizeTerm(field)
 	if f == "" {
