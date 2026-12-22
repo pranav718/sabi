@@ -678,7 +678,7 @@
       $("logs-status").textContent = "Matched " + (data.matched || 0) + " logs • showing " + rows.length;
       rows.forEach((l) => {
         const tr = el("tr");
-        tr.appendChild(el("td", "mono", fmtNS(l.timestamp_ns || l.observed_ns)));
+        tr.appendChild(el("td", "mono", fmtNS(l.timestamp_ns && l.timestamp_ns !== "0" ? l.timestamp_ns : l.observed_ns)));
         const sc = el("td");
         sc.appendChild(pill(l.severity_text || l.severity, statusKind(l.severity)));
         tr.appendChild(sc);
@@ -688,11 +688,7 @@
           const btn = el("button", "link-btn mono", l.trace_id.slice(0, 12) + "...");
           btn.type = "button";
           btn.title = l.trace_id;
-          btn.addEventListener("click", () => {
-            $("trace-id-input").value = l.trace_id;
-            switchTab("trace");
-            loadTrace();
-          });
+          btn.addEventListener("click", () => openTrace(l.trace_id));
           tc.appendChild(btn);
         } else {
           tc.textContent = "-";

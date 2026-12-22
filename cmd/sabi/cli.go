@@ -765,12 +765,19 @@ func newLogsCmd() *cobra.Command {
 	return cmd
 }
 
-func runLogs(ctx context.Context, out io.Writer, addr, service, severity, body, traceID string, since time.Duration, limit int, jsonOut bool) error {
+func validateLimitAndSince(limit int, since time.Duration) error {
 	if limit < 1 || limit > 10000 {
-		return errors.New("limit must be between 1 and 10000")
+		return errors.New("--limit must be between 1 and 10000")
 	}
 	if since < 0 {
-		return errors.New("since must not be negative")
+		return errors.New("--since must not be negative")
+	}
+	return nil
+}
+
+func runLogs(ctx context.Context, out io.Writer, addr, service, severity, body, traceID string, since time.Duration, limit int, jsonOut bool) error {
+	if err := validateLimitAndSince(limit, since); err != nil {
+		return err
 	}
 	params := url.Values{}
 	params.Set("limit", strconv.Itoa(limit))
@@ -859,11 +866,8 @@ func newMetricsCmd() *cobra.Command {
 }
 
 func runMetrics(ctx context.Context, out io.Writer, addr, name, service string, since time.Duration, limit int, jsonOut bool) error {
-	if limit < 1 || limit > 10000 {
-		return errors.New("limit must be between 1 and 10000")
-	}
-	if since < 0 {
-		return errors.New("since must not be negative")
+	if err := validateLimitAndSince(limit, since); err != nil {
+		return err
 	}
 	params := url.Values{}
 	params.Set("limit", strconv.Itoa(limit))
@@ -926,7 +930,7 @@ func newTopologyCmd() *cobra.Command {
 
 func runTopology(ctx context.Context, out io.Writer, addr string, since time.Duration, jsonOut bool) error {
 	if since < 0 {
-		return errors.New("since must not be negative")
+		return errors.New("--since must not be negative")
 	}
 	pathAndQuery := "/api/topology"
 	if since > 0 {
