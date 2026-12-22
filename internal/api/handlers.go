@@ -125,17 +125,63 @@ func (s *Server) lookup(w http.ResponseWriter, r *http.Request, id model.TraceID
 	return spans
 }
 
-func (s *Server) getTrace(w http.ResponseWriter, r *http.Request) {
+func parseTraceID(w http.ResponseWriter, r *http.Request) (model.TraceID, bool) {
 	id, err := model.ParseTraceID(r.PathValue("id"))
 	if err != nil || id.IsZero() {
 		fail(w, 400, "expected a nonzero 32-digit hexadecimal trace ID")
+		return model.TraceID{}, false
+	}
+	return id, true
+}
+
+func wantsTraceLogs(r *http.Request) bool {
+	q := r.URL.Query()
+	for _, key := range []string{"logs", "include_logs"} {
+		if v := q.Get(key); v != "" {
+			if ok, err := strconv.ParseBool(v); err == nil && ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Server) getTrace(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseTraceID(w, r)
+	if !ok {
 		return
 	}
 	spans := s.lookup(w, r, id)
 	if spans == nil {
 		return
 	}
-	respond(w, 200, wire.Tree(trace.BuildTree(spans)))
+	out := wire.Tree(trace.BuildTree(spans))
+	if wantsTraceLogs(r) {
+		logs, err := s.engine.FindTraceLogsContext(r.Context(), id)
+		if err != nil {
+			fail(w, 500, "trace logs lookup failed")
+			return
+		}
+		out["logs"] = wire.Logs(logs)
+	}
+	respond(w, 200, out)
+}
+
+func (s *Server) getTraceLogs(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseTraceID(w, r)
+	if !ok {
+		return
+	}
+	logs, err := s.engine.FindTraceLogsContext(r.Context(), id)
+	if err != nil {
+		fail(w, 500, "trace logs lookup failed")
+		return
+	}
+	respond(w, 200, map[string]any{
+		"trace_id": id.String(),
+		"count":    len(logs),
+		"logs":     wire.Logs(logs),
+	})
 }
 
 func (s *Server) diff(w http.ResponseWriter, r *http.Request) {

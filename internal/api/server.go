@@ -24,6 +24,7 @@ func New(engine *storage.Engine, capacity int) *Server {
 	s.mux.HandleFunc("GET /api/stats", s.stats)
 	s.mux.HandleFunc("GET /api/search", s.search)
 	s.mux.HandleFunc("GET /api/traces/{id}", s.getTrace)
+	s.mux.HandleFunc("GET /api/traces/{id}/logs", s.getTraceLogs)
 	s.mux.HandleFunc("GET /api/diff", s.diff)
 	s.mux.HandleFunc("GET /api/topology", s.topology)
 	s.mux.HandleFunc("GET /api/services", s.services)

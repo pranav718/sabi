@@ -375,3 +375,99 @@ func TestProjectedRequestCancellation(t *testing.T) {
 		}
 	}
 }
+
+func TestTraceLogsHandlers(t *testing.T) {
+	s := fixture(t)
+	traceID := model.TraceID{1}
+	otherID := model.TraceID{2}
+
+	first := model.LogRecord{
+		Timestamp:    110,
+		ObservedTime: 111,
+		TraceID:      traceID,
+		SpanID:       model.SpanID{1},
+		Severity:     model.SeverityInfo,
+		SeverityText: "INFO",
+		ServiceName:  "web",
+		Body:         "handling checkout",
+		Attributes:   []model.Attribute{model.IntAttr("attempt", 1), model.FloatAttr("ratio", math.Inf(1))},
+	}
+	second := model.LogRecord{
+		Timestamp:    115,
+		ObservedTime: 116,
+		TraceID:      traceID,
+		SpanID:       model.SpanID{2},
+		Severity:     model.SeverityError,
+		SeverityText: "ERROR",
+		ServiceName:  "db",
+		Body:         "query failed",
+		Attributes:   []model.Attribute{model.StringAttr("sqlstate", "40001")},
+	}
+	if err := s.WriteLogs(t.Context(), []model.LogRecord{second}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.engine.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WriteLogs(t.Context(), []model.LogRecord{
+		first,
+		{Timestamp: 220, TraceID: otherID, SpanID: model.SpanID{9}, Severity: model.SeverityWarn, ServiceName: "web", Body: "other trace"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var resp struct {
+		TraceID string         `json:"trace_id"`
+		Count   int            `json:"count"`
+		Logs    []wire.LogData `json:"logs"`
+	}
+	get(t, s, "/api/traces/"+traceID.String()+"/logs", 200, &resp)
+	if resp.TraceID != traceID.String() || resp.Count != 2 || len(resp.Logs) != 2 {
+		t.Fatalf("unexpected logs response: %+v", resp)
+	}
+	if resp.Logs[0].Service != "web" || resp.Logs[0].Body != "handling checkout" || resp.Logs[0].Severity != "INFO" {
+		t.Fatalf("unexpected first log: %+v", resp.Logs[0])
+	}
+	if resp.Logs[0].Attributes["ratio"] != "+Inf" {
+		t.Fatalf("expected non-finite float formatted via wire.Number, got %v", resp.Logs[0].Attributes["ratio"])
+	}
+	if resp.Logs[1].Service != "db" || resp.Logs[1].Body != "query failed" || resp.Logs[1].Severity != "ERROR" {
+		t.Fatalf("unexpected second log: %+v", resp.Logs[1])
+	}
+
+	emptyID := model.TraceID{3}
+	var rawEmpty map[string]json.RawMessage
+	get(t, s, "/api/traces/"+emptyID.String()+"/logs", 200, &rawEmpty)
+	if string(rawEmpty["logs"]) != "[]" {
+		t.Fatalf("expected empty JSON array for logs, got %s", rawEmpty["logs"])
+	}
+
+	get(t, s, "/api/traces/not-hex/logs", 400, nil)
+	get(t, s, "/api/traces/00000000000000000000000000000000/logs", 400, nil)
+
+	var plainTrace map[string]any
+	get(t, s, "/api/traces/"+traceID.String(), 200, &plainTrace)
+	if _, ok := plainTrace["logs"]; ok {
+		t.Fatal("default trace response should omit logs")
+	}
+
+	for _, suffix := range []string{"?logs=1", "?include_logs=true"} {
+		var withLogs struct {
+			Logs []wire.LogData `json:"logs"`
+		}
+		get(t, s, "/api/traces/"+traceID.String()+suffix, 200, &withLogs)
+		if len(withLogs.Logs) != 2 || withLogs.Logs[0].Body != "handling checkout" || withLogs.Logs[1].Body != "query failed" {
+			t.Fatalf("%s: unexpected logs %+v", suffix, withLogs.Logs)
+		}
+	}
+
+	get(t, s, "/api/traces/"+emptyID.String()+"?logs=1", 404, nil)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/traces/"+traceID.String()+"/logs", nil))
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on canceled request, got %d", w.Code)
+	}
+}

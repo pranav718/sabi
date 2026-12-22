@@ -194,12 +194,20 @@ func decodeColdBlock(name string, br BlockRange, comp []byte, scratch *[]byte) (
 }
 
 func (cr *ColdSegmentReader) SpanIndex(ctx context.Context) (*index.SegmentIndex, error) {
-	if cr.manifestSeg.SpanCount == 0 {
+	return cr.loadIndex(ctx, cr.manifestSeg.SpanCount, colSpanIndex, &cr.spanIdxLoaded, &cr.spanIdx)
+}
+
+func (cr *ColdSegmentReader) LogIndex(ctx context.Context) (*index.SegmentIndex, error) {
+	return cr.loadIndex(ctx, cr.manifestSeg.LogCount, colLogIndex, &cr.logIdxLoaded, &cr.logIdx)
+}
+
+func (cr *ColdSegmentReader) loadIndex(ctx context.Context, count uint32, blockName string, loaded *bool, dst **index.SegmentIndex) (*index.SegmentIndex, error) {
+	if count == 0 {
 		return nil, nil
 	}
 	cr.mu.Lock()
-	if cr.spanIdxLoaded {
-		idx := cr.spanIdx
+	if *loaded {
+		idx := *dst
 		cr.mu.Unlock()
 		return idx, nil
 	}
@@ -209,13 +217,13 @@ func (cr *ColdSegmentReader) SpanIndex(ctx context.Context) (*index.SegmentIndex
 	if err != nil {
 		return nil, err
 	}
-	if _, ok := meta.Blocks[colSpanIndex]; !ok {
+	if _, ok := meta.Blocks[blockName]; !ok {
 		cr.mu.Lock()
-		cr.spanIdxLoaded = true
+		*loaded = true
 		cr.mu.Unlock()
 		return nil, nil
 	}
-	raw, err := cr.readBlock(ctx, meta, colSpanIndex, nil)
+	raw, err := cr.readBlock(ctx, meta, blockName, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -225,8 +233,12 @@ func (cr *ColdSegmentReader) SpanIndex(ctx context.Context) (*index.SegmentIndex
 	}
 
 	cr.mu.Lock()
-	cr.spanIdx = idx
-	cr.spanIdxLoaded = true
+	if !*loaded {
+		*dst = idx
+		*loaded = true
+	} else {
+		idx = *dst
+	}
 	cr.mu.Unlock()
 	return idx, nil
 }
