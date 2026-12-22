@@ -13,6 +13,7 @@ import (
 	collectortracev1 "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	commonv1 "go.opentelemetry.io/proto/otlp/common/v1"
 	metricsv1 "go.opentelemetry.io/proto/otlp/metrics/v1"
+	tracev1 "go.opentelemetry.io/proto/otlp/trace/v1"
 )
 
 const DefaultServiceName = "unknown_service"
@@ -52,6 +53,8 @@ func NormalizeTraces(req *collectortracev1.ExportTraceServiceRequest) []model.Sp
 					Name:         sp.GetName(),
 					StatusMsg:    sp.GetStatus().GetMessage(),
 					Attributes:   flattenAttrs(resAttrs, scopeAttrs, sp.GetAttributes()),
+					Events:       normalizeSpanEvents(sp.GetEvents()),
+					Links:        normalizeSpanLinks(sp.GetLinks()),
 					StartTime:    int64(sp.GetStartTimeUnixNano()),
 					EndTime:      int64(sp.GetEndTimeUnixNano()),
 					TraceID:      bytesToTraceID(sp.GetTraceId()),
@@ -61,6 +64,37 @@ func NormalizeTraces(req *collectortracev1.ExportTraceServiceRequest) []model.Sp
 					Status:       model.StatusCode(sp.GetStatus().GetCode()),
 				})
 			}
+		}
+	}
+	return out
+}
+
+func normalizeSpanEvents(events []*tracev1.Span_Event) []model.SpanEvent {
+	if len(events) == 0 {
+		return nil
+	}
+	out := make([]model.SpanEvent, len(events))
+	for i, ev := range events {
+		out[i] = model.SpanEvent{
+			Name:       ev.GetName(),
+			Timestamp:  int64(ev.GetTimeUnixNano()),
+			Attributes: flattenAttrs(ev.GetAttributes()),
+		}
+	}
+	return out
+}
+
+func normalizeSpanLinks(links []*tracev1.Span_Link) []model.SpanLink {
+	if len(links) == 0 {
+		return nil
+	}
+	out := make([]model.SpanLink, len(links))
+	for i, lk := range links {
+		out[i] = model.SpanLink{
+			TraceID:    bytesToTraceID(lk.GetTraceId()),
+			SpanID:     bytesToSpanID(lk.GetSpanId()),
+			TraceState: lk.GetTraceState(),
+			Attributes: flattenAttrs(lk.GetAttributes()),
 		}
 	}
 	return out

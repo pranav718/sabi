@@ -10,10 +10,14 @@ import (
 const (
 	CodecVersion uint8 = 1
 
-	MaxStringLen = 1 << 20
-	MaxAttrCount = 1024
+	MaxStringLen  = 1 << 20
+	MaxAttrCount  = 1024
+	MaxEventCount = 4096
+	MaxLinkCount  = 1024
 
-	minEncodedAttrBytes = 6
+	minEncodedAttrBytes  = 6
+	minEncodedEventBytes = 16
+	minEncodedLinkBytes  = 32
 )
 
 type RecordType uint8
@@ -78,6 +82,14 @@ func EncodeSpan(dst []byte, s *Span) ([]byte, error) {
 	if dst, err = appendAttrs(dst, s.Attributes); err != nil {
 		return dst[:origLen], err
 	}
+	if len(s.Events) > 0 || len(s.Links) > 0 {
+		if dst, err = appendSpanEvents(dst, s.Events); err != nil {
+			return dst[:origLen], err
+		}
+		if dst, err = appendSpanLinks(dst, s.Links); err != nil {
+			return dst[:origLen], err
+		}
+	}
 	return dst, nil
 }
 
@@ -130,6 +142,15 @@ func DecodeSpan(data []byte) (Span, error) {
 		return Span{}, err
 	}
 	if s.Attributes, err = d.readAttrs(); err != nil {
+		return Span{}, err
+	}
+	if d.remaining() == 0 {
+		return s, nil
+	}
+	if s.Events, err = d.readSpanEvents(); err != nil {
+		return Span{}, err
+	}
+	if s.Links, err = d.readSpanLinks(); err != nil {
 		return Span{}, err
 	}
 	if d.remaining() != 0 {
@@ -466,4 +487,110 @@ func (d *decoder) readAttrs() ([]Attribute, error) {
 		}
 	}
 	return attrs, nil
+}
+
+func appendSpanEvents(dst []byte, events []SpanEvent) ([]byte, error) {
+	if len(events) > MaxEventCount {
+		return dst, fmt.Errorf("%w: event count %d exceeds max %d", ErrLimitExceeded, len(events), MaxEventCount)
+	}
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(events)))
+	var err error
+	for i := range events {
+		dst = binary.LittleEndian.AppendUint64(dst, uint64(events[i].Timestamp))
+		if dst, err = appendString(dst, events[i].Name); err != nil {
+			return dst, err
+		}
+		if dst, err = appendAttrs(dst, events[i].Attributes); err != nil {
+			return dst, err
+		}
+	}
+	return dst, nil
+}
+
+func appendSpanLinks(dst []byte, links []SpanLink) ([]byte, error) {
+	if len(links) > MaxLinkCount {
+		return dst, fmt.Errorf("%w: link count %d exceeds max %d", ErrLimitExceeded, len(links), MaxLinkCount)
+	}
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(links)))
+	var err error
+	for i := range links {
+		dst = append(dst, links[i].TraceID[:]...)
+		dst = append(dst, links[i].SpanID[:]...)
+		if dst, err = appendString(dst, links[i].TraceState); err != nil {
+			return dst, err
+		}
+		if dst, err = appendAttrs(dst, links[i].Attributes); err != nil {
+			return dst, err
+		}
+	}
+	return dst, nil
+}
+
+func (d *decoder) readSpanEvents() ([]SpanEvent, error) {
+	count, err := d.readUint32()
+	if err != nil {
+		return nil, err
+	}
+	if count > MaxEventCount {
+		return nil, fmt.Errorf("%w: event count %d exceeds max %d", ErrLimitExceeded, count, MaxEventCount)
+	}
+	if count == 0 {
+		return nil, nil
+	}
+	if uint64(count)*minEncodedEventBytes > uint64(d.remaining()) {
+		return nil, ErrTruncated
+	}
+	events := make([]SpanEvent, count)
+	for i := range events {
+		ts, err := d.readUint64()
+		if err != nil {
+			return nil, err
+		}
+		name, err := d.readString()
+		if err != nil {
+			return nil, err
+		}
+		attrs, err := d.readAttrs()
+		if err != nil {
+			return nil, err
+		}
+		events[i] = SpanEvent{Name: name, Timestamp: int64(ts), Attributes: attrs}
+	}
+	return events, nil
+}
+
+func (d *decoder) readSpanLinks() ([]SpanLink, error) {
+	count, err := d.readUint32()
+	if err != nil {
+		return nil, err
+	}
+	if count > MaxLinkCount {
+		return nil, fmt.Errorf("%w: link count %d exceeds max %d", ErrLimitExceeded, count, MaxLinkCount)
+	}
+	if count == 0 {
+		return nil, nil
+	}
+	if uint64(count)*minEncodedLinkBytes > uint64(d.remaining()) {
+		return nil, ErrTruncated
+	}
+	links := make([]SpanLink, count)
+	for i := range links {
+		if err := d.readFixed(links[i].TraceID[:]); err != nil {
+			return nil, err
+		}
+		if err := d.readFixed(links[i].SpanID[:]); err != nil {
+			return nil, err
+		}
+		state, err := d.readString()
+		if err != nil {
+			return nil, err
+		}
+		attrs, err := d.readAttrs()
+		if err != nil {
+			return nil, err
+		}
+		links[i].TraceState = state
+		links[i].Attributes = attrs
+	}
+	return links, nil
 }

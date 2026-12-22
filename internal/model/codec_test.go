@@ -244,3 +244,89 @@ func BenchmarkEncodeSpan(b *testing.B) {
 		}
 	}
 }
+
+func TestSpanEventsAndLinksRoundTrip(t *testing.T) {
+	linkTID, _ := ParseTraceID("f0e1d2c3b4a5968778695a4b3c2d1e0f")
+	linkSID, _ := ParseSpanID("8877665544332211")
+
+	want := sampleSpan()
+	want.Events = []SpanEvent{
+		{
+			Name:      "exception",
+			Timestamp: 1733400000050000000,
+			Attributes: []Attribute{
+				StringAttr("exception.type", "net.OpError"),
+				BoolAttr("exception.escaped", true),
+			},
+		},
+		{
+			Name:      "retry.scheduled",
+			Timestamp: 1733400000075000000,
+		},
+	}
+	want.Links = []SpanLink{
+		{
+			TraceID:    linkTID,
+			SpanID:     linkSID,
+			TraceState: "rojo=00f067aa0ba902b7",
+			Attributes: []Attribute{IntAttr("batch.index", 2)},
+		},
+	}
+
+	encoded, err := EncodeSpan(nil, &want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := DecodeSpan(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("round-trip mismatch:\ngot:  %+v\nwant: %+v", got, want)
+	}
+
+	baseOnly := sampleSpan()
+	baseEncoded, err := EncodeSpan(nil, &baseOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := len(baseEncoded) + 1; i < len(encoded); i++ {
+		if _, err := DecodeSpan(encoded[:i]); !errors.Is(err, ErrTruncated) {
+			t.Fatalf("DecodeSpan(encoded[:%d]) = %v, want %v", i, err, ErrTruncated)
+		}
+	}
+	if _, err := DecodeSpan(append(append([]byte(nil), encoded...), 0x99)); !errors.Is(err, ErrTrailingBytes) {
+		t.Fatalf("expected ErrTrailingBytes, got %v", err)
+	}
+
+	tooMany := sampleSpan()
+	tooMany.Events = make([]SpanEvent, MaxEventCount+1)
+	if _, err := EncodeSpan(nil, &tooMany); !errors.Is(err, ErrLimitExceeded) {
+		t.Fatalf("expected ErrLimitExceeded for events, got %v", err)
+	}
+	tooMany = sampleSpan()
+	tooMany.Links = make([]SpanLink, MaxLinkCount+1)
+	if _, err := EncodeSpan(nil, &tooMany); !errors.Is(err, ErrLimitExceeded) {
+		t.Fatalf("expected ErrLimitExceeded for links, got %v", err)
+	}
+
+	eventsOnly := sampleSpan()
+	eventsOnly.Events = want.Events[:1]
+	evBytes, err := EncodeSpan(nil, &eventsOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotEv, err := DecodeSpan(evBytes); err != nil || !reflect.DeepEqual(gotEv, eventsOnly) {
+		t.Fatalf("events-only mismatch: %v %+v", err, gotEv)
+	}
+
+	linksOnly := sampleSpan()
+	linksOnly.Links = want.Links
+	lkBytes, err := EncodeSpan(nil, &linksOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotLk, err := DecodeSpan(lkBytes); err != nil || !reflect.DeepEqual(gotLk, linksOnly) {
+		t.Fatalf("links-only mismatch: %v %+v", err, gotLk)
+	}
+}

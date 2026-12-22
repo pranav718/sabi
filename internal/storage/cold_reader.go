@@ -443,14 +443,21 @@ func (cr *ColdSegmentReader) ReadSpansByRows(ctx context.Context, rows []uint32)
 
 func (cr *ColdSegmentReader) spanBlocks(ctx context.Context, meta *SegmentMeta, g int, knownTrace bool, scratch *[]byte) (func(string) ([]byte, error), error) {
 	suffix := cr.spanColBlockName(meta, "", g)
-	cols := [...]string{colSpanTraceID, colSpanStartTS, colSpanDuration, colSpanSpanID, colSpanParentID, colSpanService, colSpanName, colSpanStatusMsg, colSpanKindStatus, colSpanAttrs}
+	cols := make([]string, 0, 12)
 	if knownTrace {
-		return cr.columnReader(ctx, meta, scratch, suffix, cols[1:]...)
+		cols = append(cols, colSpanStartTS, colSpanDuration, colSpanSpanID, colSpanParentID, colSpanService, colSpanName, colSpanStatusMsg, colSpanKindStatus, colSpanAttrs)
+	} else if meta.Blocks[colSpanTraceID+suffix].Offset > meta.Blocks[colSpanStartTS+suffix].Offset {
+		cols = append(cols, colSpanStartTS, colSpanDuration, colSpanTraceID, colSpanSpanID, colSpanParentID, colSpanService, colSpanName, colSpanStatusMsg, colSpanKindStatus, colSpanAttrs)
+	} else {
+		cols = append(cols, colSpanTraceID, colSpanStartTS, colSpanDuration, colSpanSpanID, colSpanParentID, colSpanService, colSpanName, colSpanStatusMsg, colSpanKindStatus, colSpanAttrs)
 	}
-	if meta.Blocks[colSpanTraceID+suffix].Offset > meta.Blocks[colSpanStartTS+suffix].Offset {
-		cols[0], cols[1], cols[2] = colSpanStartTS, colSpanDuration, colSpanTraceID
+	if _, ok := meta.Blocks[colSpanEvents+suffix]; ok {
+		cols = append(cols, colSpanEvents)
 	}
-	return cr.columnReader(ctx, meta, scratch, suffix, cols[:]...)
+	if _, ok := meta.Blocks[colSpanLinks+suffix]; ok {
+		cols = append(cols, colSpanLinks)
+	}
+	return cr.columnReader(ctx, meta, scratch, suffix, cols...)
 }
 
 func (cr *ColdSegmentReader) columnReader(ctx context.Context, meta *SegmentMeta, scratch *[]byte, suffix string, cols ...string) (func(string) ([]byte, error), error) {
@@ -639,6 +646,9 @@ func (cr *ColdSegmentReader) readSpanGranuleRows(ctx context.Context, meta *Segm
 		out[k].Status = model.StatusCode(kindStatus[i*2+1])
 	}
 
+	if err := readSpanExtras(meta, cr.spanColBlockName(meta, "", g), read, out, n, rows); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
@@ -739,7 +749,7 @@ func (cr *ColdSegmentReader) readSpanGranuleInto(ctx context.Context, meta *Segm
 		s.StatusMsg = msgs[i]
 		s.Attributes = attrs[i]
 	}
-	return nil
+	return readSpanExtras(meta, cr.spanColBlockName(meta, "", g), read, dst, n, nil)
 }
 
 func readSpanIDsAndStatus(read func(string) ([]byte, error), out []model.Span) error {

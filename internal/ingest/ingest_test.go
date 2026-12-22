@@ -427,3 +427,85 @@ func TestHTTPWrongContentType(t *testing.T) {
 		t.Fatalf("GET status = %d, want 405", getRec.Code)
 	}
 }
+
+func TestNormalizeEventsAndLinksProtobufAndJSON(t *testing.T) {
+	req := sampleTraceRequest()
+	sp := req.ResourceSpans[0].ScopeSpans[0].Spans[0]
+	sp.Events = []*tracev1.Span_Event{
+		{
+			TimeUnixNano: 1733400000010000000,
+			Name:         "cache.miss",
+			Attributes:   []*commonv1.KeyValue{strKV("cache.key", "user:42")},
+		},
+	}
+	sp.Links = []*tracev1.Span_Link{
+		{
+			TraceId:    []byte{0xaa, 0xbb, 0xcc, 0xdd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1},
+			SpanId:     []byte{1, 2, 3, 4, 5, 6, 7, 8},
+			TraceState: "congo=t61rcWkgMzE",
+			Attributes: []*commonv1.KeyValue{intKV("link.weight", 3)},
+		},
+	}
+
+	pbSink := &memSink{}
+	pbSrv := NewHTTPServer(pbSink, 0)
+	pbBytes, err := proto.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pbReq := httptest.NewRequest(http.MethodPost, "/v1/traces", bytes.NewReader(pbBytes))
+	pbReq.Header.Set("Content-Type", contentTypeProtobuf)
+	pbRec := httptest.NewRecorder()
+	pbSrv.Handler().ServeHTTP(pbRec, pbReq)
+	if pbRec.Code != http.StatusOK || len(pbSink.spans) != 1 {
+		t.Fatalf("pb status=%d spans=%d", pbRec.Code, len(pbSink.spans))
+	}
+
+	gotPB := pbSink.spans[0]
+	if len(gotPB.Events) != 1 || gotPB.Events[0].Name != "cache.miss" || gotPB.Events[0].Timestamp != 1733400000010000000 {
+		t.Fatalf("unexpected pb events: %+v", gotPB.Events)
+	}
+	if attr, ok := model.FindAttr(gotPB.Events[0].Attributes, "cache.key"); !ok || attr.StrVal != "user:42" {
+		t.Fatalf("unexpected pb event attr: %+v", gotPB.Events[0].Attributes)
+	}
+	if len(gotPB.Links) != 1 || gotPB.Links[0].TraceState != "congo=t61rcWkgMzE" {
+		t.Fatalf("unexpected pb links: %+v", gotPB.Links)
+	}
+
+	jsonBody := `{
+		"resourceSpans": [{
+			"resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "checkout"}}]},
+			"scopeSpans": [{
+				"spans": [{
+					"traceId": "0102030405060708090a0b0c0d0e0f10",
+					"spanId": "1112131415161718",
+					"name": "POST /orders",
+					"startTimeUnixNano": "100",
+					"endTimeUnixNano": "200",
+					"events": [{"timeUnixNano": "120", "name": "cache.miss"}],
+					"links": [{
+						"traceId": "aabbccdd000000000000000000000001",
+						"spanId": "0102030405060708",
+						"traceState": "congo=t61rcWkgMzE"
+					}]
+				}]
+			}]
+		}]
+	}`
+	jsonSink := &memSink{}
+	jsonSrv := NewHTTPServer(jsonSink, 0)
+	jsonReq := httptest.NewRequest(http.MethodPost, "/v1/traces", bytes.NewBufferString(jsonBody))
+	jsonReq.Header.Set("Content-Type", contentTypeJSON)
+	jsonRec := httptest.NewRecorder()
+	jsonSrv.Handler().ServeHTTP(jsonRec, jsonReq)
+	if jsonRec.Code != http.StatusOK || len(jsonSink.spans) != 1 {
+		t.Fatalf("json status=%d spans=%d body=%s", jsonRec.Code, len(jsonSink.spans), jsonRec.Body.String())
+	}
+	gotJSON := jsonSink.spans[0]
+	if len(gotJSON.Events) != 1 || gotJSON.Events[0].Name != "cache.miss" || gotJSON.Events[0].Timestamp != 120 {
+		t.Fatalf("unexpected json events: %+v", gotJSON.Events)
+	}
+	if len(gotJSON.Links) != 1 || gotJSON.Links[0].TraceID != gotPB.Links[0].TraceID || gotJSON.Links[0].SpanID != gotPB.Links[0].SpanID {
+		t.Fatalf("unexpected json links: %+v", gotJSON.Links)
+	}
+}

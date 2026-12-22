@@ -40,6 +40,8 @@ const (
 	colSpanStatusMsg  = "span.status_msg"
 	colSpanKindStatus = "span.kind_status"
 	colSpanAttrs      = "span.attrs"
+	colSpanEvents     = "span.events"
+	colSpanLinks      = "span.links"
 	colSpanIndex      = "span.index"
 
 	colLogTS       = "log.ts"
@@ -342,6 +344,34 @@ func (sw *segmentStreamWriter) writeSpanGranule(chunk []model.Span) error {
 	}
 	if err := sw.writeBlock(granuleBlockName(colSpanAttrs, g), sw.colBuf); err != nil {
 		return err
+	}
+	hasEvents, hasLinks := false, false
+	for i := range chunk {
+		if len(chunk[i].Events) > 0 {
+			hasEvents = true
+		}
+		if len(chunk[i].Links) > 0 {
+			hasLinks = true
+		}
+		if hasEvents && hasLinks {
+			break
+		}
+	}
+	if hasEvents {
+		if sw.colBuf, err = encodeSpanEventsColumn(sw.colBuf[:0], chunk); err != nil {
+			return err
+		}
+		if err := sw.writeBlock(granuleBlockName(colSpanEvents, g), sw.colBuf); err != nil {
+			return err
+		}
+	}
+	if hasLinks {
+		if sw.colBuf, err = encodeSpanLinksColumn(sw.colBuf[:0], chunk); err != nil {
+			return err
+		}
+		if err := sw.writeBlock(granuleBlockName(colSpanLinks, g), sw.colBuf); err != nil {
+			return err
+		}
 	}
 
 	sw.spanIdx.AddGranule(chunk)

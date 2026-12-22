@@ -204,7 +204,14 @@ func (m *Memtable) recordTimeLocked(ts int64) {
 
 func estimateSpanBytes(s *model.Span) int64 {
 	n := int64(baseSpanBytes + len(s.ServiceName) + len(s.Name) + len(s.StatusMsg))
-	return n + estimateAttrsBytes(s.Attributes)
+	n += estimateAttrsBytes(s.Attributes)
+	for i := range s.Events {
+		n += int64(16+len(s.Events[i].Name)) + estimateAttrsBytes(s.Events[i].Attributes)
+	}
+	for i := range s.Links {
+		n += int64(32+len(s.Links[i].TraceState)) + estimateAttrsBytes(s.Links[i].Attributes)
+	}
+	return n
 }
 
 func estimateLogBytes(l *model.LogRecord) int64 {
