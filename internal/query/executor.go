@@ -204,12 +204,16 @@ func (b *aggBucket) add(s *model.Span, fn AggFunc, field string) {
 	case AggSum, AggAvg:
 		b.value += v
 	case AggMin:
-		if b.numeric == 1 || v < b.value {
+		if b.numeric == 1 {
 			b.value = v
+		} else {
+			b.value = min(b.value, v)
 		}
 	case AggMax:
-		if b.numeric == 1 || v > b.value {
+		if b.numeric == 1 {
 			b.value = v
+		} else {
+			b.value = max(b.value, v)
 		}
 	case AggP50, AggP90, AggP95, AggP99:
 		b.vals = append(b.vals, v)
@@ -365,6 +369,9 @@ func percentileInPlace(vals []float64, p float64) float64 {
 	}
 	if len(vals) == 1 {
 		return vals[0]
+	}
+	if math.IsNaN(p) {
+		return math.NaN()
 	}
 	p = min(max(p, 0), 100)
 	rank := (p / 100.0) * float64(len(vals)-1)

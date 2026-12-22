@@ -7,12 +7,24 @@ import (
 	"time"
 )
 
-const maxParseDepth = 64
+const (
+	maxParseDepth  = 64
+	maxFilterNodes = 256
+)
 
 type parser struct {
 	tokens []Token
 	pos    int
 	depth  int
+	nodes  int
+}
+
+func (p *parser) addNode(pos int) error {
+	p.nodes++
+	if p.nodes > maxFilterNodes {
+		return &SyntaxError{Pos: pos, Msg: "filter expression exceeds node limit"}
+	}
+	return nil
 }
 
 func Parse(input string) (*Query, error) {
@@ -80,6 +92,9 @@ func (p *parser) parseOr() (FilterNode, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := p.addNode(opTok.Pos); err != nil {
+			return nil, err
+		}
 		left = &BinaryExpr{Kind: FilterOr, Left: left, Right: right, Pos: opTok.Pos}
 	}
 	return left, nil
@@ -97,6 +112,9 @@ func (p *parser) parseAnd() (FilterNode, error) {
 			if err != nil {
 				return nil, err
 			}
+			if err := p.addNode(opTok.Pos); err != nil {
+				return nil, err
+			}
 			left = &BinaryExpr{Kind: FilterAnd, Left: left, Right: right, Pos: opTok.Pos}
 			continue
 		}
@@ -104,6 +122,9 @@ func (p *parser) parseAnd() (FilterNode, error) {
 			pos := p.cur().Pos
 			right, err := p.parseNot()
 			if err != nil {
+				return nil, err
+			}
+			if err := p.addNode(pos); err != nil {
 				return nil, err
 			}
 			left = &BinaryExpr{Kind: FilterAnd, Left: left, Right: right, Pos: pos}
@@ -129,6 +150,9 @@ func (p *parser) parseNot() (FilterNode, error) {
 		child, err := p.parseNot()
 		p.depth--
 		if err != nil {
+			return nil, err
+		}
+		if err := p.addNode(tok.Pos); err != nil {
 			return nil, err
 		}
 		return &NotExpr{Child: child, Pos: tok.Pos}, nil
@@ -194,6 +218,9 @@ func (p *parser) parseComparison() (FilterNode, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := p.addNode(fieldTok.Pos); err != nil {
+		return nil, err
+	}
 	return &CompareExpr{
 		Field: fieldTok.Text,
 		Op:    op,
@@ -234,6 +261,9 @@ func (p *parser) parsePipeStage(q *Query) error {
 	}
 
 	if strings.EqualFold(tok.Text, "limit") {
+		if q.Limit > 0 {
+			return &SyntaxError{Pos: tok.Pos, Msg: "multiple limit stages are not supported"}
+		}
 		p.advance()
 		numTok := p.cur()
 		if numTok.Kind != TokenNumber {
@@ -248,6 +278,9 @@ func (p *parser) parsePipeStage(q *Query) error {
 		return nil
 	}
 
+	if q.Limit > 0 {
+		return &SyntaxError{Pos: tok.Pos, Msg: "aggregation stage cannot follow limit"}
+	}
 	if q.Agg != nil {
 		return &SyntaxError{Pos: tok.Pos, Msg: "multiple aggregation stages are not supported"}
 	}
