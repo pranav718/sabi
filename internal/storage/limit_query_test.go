@@ -1,0 +1,144 @@
+package storage
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/pranav718/sabi/internal/index"
+	"github.com/pranav718/sabi/internal/model"
+	"github.com/pranav718/sabi/internal/objstore"
+	"github.com/pranav718/sabi/internal/wal"
+)
+
+func TestColdQuerySpansLimitSkipsExtraGranulesAndSegments(t *testing.T) {
+	root := t.TempDir()
+	rawStore, err := objstore.NewLocalStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &countingStore{inner: rawStore}
+
+	makeBatch := func(segBase int) []model.Span {
+		spans := make([]model.Span, SpanGranuleRows+16)
+		for i := range spans {
+			spans[i] = model.Span{
+				TraceID:     model.TraceID{0: byte(segBase), 14: byte(i >> 8), 15: byte(i)},
+				SpanID:      model.SpanID{0: byte(segBase), 6: byte(i >> 8), 7: byte(i + 1)},
+				ServiceName: "checkout",
+				Name:        "order",
+				StartTime:   int64(1000 + segBase*10000 + i),
+				EndTime:     int64(1050 + segBase*10000 + i),
+				Status:      model.StatusOk,
+			}
+		}
+		return spans
+	}
+
+	dir1, meta1, err := WriteSegmentData(root, 1, makeBatch(1), nil, nil, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir2, meta2, err := WriteSegmentData(root, 2, makeBatch(2), nil, nil, 2, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cr1 := NewColdSegmentReader(store, ManifestSegment{
+		ObjectKey: filepath.Join(filepath.Base(dir1), segmentDataFile),
+		SpanCount: meta1.SpanCount, MinTime: meta1.MinTime, MaxTime: meta1.MaxTime, Tier: TierCold,
+	})
+	cr2 := NewColdSegmentReader(store, ManifestSegment{
+		ObjectKey: filepath.Join(filepath.Base(dir2), segmentDataFile),
+		SpanCount: meta2.SpanCount, MinTime: meta2.MinTime, MaxTime: meta2.MaxTime, Tier: TierCold,
+	})
+
+	ctx := t.Context()
+	if _, err := cr1.SpanIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cr2.SpanIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Single-segment limit=5 must only issue 1 coalesced range read for granule 0.
+	calls := store.rngCalls.Load()
+	expr := index.Eq("service", "checkout")
+	got, matched, err := cr1.QuerySpansLimit(ctx, 0, 0, &expr, 5)
+	if err != nil || len(got) != 5 || matched != int(meta1.SpanCount) {
+		t.Fatalf("cr1 QuerySpansLimit: err=%v len=%d matched=%d", err, len(got), matched)
+	}
+	if delta := store.rngCalls.Load() - calls; delta != 1 {
+		t.Fatalf("expected 1 range read for limit=5 in granule 0, got %d", delta)
+	}
+
+	// Multi-tier Engine limit=5 satisfied by cr1 must perform 0 column reads on cr2.
+	e := &Engine{
+		active:       NewMemtable(),
+		coldSegments: []*ColdSegmentReader{cr1, cr2},
+	}
+	calls = store.rngCalls.Load()
+	got, matched, err = e.QuerySpansLimitContext(ctx, 0, 0, &expr, 5)
+	if err != nil || len(got) != 5 || matched != int(meta1.SpanCount+meta2.SpanCount) {
+		t.Fatalf("engine QuerySpansLimit: err=%v len=%d matched=%d", err, len(got), matched)
+	}
+	if delta := store.rngCalls.Load() - calls; delta != 1 {
+		t.Fatalf("expected 1 total cold range read across 2 segments for limit=5, got %d", delta)
+	}
+
+	// Unfiltered limit=0 returns 0 spans, exact total count, and 0 range reads.
+	calls = store.rngCalls.Load()
+	got, matched, err = e.QuerySpansLimitContext(ctx, 0, 0, nil, 0)
+	if err != nil || len(got) != 0 || matched != int(meta1.SpanCount+meta2.SpanCount) {
+		t.Fatalf("limit=0: err=%v len=%d matched=%d", err, len(got), matched)
+	}
+	if store.rngCalls.Load() != calls {
+		t.Fatalf("expected 0 range reads for unfiltered count-only limit=0, got %d", store.rngCalls.Load()-calls)
+	}
+}
+
+func TestEngineQuerySpansLimitAcrossTiersAndTimeFilter(t *testing.T) {
+	e, err := Open(t.TempDir(), Options{
+		SyncMode:                    wal.SyncOff,
+		FlushInterval:               time.Hour,
+		DisableBackgroundCompaction: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = e.Close() }()
+
+	for i := range 6 {
+		sp := model.Span{
+			TraceID:     model.TraceID{byte(i + 1)},
+			SpanID:      model.SpanID{byte(i + 1)},
+			ServiceName: "api",
+			Name:        "req",
+			StartTime:   int64(100 + i*100),
+			EndTime:     int64(110 + i*100),
+			Status:      model.StatusOk,
+		}
+		if err := e.WriteSpans(t.Context(), []model.Span{sp}); err != nil {
+			t.Fatal(err)
+		}
+		if i == 2 {
+			if err := e.Flush(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	expr := index.Eq("service", "api")
+	got, matched, err := e.QuerySpansLimitContext(t.Context(), 200, 500, &expr, 2)
+	if err != nil || len(got) != 2 || matched != 4 {
+		t.Fatalf("time-filtered limit pushdown: err=%v len=%d matched=%d want matched=4", err, len(got), matched)
+	}
+
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, _, err := e.QuerySpansLimitContext(canceled, 0, 0, nil, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}

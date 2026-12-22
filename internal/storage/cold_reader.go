@@ -338,53 +338,8 @@ func (cr *ColdSegmentReader) FindSpansByTraceID(ctx context.Context, traceID mod
 }
 
 func (cr *ColdSegmentReader) QuerySpans(ctx context.Context, minTime, maxTime int64, expr *index.Expr) ([]model.Span, error) {
-	if cr.manifestSeg.SpanCount == 0 {
-		return nil, nil
-	}
-	if minTime != 0 && cr.manifestSeg.MaxTime < minTime {
-		return nil, nil
-	}
-	if maxTime != 0 && cr.manifestSeg.MinTime > maxTime {
-		return nil, nil
-	}
-
-	needTimeFilter := (minTime != 0 && cr.manifestSeg.MinTime < minTime) || (maxTime != 0 && cr.manifestSeg.MaxTime > maxTime)
-
-	if expr == nil {
-		all, err := cr.ReadSpans(ctx)
-		if err != nil || !needTimeFilter {
-			return all, err
-		}
-		return filterSpansByTime(all, minTime, maxTime), nil
-	}
-
-	idx, err := cr.SpanIndex(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if idx == nil {
-		all, err := cr.ReadSpans(ctx)
-		if err != nil {
-			return nil, err
-		}
-		return filterSpans(all, minTime, maxTime, expr), nil
-	}
-
-	rows, exact := idx.EvalRows(*expr)
-	if len(rows) == 0 {
-		return nil, nil
-	}
-	spans, err := cr.ReadSpansByRows(ctx, rows)
-	if err != nil {
-		return nil, err
-	}
-	if exact && !needTimeFilter {
-		return spans, nil
-	}
-	if exact {
-		return filterSpansByTime(spans, minTime, maxTime), nil
-	}
-	return filterSpans(spans, minTime, maxTime, expr), nil
+	spans, _, err := cr.QuerySpansLimit(ctx, minTime, maxTime, expr, -1)
+	return spans, err
 }
 
 func (cr *ColdSegmentReader) ReadSpansByRows(ctx context.Context, rows []uint32) ([]model.Span, error) {
