@@ -78,10 +78,6 @@ func (cr *ColdSegmentReader) ReleaseForDelete(fn func()) bool {
 	return true
 }
 
-func (cr *ColdSegmentReader) ManifestSegment() ManifestSegment {
-	return cr.manifestSeg
-}
-
 func (cr *ColdSegmentReader) SizeBytes() int64 {
 	return cr.manifestSeg.SizeBytes
 }
@@ -406,18 +402,19 @@ func (cr *ColdSegmentReader) ReadSpansByRows(ctx context.Context, rows []uint32)
 		}
 	}
 
+	sortedRows, remap := normalizeRowLookup(rows)
 	_, granuleRows := cr.spanGranuleInfo(meta)
 	type rowGranuleTask struct {
 		g    int
 		rows []uint32
 	}
 	var tasks []rowGranuleTask
-	for i := 0; i < len(rows); {
-		g := int(rows[i]) / granuleRows
+	for i := 0; i < len(sortedRows); {
+		g := int(sortedRows[i]) / granuleRows
 		base := uint32(g * granuleRows)
 		var localRows []uint32
-		for i < len(rows) && int(rows[i])/granuleRows == g {
-			localRows = append(localRows, rows[i]-base)
+		for i < len(sortedRows) && int(sortedRows[i])/granuleRows == g {
+			localRows = append(localRows, sortedRows[i]-base)
 			i++
 		}
 		tasks = append(tasks, rowGranuleTask{g: g, rows: localRows})
@@ -435,11 +432,11 @@ func (cr *ColdSegmentReader) ReadSpansByRows(ctx context.Context, rows []uint32)
 	}); err != nil {
 		return nil, err
 	}
-	out := make([]model.Span, 0, len(rows))
+	out := make([]model.Span, 0, len(sortedRows))
 	for _, matched := range results {
 		out = append(out, matched...)
 	}
-	return out, nil
+	return reorderSelectedSpans(out, remap), nil
 }
 
 func (cr *ColdSegmentReader) spanBlocks(ctx context.Context, meta *SegmentMeta, g int, knownTrace bool, scratch *[]byte) (func(string) ([]byte, error), error) {

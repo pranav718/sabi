@@ -20,9 +20,6 @@ type Memtable struct {
 	metrics     []model.MetricPoint
 	minLSN      uint64
 	maxLSN      uint64
-	minTime     int64
-	maxTime     int64
-	hasTime     bool
 	approxBytes int64
 }
 
@@ -41,12 +38,6 @@ func (m *Memtable) InsertSpans(lsn uint64, spans []model.Span) {
 
 	m.mu.Lock()
 	m.recordLSNLocked(lsn)
-	for i := range spans {
-		m.recordTimeLocked(spans[i].StartTime)
-		if spans[i].EndTime > spans[i].StartTime {
-			m.recordTimeLocked(spans[i].EndTime)
-		}
-	}
 	m.spans = append(m.spans, spans...)
 	m.approxBytes += added
 	m.mu.Unlock()
@@ -63,13 +54,6 @@ func (m *Memtable) InsertLogs(lsn uint64, logs []model.LogRecord) {
 
 	m.mu.Lock()
 	m.recordLSNLocked(lsn)
-	for i := range logs {
-		ts := logs[i].Timestamp
-		if ts == 0 {
-			ts = logs[i].ObservedTime
-		}
-		m.recordTimeLocked(ts)
-	}
 	m.logs = append(m.logs, logs...)
 	m.approxBytes += added
 	m.mu.Unlock()
@@ -86,9 +70,6 @@ func (m *Memtable) InsertMetrics(lsn uint64, metrics []model.MetricPoint) {
 
 	m.mu.Lock()
 	m.recordLSNLocked(lsn)
-	for i := range metrics {
-		m.recordTimeLocked(metrics[i].Timestamp)
-	}
 	m.metrics = append(m.metrics, metrics...)
 	m.approxBytes += added
 	m.mu.Unlock()
@@ -148,12 +129,6 @@ func (m *Memtable) MaxLSN() uint64 {
 	return m.maxLSN
 }
 
-func (m *Memtable) TimeRange() (int64, int64) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.minTime, m.maxTime
-}
-
 type memtableSnapshot struct {
 	spans   []model.Span
 	logs    []model.LogRecord
@@ -184,21 +159,6 @@ func (m *Memtable) recordLSNLocked(lsn uint64) {
 	}
 	if lsn > m.maxLSN {
 		m.maxLSN = lsn
-	}
-}
-
-func (m *Memtable) recordTimeLocked(ts int64) {
-	if !m.hasTime {
-		m.minTime = ts
-		m.maxTime = ts
-		m.hasTime = true
-		return
-	}
-	if ts < m.minTime {
-		m.minTime = ts
-	}
-	if ts > m.maxTime {
-		m.maxTime = ts
 	}
 }
 

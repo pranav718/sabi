@@ -411,141 +411,34 @@ func writeEncodedChunks[T any](e *Engine, chunks []encodedChunk[T], insert func(
 }
 
 func (e *Engine) WriteSpans(ctx context.Context, spans []model.Span) error {
-	if len(spans) == 0 {
-		return nil
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	p := encoding.GetScratchBuf(len(spans) * 128)
-	buf, err := encodeSpanBatch(*p, spans)
-	if err != nil {
-		*p = buf
-		encoding.PutScratchBuf(p)
-		return err
-	}
-	*p = buf
-	if len(buf) > wal.MaxRecordSize {
-		encoding.PutScratchBuf(p)
-		chunks, err := splitEncodedChunks(spans, encodeSpanBatch)
-		if err != nil {
-			return err
-		}
-		return writeEncodedChunks(e, chunks, (*Memtable).InsertSpans)
-	}
-
-	active, err := e.acquireWriteSlot()
-	if err != nil {
-		encoding.PutScratchBuf(p)
-		return err
-	}
-
-	lsn, err := e.wal.AppendNoSync(buf)
-	encoding.PutScratchBuf(p)
-	if err != nil {
-		e.writeMu.Unlock()
-		if !errors.Is(err, wal.ErrClosed) {
-			e.recordError("wal", err)
-		}
-		return err
-	}
-
-	active.InsertSpans(lsn, spans)
-	needsRotate := active.ApproxBytes() >= e.opts.FlushBytes
-	e.writeMu.Unlock()
-
-	if e.opts.SyncMode == wal.SyncAlways {
-		if e.beforeWaitSync != nil {
-			e.beforeWaitSync()
-		}
-		if err := e.wal.WaitSynced(lsn); err != nil {
-			if !errors.Is(err, wal.ErrClosed) {
-				e.recordError("wal", err)
-			}
-			return err
-		}
-	}
-
-	if needsRotate {
-		e.tryRotate()
-	}
-	return nil
+	return writeItems(e, ctx, spans, 128, encodeSpanBatch, (*Memtable).InsertSpans)
 }
 
 func (e *Engine) WriteLogs(ctx context.Context, logs []model.LogRecord) error {
-	if len(logs) == 0 {
-		return nil
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	p := encoding.GetScratchBuf(len(logs) * 128)
-	buf, err := encodeLogBatch(*p, logs)
-	if err != nil {
-		*p = buf
-		encoding.PutScratchBuf(p)
-		return err
-	}
-	*p = buf
-	if len(buf) > wal.MaxRecordSize {
-		encoding.PutScratchBuf(p)
-		chunks, err := splitEncodedChunks(logs, encodeLogBatch)
-		if err != nil {
-			return err
-		}
-		return writeEncodedChunks(e, chunks, (*Memtable).InsertLogs)
-	}
-
-	active, err := e.acquireWriteSlot()
-	if err != nil {
-		encoding.PutScratchBuf(p)
-		return err
-	}
-
-	lsn, err := e.wal.AppendNoSync(buf)
-	encoding.PutScratchBuf(p)
-	if err != nil {
-		e.writeMu.Unlock()
-		if !errors.Is(err, wal.ErrClosed) {
-			e.recordError("wal", err)
-		}
-		return err
-	}
-
-	active.InsertLogs(lsn, logs)
-	needsRotate := active.ApproxBytes() >= e.opts.FlushBytes
-	e.writeMu.Unlock()
-
-	if e.opts.SyncMode == wal.SyncAlways {
-		if e.beforeWaitSync != nil {
-			e.beforeWaitSync()
-		}
-		if err := e.wal.WaitSynced(lsn); err != nil {
-			if !errors.Is(err, wal.ErrClosed) {
-				e.recordError("wal", err)
-			}
-			return err
-		}
-	}
-
-	if needsRotate {
-		e.tryRotate()
-	}
-	return nil
+	return writeItems(e, ctx, logs, 128, encodeLogBatch, (*Memtable).InsertLogs)
 }
 
 func (e *Engine) WriteMetrics(ctx context.Context, metrics []model.MetricPoint) error {
-	if len(metrics) == 0 {
+	return writeItems(e, ctx, metrics, 96, encodeMetricBatch, (*Memtable).InsertMetrics)
+}
+
+func writeItems[T any](
+	e *Engine,
+	ctx context.Context,
+	items []T,
+	estBytes int,
+	encode func([]byte, []T) ([]byte, error),
+	insert func(*Memtable, uint64, []T),
+) error {
+	if len(items) == 0 {
 		return nil
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 
-	p := encoding.GetScratchBuf(len(metrics) * 96)
-	buf, err := encodeMetricBatch(*p, metrics)
+	p := encoding.GetScratchBuf(len(items) * estBytes)
+	buf, err := encode(*p, items)
 	if err != nil {
 		*p = buf
 		encoding.PutScratchBuf(p)
@@ -554,11 +447,11 @@ func (e *Engine) WriteMetrics(ctx context.Context, metrics []model.MetricPoint) 
 	*p = buf
 	if len(buf) > wal.MaxRecordSize {
 		encoding.PutScratchBuf(p)
-		chunks, err := splitEncodedChunks(metrics, encodeMetricBatch)
+		chunks, err := splitEncodedChunks(items, encode)
 		if err != nil {
 			return err
 		}
-		return writeEncodedChunks(e, chunks, (*Memtable).InsertMetrics)
+		return writeEncodedChunks(e, chunks, insert)
 	}
 
 	active, err := e.acquireWriteSlot()
@@ -577,7 +470,7 @@ func (e *Engine) WriteMetrics(ctx context.Context, metrics []model.MetricPoint) 
 		return err
 	}
 
-	active.InsertMetrics(lsn, metrics)
+	insert(active, lsn, items)
 	needsRotate := active.ApproxBytes() >= e.opts.FlushBytes
 	e.writeMu.Unlock()
 

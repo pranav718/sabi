@@ -104,15 +104,6 @@ func (m *Manifest) clone() *Manifest {
 	return out
 }
 
-func (m *Manifest) findSegment(id uint64) (ManifestSegment, bool) {
-	for _, s := range m.Segments {
-		if s.ID == id {
-			return s, true
-		}
-	}
-	return ManifestSegment{}, false
-}
-
 func manifestSegmentFromReader(sr *SegmentReader, level int) ManifestSegment {
 	meta := sr.Meta()
 	return ManifestSegment{
