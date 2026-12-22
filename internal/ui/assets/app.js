@@ -68,6 +68,8 @@
       p.classList.toggle("active", p.id === "tab-" + name);
     });
     if (name === "topology") loadTopology();
+    if (name === "logs") loadLogs();
+    if (name === "metrics") loadMetrics();
     if (name === "alerts") loadAlerts();
   }
 
@@ -101,17 +103,20 @@
   async function loadServices() {
     try {
       const data = await apiJSON("/api/services");
-      const sel = $("search-service");
-      const cur = sel.value;
-      clear(sel);
-      sel.appendChild(el("option", "", "All services"));
-      sel.firstChild.value = "";
-      (data.services || []).forEach((svc) => {
-        const opt = el("option", "", svc);
-        opt.value = svc;
-        sel.appendChild(opt);
+      ["search-service", "logs-service", "metrics-service"].forEach((id) => {
+        const sel = $(id);
+        if (!sel) return;
+        const cur = sel.value;
+        clear(sel);
+        sel.appendChild(el("option", "", "All services"));
+        sel.firstChild.value = "";
+        (data.services || []).forEach((svc) => {
+          const opt = el("option", "", svc);
+          opt.value = svc;
+          sel.appendChild(opt);
+        });
+        sel.value = cur;
       });
-      sel.value = cur;
     } catch {
     }
   }
@@ -645,6 +650,92 @@
     });
   }
 
+  function fmtAttrs(attrs) {
+    return attrs ? Object.entries(attrs).map(([k, v]) => k + "=" + v).join(" ") : "-";
+  }
+
+  function fmtNum(v) {
+    return typeof v === "number" ? Number(v).toFixed(2).replace(/\.00$/, "") : String(v ?? "-");
+  }
+
+  async function loadLogs(e) {
+    if (e) e.preventDefault();
+    const params = ["limit=" + encodeURIComponent($("logs-limit").value)];
+    const bodyQ = $("logs-query").value.trim();
+    const svc = $("logs-service").value;
+    const sev = $("logs-severity").value;
+    if (bodyQ) params.push("q=" + encodeURIComponent(bodyQ));
+    if (svc) params.push("service=" + encodeURIComponent(svc));
+    if (sev) params.push("severity=" + encodeURIComponent(sev));
+    const url = "/api/logs?" + params.join("&") + timeWindowParams($("logs-window").value);
+
+    $("logs-status").textContent = "Querying logs...";
+    const body = $("logs-body");
+    clear(body);
+    try {
+      const data = await apiJSON(url);
+      const rows = data.logs || [];
+      $("logs-status").textContent = "Matched " + (data.matched || 0) + " logs • showing " + rows.length;
+      rows.forEach((l) => {
+        const tr = el("tr");
+        tr.appendChild(el("td", "mono", fmtNS(l.timestamp_ns && l.timestamp_ns !== "0" ? l.timestamp_ns : l.observed_ns)));
+        const sc = el("td");
+        sc.appendChild(pill(l.severity_text || l.severity, statusKind(l.severity)));
+        tr.appendChild(sc);
+        tr.appendChild(el("td", "mono", l.service));
+        const tc = el("td");
+        if (l.trace_id) {
+          const btn = el("button", "link-btn mono", l.trace_id.slice(0, 12) + "...");
+          btn.type = "button";
+          btn.title = l.trace_id;
+          btn.addEventListener("click", () => openTrace(l.trace_id));
+          tc.appendChild(btn);
+        } else {
+          tc.textContent = "-";
+        }
+        tr.appendChild(tc);
+        tr.appendChild(el("td", "", l.body));
+        tr.appendChild(el("td", "mono", fmtAttrs(l.attributes)));
+        body.appendChild(tr);
+      });
+    } catch (err) {
+      $("logs-status").textContent = "Error: " + err.message;
+    }
+  }
+
+  async function loadMetrics(e) {
+    if (e) e.preventDefault();
+    const params = ["limit=" + encodeURIComponent($("metrics-limit").value)];
+    const nameQ = $("metrics-name").value.trim();
+    const svc = $("metrics-service").value;
+    if (nameQ) params.push("name=" + encodeURIComponent(nameQ));
+    if (svc) params.push("service=" + encodeURIComponent(svc));
+    const url = "/api/metrics?" + params.join("&") + timeWindowParams($("metrics-window").value);
+
+    $("metrics-status").textContent = "Querying metrics...";
+    const body = $("metrics-body");
+    clear(body);
+    try {
+      const data = await apiJSON(url);
+      const rows = data.metrics || [];
+      $("metrics-status").textContent = "Matched " + (data.matched || 0) + " points • showing " + rows.length;
+      rows.forEach((m) => {
+        const tr = el("tr");
+        tr.appendChild(el("td", "mono", fmtNS(m.timestamp_ns)));
+        tr.appendChild(el("td", "mono", m.name));
+        tr.appendChild(el("td", "mono", m.service));
+        const tc = el("td");
+        tc.appendChild(pill(m.type, "pill-muted"));
+        tr.appendChild(tc);
+        tr.appendChild(el("td", "mono", fmtNum(m.value)));
+        tr.appendChild(el("td", "mono", fmtAttrs(m.attributes)));
+        body.appendChild(tr);
+      });
+    } catch (err) {
+      $("metrics-status").textContent = "Error: " + err.message;
+    }
+  }
+
   async function loadAlerts() {
     $("alerts-status").textContent = "Loading alert rules...";
     const body = $("alerts-body");
@@ -661,7 +752,7 @@
         const st = el("td");
         st.appendChild(pill(r.state, statusKind(r.state)));
         tr.appendChild(st);
-        const valText = typeof r.last_value === "number" ? Number(r.last_value).toFixed(2).replace(/\.00$/, "") : String(r.last_value ?? "-");
+        const valText = fmtNum(r.last_value);
         tr.appendChild(el("td", "mono", valText + (r.matching_group ? " (" + r.matching_group + ")" : "")));
         tr.appendChild(el("td", "mono", r.fires || 0));
         tr.appendChild(el("td", "mono", r.last_evaluated ? r.last_evaluated.replace("T", " ").replace("Z", "") : "-"));
@@ -693,6 +784,8 @@
   $("trace-form").addEventListener("submit", loadTrace);
   $("diff-form").addEventListener("submit", runDiff);
   $("topo-refresh").addEventListener("click", loadTopology);
+  $("logs-form").addEventListener("submit", loadLogs);
+  $("metrics-form").addEventListener("submit", loadMetrics);
   $("alerts-refresh").addEventListener("click", loadAlerts);
   $("tail-form").addEventListener("submit", toggleTail);
   $("tail-pause").addEventListener("click", () => {
