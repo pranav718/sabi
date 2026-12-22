@@ -19,6 +19,7 @@
       <button class="tab" data-tab="diff" type="button">Diff</button>
       <button class="tab" data-tab="topology" type="button">Topology</button>
       <button class="tab" data-tab="logs" type="button">Logs</button>
+      <button class="tab" data-tab="metrics" type="button">Metrics</button>
       <button class="tab" data-tab="alerts" type="button">Alerts</button>
       <button class="tab" data-tab="tail" type="button">Live Tail</button>
     </nav>
@@ -189,6 +190,43 @@
             </tr>
           </thead>
           <tbody id="logs-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="tab-metrics" class="panel">
+      <form id="metrics-form" class="toolbar">
+        <input id="metrics-name" type="text" placeholder="Exact metric name e.g. http.requests" autocomplete="off">
+        <select id="metrics-service" aria-label="Metric service">
+          <option value="">All services</option>
+        </select>
+        <select id="metrics-window" aria-label="Metrics window">
+          <option value="0">All time</option>
+          <option value="300">Last 5m</option>
+          <option value="900">Last 15m</option>
+          <option value="3600">Last 1h</option>
+        </select>
+        <select id="metrics-limit" aria-label="Metrics limit">
+          <option value="50">50 rows</option>
+          <option value="100" selected>100 rows</option>
+          <option value="250">250 rows</option>
+        </select>
+        <button class="btn primary" type="submit">Query Metrics</button>
+      </form>
+      <div id="metrics-status" class="status-line"></div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Time</th>
+              <th>Name</th>
+              <th>Service</th>
+              <th>Type</th>
+              <th>Value</th>
+              <th>Attributes</th>
+            </tr>
+          </thead>
+          <tbody id="metrics-body"></tbody>
         </table>
       </div>
     </section>

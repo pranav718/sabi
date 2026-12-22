@@ -32,7 +32,7 @@ func TestUIHandler(t *testing.T) {
 
 	jsRec := httptest.NewRecorder()
 	h.ServeHTTP(jsRec, httptest.NewRequest(http.MethodGet, "/app.js", nil))
-	if jsRec.Code != http.StatusOK || !strings.Contains(jsRec.Body.String(), "/api/traces/") || !strings.Contains(jsRec.Body.String(), "/api/alerts") || !strings.Contains(jsRec.Body.String(), "/api/logs") {
+	if jsRec.Code != http.StatusOK || !strings.Contains(jsRec.Body.String(), "/api/traces/") || !strings.Contains(jsRec.Body.String(), "/api/alerts") || !strings.Contains(jsRec.Body.String(), "/api/logs") || !strings.Contains(jsRec.Body.String(), "/api/metrics") {
 		t.Fatalf("GET /app.js: status=%d ct=%q", jsRec.Code, jsRec.Header().Get("Content-Type"))
 	}
 

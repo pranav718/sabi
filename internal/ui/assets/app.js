@@ -69,6 +69,7 @@
     });
     if (name === "topology") loadTopology();
     if (name === "logs") loadLogs();
+    if (name === "metrics") loadMetrics();
     if (name === "alerts") loadAlerts();
   }
 
@@ -649,6 +650,14 @@
     });
   }
 
+  function fmtAttrs(attrs) {
+    return attrs ? Object.entries(attrs).map(([k, v]) => k + "=" + v).join(" ") : "-";
+  }
+
+  function fmtNum(v) {
+    return typeof v === "number" ? Number(v).toFixed(2).replace(/\.00$/, "") : String(v ?? "-");
+  }
+
   async function loadLogs(e) {
     if (e) e.preventDefault();
     const params = ["limit=" + encodeURIComponent($("logs-limit").value)];
@@ -690,14 +699,44 @@
         }
         tr.appendChild(tc);
         tr.appendChild(el("td", "", l.body));
-        const attrs = l.attributes
-          ? Object.entries(l.attributes).map(([k, v]) => k + "=" + v).join(" ")
-          : "-";
-        tr.appendChild(el("td", "mono", attrs));
+        tr.appendChild(el("td", "mono", fmtAttrs(l.attributes)));
         body.appendChild(tr);
       });
     } catch (err) {
       $("logs-status").textContent = "Error: " + err.message;
+    }
+  }
+
+  async function loadMetrics(e) {
+    if (e) e.preventDefault();
+    const params = ["limit=" + encodeURIComponent($("metrics-limit").value)];
+    const nameQ = $("metrics-name").value.trim();
+    const svc = $("metrics-service").value;
+    if (nameQ) params.push("name=" + encodeURIComponent(nameQ));
+    if (svc) params.push("service=" + encodeURIComponent(svc));
+    const url = "/api/metrics?" + params.join("&") + timeWindowParams($("metrics-window").value);
+
+    $("metrics-status").textContent = "Querying metrics...";
+    const body = $("metrics-body");
+    clear(body);
+    try {
+      const data = await apiJSON(url);
+      const rows = data.metrics || [];
+      $("metrics-status").textContent = "Matched " + (data.matched || 0) + " points • showing " + rows.length;
+      rows.forEach((m) => {
+        const tr = el("tr");
+        tr.appendChild(el("td", "mono", fmtNS(m.timestamp_ns)));
+        tr.appendChild(el("td", "mono", m.name));
+        tr.appendChild(el("td", "mono", m.service));
+        const tc = el("td");
+        tc.appendChild(pill(m.type, "pill-muted"));
+        tr.appendChild(tc);
+        tr.appendChild(el("td", "mono", fmtNum(m.value)));
+        tr.appendChild(el("td", "mono", fmtAttrs(m.attributes)));
+        body.appendChild(tr);
+      });
+    } catch (err) {
+      $("metrics-status").textContent = "Error: " + err.message;
     }
   }
 
@@ -717,7 +756,7 @@
         const st = el("td");
         st.appendChild(pill(r.state, statusKind(r.state)));
         tr.appendChild(st);
-        const valText = typeof r.last_value === "number" ? Number(r.last_value).toFixed(2).replace(/\.00$/, "") : String(r.last_value ?? "-");
+        const valText = fmtNum(r.last_value);
         tr.appendChild(el("td", "mono", valText + (r.matching_group ? " (" + r.matching_group + ")" : "")));
         tr.appendChild(el("td", "mono", r.fires || 0));
         tr.appendChild(el("td", "mono", r.last_evaluated ? r.last_evaluated.replace("T", " ").replace("Z", "") : "-"));
@@ -750,6 +789,7 @@
   $("diff-form").addEventListener("submit", runDiff);
   $("topo-refresh").addEventListener("click", loadTopology);
   $("logs-form").addEventListener("submit", loadLogs);
+  $("metrics-form").addEventListener("submit", loadMetrics);
   $("alerts-refresh").addEventListener("click", loadAlerts);
   $("tail-form").addEventListener("submit", toggleTail);
   $("tail-pause").addEventListener("click", () => {
