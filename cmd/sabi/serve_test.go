@@ -38,6 +38,7 @@ func (l startupLog) Write(p []byte) (int, error) {
 }
 
 func TestServe(t *testing.T) {
+	t.Setenv("SABI_AUTH_TOKEN", "")
 	dir := t.TempDir()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
@@ -560,6 +561,7 @@ func TestBuildStorageOptionsValidation(t *testing.T) {
 }
 
 func TestServeColdTierAndFlags(t *testing.T) {
+	t.Setenv("SABI_AUTH_TOKEN", "")
 	dir := t.TempDir()
 	coldDir := t.TempDir()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -721,6 +723,7 @@ func TestServeColdTierAndFlags(t *testing.T) {
 }
 
 func TestServeWithAlertsConfig(t *testing.T) {
+	t.Setenv("SABI_AUTH_TOKEN", "")
 	dir := t.TempDir()
 	badPath := filepath.Join(dir, "bad-alerts.json")
 	if err := os.WriteFile(badPath, []byte(`{"rules":[{"name":"x","query":"status=error","condition":"invalid","threshold":1}]}`), 0o600); err != nil {
