@@ -132,7 +132,6 @@ func BuildTree(spans []model.Span) *TraceTree {
 		root.Depth = 0
 		root.DisplayStart = root.Span.StartTime
 		root.DisplayEnd = root.Span.StartTime + root.Span.DurationNanos()
-		applyClockSkew(root, tree)
 
 		if !hasTime {
 			tree.StartTime = root.DisplayStart
@@ -146,6 +145,7 @@ func BuildTree(spans []model.Span) *TraceTree {
 				tree.EndTime = root.DisplayEnd
 			}
 		}
+		applyClockSkew(root, tree)
 	}
 
 	if hasTime && tree.EndTime > tree.StartTime {
@@ -177,6 +177,9 @@ func applyClockSkew(parent *SpanNode, tree *TraceTree) {
 
 		child.DisplayStart = ds
 		child.DisplayEnd = de
+		if de > tree.EndTime {
+			tree.EndTime = de
+		}
 		if skewed {
 			child.ClockSkewAdjusted = true
 			tree.SkewCount++

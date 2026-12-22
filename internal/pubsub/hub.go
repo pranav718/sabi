@@ -62,6 +62,12 @@ func (h *Hub) Stats() Stats {
 	}
 }
 
+const (
+	maxTailQueryBytes = 8192
+	maxSubscribers    = 256
+	wsPingInterval    = 30 * time.Second
+)
+
 func (h *Hub) subscribe(filter query.FilterNode, cancel context.CancelFunc) *subscriber {
 	var match func(*model.Span) bool
 	if filter != nil {
@@ -69,7 +75,7 @@ func (h *Hub) subscribe(filter query.FilterNode, cancel context.CancelFunc) *sub
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.closed {
+	if h.closed || len(h.clients) >= maxSubscribers {
 		return nil
 	}
 	s := &subscriber{match: match, ready: make(chan struct{}, 1), rows: make([]model.Span, h.capacity)}
@@ -116,6 +122,22 @@ func (h *Hub) Publish(spans []model.Span) {
 			}
 			if !copied {
 				span.Attributes = slices.Clone(span.Attributes)
+				if len(span.Events) > 0 {
+					events := make([]model.SpanEvent, len(span.Events))
+					for ei, ev := range span.Events {
+						ev.Attributes = slices.Clone(ev.Attributes)
+						events[ei] = ev
+					}
+					span.Events = events
+				}
+				if len(span.Links) > 0 {
+					links := make([]model.SpanLink, len(span.Links))
+					for li, lk := range span.Links {
+						lk.Attributes = slices.Clone(lk.Attributes)
+						links[li] = lk
+					}
+					span.Links = links
+				}
 				copied = true
 			}
 			s.mu.Lock()
@@ -172,7 +194,12 @@ func (h *Hub) Close() {
 }
 
 func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	q, err := query.Parse(r.URL.Query().Get("q"))
+	rawQ := r.URL.Query().Get("q")
+	if len(rawQ) > maxTailQueryBytes {
+		http.Error(w, "tail filter query exceeds maximum length", http.StatusBadRequest)
+		return
+	}
+	q, err := query.Parse(rawQ)
 	if err != nil || q.Agg != nil || q.Limit != 0 {
 		http.Error(w, "tail requires a valid span filter without aggregation or limit", http.StatusBadRequest)
 		return
@@ -181,7 +208,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	s := h.subscribe(q.Filter, cancel)
 	if s == nil {
-		http.Error(w, "tail closed", http.StatusServiceUnavailable)
+		http.Error(w, "tail unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	defer h.unsubscribe(s)
@@ -191,10 +218,20 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.CloseNow()
 	ctx = conn.CloseRead(ctx)
+	pingTicker := time.NewTicker(wsPingInterval)
+	defer pingTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-pingTicker.C:
+			pingCtx, stop := context.WithTimeout(ctx, 5*time.Second)
+			err := conn.Ping(pingCtx)
+			stop()
+			if err != nil {
+				return
+			}
+			continue
 		case <-s.ready:
 		}
 		for ctx.Err() == nil {
