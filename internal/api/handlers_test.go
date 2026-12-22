@@ -512,3 +512,33 @@ func TestTraceSpanEventsAndLinks(t *testing.T) {
 		t.Fatalf("unexpected wire link: %+v", tree.Roots[0].Links[0])
 	}
 }
+
+func TestEmbeddedUIRouting(t *testing.T) {
+	s := fixture(t)
+
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Type"), "text/html") {
+		t.Fatalf("GET /: status=%d ct=%q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+
+	jsRec := httptest.NewRecorder()
+	s.ServeHTTP(jsRec, httptest.NewRequest(http.MethodGet, "/app.js", nil))
+	if jsRec.Code != http.StatusOK || !strings.Contains(jsRec.Body.String(), "/api/search") {
+		t.Fatalf("GET /app.js: status=%d", jsRec.Code)
+	}
+
+	get(t, s, "/api/does-not-exist", 404, nil)
+
+	postRec := httptest.NewRecorder()
+	s.ServeHTTP(postRec, httptest.NewRequest(http.MethodPost, "/api/does-not-exist", nil))
+	if postRec.Code != http.StatusNotFound || postRec.Header().Get("Content-Type") != "application/json" {
+		t.Fatalf("POST /api/does-not-exist: %d %s", postRec.Code, postRec.Body.String())
+	}
+
+	postUI := httptest.NewRecorder()
+	s.ServeHTTP(postUI, httptest.NewRequest(http.MethodPost, "/", nil))
+	if postUI.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /: %d", postUI.Code)
+	}
+}
