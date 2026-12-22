@@ -3,11 +3,11 @@ package api
 import (
 	"context"
 	"net/http"
-	"strings"
 	"sync"
 	"sync/atomic"
 
 	"github.com/pranav718/sabi/internal/alerts"
+	"github.com/pranav718/sabi/internal/auth"
 	"github.com/pranav718/sabi/internal/index"
 	"github.com/pranav718/sabi/internal/ingest"
 	"github.com/pranav718/sabi/internal/model"
@@ -31,26 +31,36 @@ type Server struct {
 var _ ingest.Sink = (*Server)(nil)
 
 func New(engine *storage.Engine, capacity int) *Server {
+	return NewWithAuth(engine, capacity, auth.Bearer{})
+}
+
+func NewWithAuth(engine *storage.Engine, capacity int, bearer auth.Bearer) *Server {
 	s := &Server{engine: engine, tail: pubsub.New(capacity), mux: http.NewServeMux()}
 	s.mux.HandleFunc("GET /healthz", s.healthz)
-	s.mux.HandleFunc("GET /metrics", s.promMetrics)
-	s.mux.HandleFunc("GET /api/stats", s.stats)
-	s.mux.HandleFunc("GET /api/search", s.search)
-	s.mux.HandleFunc("GET /api/traces/{id}", s.getTrace)
-	s.mux.HandleFunc("GET /api/traces/{id}/logs", s.getTraceLogs)
-	s.mux.HandleFunc("GET /api/logs", s.logs)
-	s.mux.HandleFunc("GET /api/metrics", s.metrics)
-	s.mux.HandleFunc("GET /api/diff", s.diff)
-	s.mux.HandleFunc("GET /api/topology", s.topology)
-	s.mux.HandleFunc("GET /api/services", s.services)
-	s.mux.HandleFunc("GET /api/alerts", s.alerts)
-	s.mux.Handle("GET /ws/tail", s.tail)
+
+	private := http.NewServeMux()
+	private.HandleFunc("GET /api/stats", s.stats)
+	private.HandleFunc("GET /api/search", s.search)
+	private.HandleFunc("GET /api/traces/{id}", s.getTrace)
+	private.HandleFunc("GET /api/traces/{id}/logs", s.getTraceLogs)
+	private.HandleFunc("GET /api/logs", s.logs)
+	private.HandleFunc("GET /api/metrics", s.metrics)
+	private.HandleFunc("GET /api/diff", s.diff)
+	private.HandleFunc("GET /api/topology", s.topology)
+	private.HandleFunc("GET /api/services", s.services)
+	private.HandleFunc("GET /api/alerts", s.alerts)
+	private.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		fail(w, http.StatusNotFound, "unknown api endpoint")
+	})
+	protected := bearer.Protect(private)
+	s.mux.Handle("/api", protected)
+	s.mux.Handle("/api/", protected)
+	s.mux.Handle("GET /metrics", bearer.Protect(http.HandlerFunc(s.promMetrics)))
+	s.mux.Handle("GET /ws/tail", bearer.Protect(s.tail))
+
 	uiHandler := ui.Handler()
+	s.mux.Handle("GET /assets/", http.StripPrefix("/assets", uiHandler))
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/") {
-			fail(w, http.StatusNotFound, "unknown api endpoint")
-			return
-		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")
 			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)

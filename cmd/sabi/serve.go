@@ -18,6 +18,7 @@ import (
 
 	"github.com/pranav718/sabi/internal/alerts"
 	"github.com/pranav718/sabi/internal/api"
+	"github.com/pranav718/sabi/internal/auth"
 	"github.com/pranav718/sabi/internal/ingest"
 	"github.com/pranav718/sabi/internal/objstore"
 	"github.com/pranav718/sabi/internal/storage"
@@ -27,6 +28,7 @@ import (
 )
 
 type serveOptions struct {
+	bearer                               auth.Bearer
 	dataDir, apiAddr, grpcAddr, httpAddr string
 	tailCapacity                         int
 	walSync                              string
@@ -60,9 +62,11 @@ func newServeCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
+			opts.bearer = auth.NewBearer(authToken(cmd))
 			return serve(ctx, opts, cmd.ErrOrStderr())
 		},
 	}
+	addAuthTokenFlag(cmd)
 	f := cmd.Flags()
 	f.StringVar(&opts.dataDir, "data-dir", ".sabi", "Storage directory for the WAL and segments")
 	f.StringVar(&opts.apiAddr, "api-addr", "127.0.0.1:8080", "HTTP API and WebSocket listen address")
@@ -439,7 +443,7 @@ func serve(ctx context.Context, opts serveOptions, out io.Writer) (err error) {
 	}
 	defer func() { err = errors.Join(err, engine.Close()) }()
 
-	handler := api.New(engine, opts.tailCapacity)
+	handler := api.NewWithAuth(engine, opts.tailCapacity, opts.bearer)
 	stopAlerts := func() {}
 	if len(alertRules) > 0 {
 		mgr := alerts.NewManager(engine, alertRules)
@@ -456,14 +460,14 @@ func serve(ctx context.Context, opts serveOptions, out io.Writer) (err error) {
 		IdleTimeout:       60 * time.Second,
 	}
 	otlpHTTP := &http.Server{
-		Handler:           ingest.NewHTTPServer(handler, 0).Handler(),
+		Handler:           opts.bearer.Protect(ingest.NewHTTPServer(handler, 0).Handler()),
 		BaseContext:       baseCtx,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
-	grpcServer := ingest.NewGRPCServer(handler)
+	grpcServer := ingest.NewGRPCServer(handler, ingest.WithBearerAuth(opts.bearer))
 	failures := make(chan error, len(listeners))
 	go func() { failures <- apiHTTP.Serve(listeners[0]) }()
 	go func() { failures <- grpcServer.Serve(listeners[1]) }()
