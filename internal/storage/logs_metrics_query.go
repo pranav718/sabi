@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -387,4 +388,204 @@ func (e *Engine) QueryLogsLimitContext(ctx context.Context, q LogQuery) ([]model
 
 	sortTraceLogs(out)
 	return out, matched, ctx.Err()
+}
+
+type MetricQuery struct {
+	MinTime int64
+	MaxTime int64
+	Name    string
+	Service string
+	Limit   int // <0: all matching points; 0: count only; >0: cap returned points
+}
+
+func metricMatches(m *model.MetricPoint, minTime, maxTime int64, wantName, wantSvc string) bool {
+	if minTime != 0 && m.Timestamp < minTime {
+		return false
+	}
+	if maxTime != 0 && m.Timestamp > maxTime {
+		return false
+	}
+	if wantName != "" && m.Name != wantName {
+		return false
+	}
+	if wantSvc != "" && index.NormalizeTerm(m.ServiceName) != wantSvc {
+		return false
+	}
+	return true
+}
+
+func querySegmentMetrics(metricCount uint32, segMinTime, segMaxTime int64, readAll func() ([]model.MetricPoint, error), q MetricQuery, limit int) ([]model.MetricPoint, int, error) {
+	if metricCount == 0 {
+		return nil, 0, nil
+	}
+	if q.MinTime != 0 && segMaxTime < q.MinTime {
+		return nil, 0, nil
+	}
+	if q.MaxTime != 0 && segMinTime > q.MaxTime {
+		return nil, 0, nil
+	}
+
+	wantName := strings.TrimSpace(q.Name)
+	wantSvc := index.NormalizeTerm(q.Service)
+	if limit == 0 && wantName == "" && wantSvc == "" && q.MinTime == 0 && q.MaxTime == 0 {
+		return nil, int(metricCount), nil
+	}
+
+	all, err := readAll()
+	if err != nil {
+		return nil, 0, err
+	}
+	out := all[:0]
+	for i := range all {
+		if metricMatches(&all[i], q.MinTime, q.MaxTime, wantName, wantSvc) {
+			out = append(out, all[i])
+		}
+	}
+	matched := len(out)
+	if limit >= 0 && len(out) > limit {
+		if limit == 0 {
+			out = nil
+		} else {
+			out = out[:limit]
+		}
+	}
+	return out, matched, nil
+}
+
+func sortMetricPoints(metrics []model.MetricPoint) {
+	slices.SortFunc(metrics, func(a, b model.MetricPoint) int {
+		if c := cmp.Compare(a.Timestamp, b.Timestamp); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Name, b.Name); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.ServiceName, b.ServiceName); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Type, b.Type)
+	})
+}
+
+func (e *Engine) QueryMetricsLimitContext(ctx context.Context, q MetricQuery) ([]model.MetricPoint, int, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+
+	segs, coldSegs, flushing, active, err := e.acquireReadView()
+	if err != nil {
+		return nil, 0, err
+	}
+	defer releaseSegments(segs)
+	defer releaseColdSegments(coldSegs)
+
+	wantName := strings.TrimSpace(q.Name)
+	wantSvc := index.NormalizeTerm(q.Service)
+	limit := q.Limit
+	var out []model.MetricPoint
+	matched := 0
+
+	scanMem := func(m *Memtable) {
+		if m == nil {
+			return
+		}
+		m.ScanMetrics(func(pt model.MetricPoint) bool {
+			if ctx.Err() != nil {
+				return false
+			}
+			if metricMatches(&pt, q.MinTime, q.MaxTime, wantName, wantSvc) {
+				matched++
+				if limit < 0 || len(out) < limit {
+					pt.Attributes = slices.Clone(pt.Attributes)
+					out = append(out, pt)
+				}
+			}
+			return true
+		})
+	}
+	scanMem(active)
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	scanMem(flushing)
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+
+	for _, sr := range segs {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+		rem := -1
+		if limit >= 0 {
+			rem = max(0, limit-len(out))
+		}
+		batch, segMatched, err := sr.QueryMetricsLimit(q, rem)
+		if err != nil {
+			return nil, 0, err
+		}
+		out = append(out, batch...)
+		matched += segMatched
+	}
+
+	if limit < 0 {
+		if len(coldSegs) > 0 {
+			coldResults := make([][]model.MetricPoint, len(coldSegs))
+			coldCounts := make([]int, len(coldSegs))
+			if err := parallelDo(ctx, maxColdReadWorkers, len(coldSegs), func(gctx context.Context, k int) error {
+				batch, segMatched, err := coldSegs[k].QueryMetricsLimit(gctx, q, -1)
+				coldResults[k] = batch
+				coldCounts[k] = segMatched
+				return err
+			}); err != nil {
+				return nil, 0, err
+			}
+			for k, batch := range coldResults {
+				out = append(out, batch...)
+				matched += coldCounts[k]
+			}
+		}
+	} else {
+		i := 0
+		for i < len(coldSegs) && len(out) < limit {
+			if err := ctx.Err(); err != nil {
+				return nil, 0, err
+			}
+			rem := limit - len(out)
+			batch, segMatched, err := coldSegs[i].QueryMetricsLimit(ctx, q, rem)
+			if err != nil {
+				return nil, 0, err
+			}
+			out = append(out, batch...)
+			matched += segMatched
+			i++
+		}
+		if i < len(coldSegs) {
+			tail := coldSegs[i:]
+			counts := make([]int, len(tail))
+			if err := parallelDo(ctx, maxColdReadWorkers, len(tail), func(gctx context.Context, k int) error {
+				_, segMatched, err := tail[k].QueryMetricsLimit(gctx, q, 0)
+				counts[k] = segMatched
+				return err
+			}); err != nil {
+				return nil, 0, err
+			}
+			for _, c := range counts {
+				matched += c
+			}
+		}
+	}
+
+	sortMetricPoints(out)
+	return out, matched, ctx.Err()
+}
+
+func (sr *SegmentReader) QueryMetricsLimit(q MetricQuery, limit int) ([]model.MetricPoint, int, error) {
+	return querySegmentMetrics(sr.meta.MetricCount, sr.meta.MinTime, sr.meta.MaxTime, sr.ReadMetrics, q, limit)
+}
+
+func (cr *ColdSegmentReader) QueryMetricsLimit(ctx context.Context, q MetricQuery, limit int) ([]model.MetricPoint, int, error) {
+	return querySegmentMetrics(cr.manifestSeg.MetricCount, cr.manifestSeg.MinTime, cr.manifestSeg.MaxTime, func() ([]model.MetricPoint, error) {
+		return cr.ReadMetrics(ctx)
+	}, q, limit)
 }
