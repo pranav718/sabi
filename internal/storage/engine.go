@@ -240,6 +240,12 @@ func Open(dir string, opts Options) (*Engine, error) {
 		if m.NextSegID > maxSegID+1 {
 			maxSegID = m.NextSegID - 1
 		}
+		if len(m.PendingColdDeletes) > 0 {
+			if err := syncManifestDir(dir); err != nil {
+				closeSegments()
+				return nil, err
+			}
+		}
 		if m.StoreID == "" {
 			id, err := newStoreID()
 			if err != nil {

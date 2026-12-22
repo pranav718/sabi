@@ -438,7 +438,7 @@ func (e *Engine) queuePendingColdDelete(key string) {
 		return
 	}
 	e.mu.Lock()
-	e.pendingColdDeletes = append(e.pendingColdDeletes, key)
+	e.pendingColdDeletes = normalizePendingColdDeletes(append(e.pendingColdDeletes, key))
 	e.mu.Unlock()
 }
 
@@ -478,6 +478,9 @@ func (e *Engine) clearManifestPendingColdDeletes(deleted []string) {
 	if syncErr != nil && !isManifestSyncError(syncErr) {
 		e.retentionErrors.Add(1)
 		e.recordError("retention", syncErr)
+		e.mu.Lock()
+		e.pendingColdDeletes = normalizePendingColdDeletes(append(e.pendingColdDeletes, deleted...))
+		e.mu.Unlock()
 		return
 	}
 	e.manifestDirDirty.Store(syncErr != nil)
@@ -527,7 +530,7 @@ func (e *Engine) deleteColdObjects(keys []string) error {
 	}
 	if len(failed) > 0 {
 		e.mu.Lock()
-		e.pendingColdDeletes = append(e.pendingColdDeletes, failed...)
+		e.pendingColdDeletes = normalizePendingColdDeletes(append(e.pendingColdDeletes, failed...))
 		e.mu.Unlock()
 		return &coldDeleteError{err: firstErr}
 	}

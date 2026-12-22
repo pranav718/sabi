@@ -505,14 +505,23 @@ func TestColdReaderReleaseDoesNotBlockQuery(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		_, statErr := localObj.Stat(t.Context(), objKey)
-		m, ok, loadErr := loadManifest(dir)
-		if errors.Is(statErr, objstore.ErrNotFound) && loadErr == nil && ok && len(m.PendingColdDeletes) == 0 {
+		eng.manifestMu.Lock()
+		pending := append([]string(nil), eng.manifest.PendingColdDeletes...)
+		eng.manifestMu.Unlock()
+		if errors.Is(statErr, objstore.ErrNotFound) && len(pending) == 0 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for async cold delete & manifest cleanup: statErr=%v pending=%v", statErr, m.PendingColdDeletes)
+			t.Fatalf("timed out waiting for async cold delete & manifest cleanup: statErr=%v pending=%v", statErr, pending)
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+	if err := eng.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	m, ok, err := loadManifest(dir)
+	if err != nil || !ok || len(m.PendingColdDeletes) != 0 {
+		t.Fatalf("expected persisted manifest PendingColdDeletes empty after close, got ok=%v err=%v pending=%v", ok, err, m.PendingColdDeletes)
 	}
 }
 
