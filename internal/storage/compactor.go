@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"container/heap"
+	"os"
 	"sort"
 	"time"
 
@@ -339,6 +340,7 @@ func (e *Engine) CompactOnce() (bool, error) {
 	}
 	newSR, err := OpenSegment(newDir)
 	if err != nil {
+		_ = os.RemoveAll(newDir)
 		e.abortCompactionPlan(plan)
 		return false, err
 	}
@@ -377,7 +379,7 @@ func (e *Engine) CompactOnce() (bool, error) {
 		e.abortCompactionPlan(plan)
 		return false, syncErr
 	}
-	e.manifestDirDirty = syncErr != nil
+	e.manifestDirDirty.Store(syncErr != nil)
 
 	e.manifest = candidate
 	e.mu.Lock()

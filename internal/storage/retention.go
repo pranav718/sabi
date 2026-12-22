@@ -66,7 +66,7 @@ func (e *Engine) TierColdSegments(ctx context.Context, now time.Time) (int, erro
 
 	tiered := 0
 	var firstErr error
-	for _, sr := range cands {
+	for i, sr := range cands {
 		if err := ctx.Err(); err != nil {
 			e.releaseCompactingRef(sr)
 			if firstErr == nil {
@@ -102,7 +102,9 @@ func (e *Engine) TierColdSegments(ctx context.Context, now time.Time) (int, erro
 		e.mu.RUnlock()
 		if closed {
 			e.manifestMu.Unlock()
-			e.releaseCompactingRef(sr)
+			for _, rem := range cands[i:] {
+				e.releaseCompactingRef(rem)
+			}
 			return tiered, ErrEngineClosed
 		}
 
@@ -132,7 +134,7 @@ func (e *Engine) TierColdSegments(ctx context.Context, now time.Time) (int, erro
 			}
 			continue
 		}
-		e.manifestDirDirty = syncErr != nil
+		e.manifestDirDirty.Store(syncErr != nil)
 
 		e.manifest = candidate
 		coldReader := NewColdSegmentReader(e.opts.ObjStore, coldEntry)
@@ -184,13 +186,13 @@ func (e *Engine) releaseCompactingRef(sr *SegmentReader) {
 }
 
 func (e *Engine) ensureManifestDurableLocked() error {
-	if !e.manifestDirDirty {
+	if !e.manifestDirDirty.Load() {
 		return nil
 	}
 	if err := syncManifestDir(e.dir); err != nil {
 		return &manifestSyncError{err: err}
 	}
-	e.manifestDirDirty = false
+	e.manifestDirDirty.Store(false)
 	return nil
 }
 
@@ -335,7 +337,7 @@ func (e *Engine) EnforceRetention(now time.Time) (int, error) {
 		e.manifestMu.Unlock()
 		return 0, syncErr
 	}
-	e.manifestDirDirty = syncErr != nil
+	e.manifestDirDirty.Store(syncErr != nil)
 
 	e.manifest = candidate
 	e.mu.Lock()
