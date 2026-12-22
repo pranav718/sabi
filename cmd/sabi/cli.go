@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/pranav718/sabi/internal/alerts"
 	"github.com/pranav718/sabi/internal/wire"
 	"github.com/spf13/cobra"
 )
@@ -51,38 +52,46 @@ func wsEndpoint(baseURL, pathAndQuery string) string {
 	return u + pathAndQuery
 }
 
-func fetchAPIBytes(ctx context.Context, baseURL, pathAndQuery string) ([]byte, error) {
+func fetchAPIBytesAllowStatus(ctx context.Context, baseURL, pathAndQuery string) (int, []byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, normalizeBaseURL(baseURL)+pathAndQuery, nil)
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 	client := &http.Client{Timeout: 30 * time.Second}
 	defer client.CloseIdleConnections()
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes+1))
 	if err != nil {
-		return nil, err
+		return resp.StatusCode, nil, err
 	}
 	if len(body) > maxAPIResponseBytes {
-		return nil, fmt.Errorf("response exceeds %d MiB limit", maxAPIResponseBytes>>20)
+		return resp.StatusCode, nil, fmt.Errorf("response exceeds %d MiB limit", maxAPIResponseBytes>>20)
 	}
-	if resp.StatusCode >= http.StatusBadRequest {
+	return resp.StatusCode, body, nil
+}
+
+func fetchAPIBytes(ctx context.Context, baseURL, pathAndQuery string) ([]byte, error) {
+	status, body, err := fetchAPIBytesAllowStatus(ctx, baseURL, pathAndQuery)
+	if err != nil {
+		return nil, err
+	}
+	if status >= http.StatusBadRequest {
 		var apiErr struct {
 			Error string `json:"error"`
 		}
 		if json.Unmarshal(body, &apiErr) == nil && apiErr.Error != "" {
-			return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, apiErr.Error)
+			return nil, fmt.Errorf("HTTP %d: %s", status, apiErr.Error)
 		}
 		if msg := strings.TrimSpace(string(body)); msg != "" {
-			return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, msg)
+			return nil, fmt.Errorf("HTTP %d: %s", status, msg)
 		}
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("HTTP %d", status)
 	}
 	return body, nil
 }
@@ -446,4 +455,128 @@ func renderASCIIBar(startOff, endOff, total int64, width int) string {
 		cells[i] = '#'
 	}
 	return string(cells)
+}
+
+func newStatusCmd() *cobra.Command {
+	var addr string
+	var jsonOut bool
+	cmd := &cobra.Command{
+		Use:   "status",
+		Short: "Show server health and storage statistics",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runStatus(cmd.Context(), cmd.OutOrStdout(), addr, jsonOut)
+		},
+	}
+	cmd.Flags().StringVar(&addr, "addr", defaultCLIAddr, "Sabi HTTP API base URL")
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "Print raw JSON response")
+	return cmd
+}
+
+func runStatus(ctx context.Context, out io.Writer, addr string, jsonOut bool) error {
+	healthCode, healthRaw, err := fetchAPIBytesAllowStatus(ctx, addr, "/healthz")
+	if err != nil {
+		return err
+	}
+	statsRaw, err := fetchAPIBytes(ctx, addr, "/api/stats")
+	if err != nil {
+		return err
+	}
+	if jsonOut {
+		combined := struct {
+			HealthCode int             `json:"health_http_status"`
+			Health     json.RawMessage `json:"health"`
+			Stats      json.RawMessage `json:"stats"`
+		}{
+			HealthCode: healthCode,
+			Health:     healthRaw,
+			Stats:      statsRaw,
+		}
+		enc, err := json.MarshalIndent(combined, "", "  ")
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(out, "%s\n", enc)
+		return err
+	}
+
+	var health map[string]string
+	_ = json.Unmarshal(healthRaw, &health)
+	var st struct {
+		LocalSegments   int    `json:"local_segments"`
+		ColdSegments    int    `json:"cold_segments"`
+		LocalBytes      int64  `json:"local_bytes"`
+		ColdBytes       int64  `json:"cold_bytes"`
+		Compactions     uint64 `json:"compactions"`
+		TieredSegments  uint64 `json:"tiered_segments"`
+		ExpiredSegments uint64 `json:"expired_segments"`
+		WALSyncs        uint64 `json:"wal_syncs"`
+		TailSubscribers int    `json:"tail_subscribers"`
+		LastError       string `json:"last_error"`
+	}
+	if err := json.Unmarshal(statsRaw, &st); err != nil {
+		return err
+	}
+
+	state := health["status"]
+	if state == "" {
+		state = fmt.Sprintf("http-%d", healthCode)
+	}
+	if _, err := fmt.Fprintf(out, "health=%s local=%d (%dB) cold=%d (%dB) compactions=%d tiered=%d expired=%d wal_syncs=%d tail=%d\n",
+		state, st.LocalSegments, st.LocalBytes, st.ColdSegments, st.ColdBytes,
+		st.Compactions, st.TieredSegments, st.ExpiredSegments, st.WALSyncs, st.TailSubscribers); err != nil {
+		return err
+	}
+	if st.LastError != "" {
+		if _, err := fmt.Fprintf(out, "last_error=%s\n", st.LastError); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func newAlertsCmd() *cobra.Command {
+	var addr string
+	var jsonOut bool
+	cmd := &cobra.Command{
+		Use:   "alerts",
+		Short: "List configured alert rules and their evaluation state",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runAlerts(cmd.Context(), cmd.OutOrStdout(), addr, jsonOut)
+		},
+	}
+	cmd.Flags().StringVar(&addr, "addr", defaultCLIAddr, "Sabi HTTP API base URL")
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "Print raw JSON response")
+	return cmd
+}
+
+func runAlerts(ctx context.Context, out io.Writer, addr string, jsonOut bool) error {
+	raw, err := fetchAPIBytes(ctx, addr, "/api/alerts")
+	if err != nil {
+		return err
+	}
+	if jsonOut {
+		return writeIndentedJSON(out, raw)
+	}
+	var resp struct {
+		Rules []alerts.RuleStatus `json:"rules"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&resp); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(out, "rules=%d\n", len(resp.Rules)); err != nil {
+		return err
+	}
+	if len(resp.Rules) == 0 {
+		return nil
+	}
+	tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "RULE\tSTATE\tVALUE\tGROUP\tFIRES\tQUERY")
+	for _, r := range resp.Rules {
+		fmt.Fprintf(tw, "%s\t%s\t%v\t%s\t%d\t%s\n", r.Name, r.State, r.LastValue, r.MatchingGroup, r.Fires, r.Query)
+	}
+	return tw.Flush()
 }
