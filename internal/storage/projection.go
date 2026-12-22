@@ -101,6 +101,29 @@ func (p *projectedSpans) addBatch(spans []model.Span, err error) error {
 	return nil
 }
 
+func (p *projectedSpans) newSlot() projectedSpans {
+	slot := projectedSpans{kind: p.kind}
+	if p.kind == projectServices {
+		slot.services = make(map[string]struct{})
+	}
+	return slot
+}
+
+func (p *projectedSpans) merge(src *projectedSpans) {
+	switch p.kind {
+	case projectCount:
+		p.count += src.count
+	case projectDurations:
+		p.durations = append(p.durations, src.durations...)
+	case projectServices:
+		for name := range src.services {
+			p.services[name] = struct{}{}
+		}
+	case projectTopology:
+		p.topology = append(p.topology, src.topology...)
+	}
+}
+
 func (e *Engine) projectSpans(ctx context.Context, start, end int64, expr *index.Expr, p *projectedSpans) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -110,33 +133,50 @@ func (e *Engine) projectSpans(ctx context.Context, start, end int64, expr *index
 		return err
 	}
 	defer releaseSegments(local)
+	var activeCold []*ColdSegmentReader
 	for _, cr := range cold {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 		ms := cr.manifestSeg
-		if outsideSpanWindow(ms.SpanCount, ms.MinTime, ms.MaxTime, start, end) {
-			continue
+		if !outsideSpanWindow(ms.SpanCount, ms.MinTime, ms.MaxTime, start, end) {
+			activeCold = append(activeCold, cr)
 		}
-		meta, err := cr.loadMeta(ctx)
+	}
+	runCold := func(gctx context.Context, cr *ColdSegmentReader, dst *projectedSpans, parallelGranules bool) error {
+		meta, err := cr.loadMeta(gctx)
 		if err != nil {
 			return err
 		}
 		var idx *index.SegmentIndex
 		if expr != nil {
-			idx, err = cr.SpanIndex(ctx)
+			idx, err = cr.SpanIndex(gctx)
 			if err != nil {
 				return err
 			}
 		}
-		handled, err := p.segment(ctx, meta, start, end, expr, idx, cr.columnReader)
+		handled, err := dst.segment(gctx, meta, start, end, expr, idx, cr.columnReader, parallelGranules)
 		if err != nil {
 			return err
 		}
 		if !handled {
-			if err := p.addBatch(cr.QuerySpans(ctx, start, end, expr)); err != nil {
-				return err
-			}
+			return dst.addBatch(cr.QuerySpans(gctx, start, end, expr))
+		}
+		return nil
+	}
+	if len(activeCold) == 1 {
+		if err := runCold(ctx, activeCold[0], p, true); err != nil {
+			return err
+		}
+	} else if len(activeCold) > 1 {
+		slots := make([]projectedSpans, len(activeCold))
+		for i := range slots {
+			slots[i] = p.newSlot()
+		}
+		if err := parallelDo(ctx, maxColdReadWorkers, len(activeCold), func(gctx context.Context, i int) error {
+			return runCold(gctx, activeCold[i], &slots[i], true)
+		}); err != nil {
+			return err
+		}
+		for i := range slots {
+			p.merge(&slots[i])
 		}
 	}
 	for _, sr := range local {
@@ -154,7 +194,7 @@ func (e *Engine) projectSpans(ctx context.Context, start, end int64, expr *index
 				return err
 			}
 		}
-		handled, err := p.segment(ctx, meta, start, end, expr, idx, sr.columnReader)
+		handled, err := p.segment(ctx, meta, start, end, expr, idx, sr.columnReader, false)
 		if err != nil {
 			return err
 		}
@@ -205,7 +245,7 @@ func (sr *SegmentReader) columnReader(ctx context.Context, _ *SegmentMeta, scrat
 	}, nil
 }
 
-func (p *projectedSpans) segment(ctx context.Context, meta *SegmentMeta, start, end int64, expr *index.Expr, idx *index.SegmentIndex, open columnReader) (bool, error) {
+func (p *projectedSpans) segment(ctx context.Context, meta *SegmentMeta, start, end int64, expr *index.Expr, idx *index.SegmentIndex, open columnReader, parallel bool) (bool, error) {
 	filterTime := start != 0 && start > meta.MinTime || end != 0 && end < meta.MaxTime
 	countOnly := p.kind == projectCount && !filterTime
 	var rows []uint32
@@ -254,12 +294,15 @@ func (p *projectedSpans) segment(ctx context.Context, meta *SegmentMeta, start, 
 			p.durations = slices.Grow(p.durations, n)
 		}
 	}
-	scratch := encoding.GetScratchBuf(0)
-	defer encoding.PutScratchBuf(scratch)
+	type granuleTask struct {
+		g        int
+		n        int
+		selected []uint32
+		suffix   string
+		cols     []string
+	}
+	var tasks []granuleTask
 	for g, base := 0, 0; base < int(meta.SpanCount); g, base = g+1, base+size {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
 		n := min(size, int(meta.SpanCount)-base)
 		var selected []uint32
 		if expr != nil {
@@ -280,14 +323,50 @@ func (p *projectedSpans) segment(ctx context.Context, meta *SegmentMeta, start, 
 		if meta.SpanGranules != 0 {
 			suffix = granuleBlockName("", g)
 		}
-		cols := p.columns(meta, suffix, filterTime)
-		read, err := open(ctx, meta, scratch, suffix, cols...)
+		tasks = append(tasks, granuleTask{
+			g:        g,
+			n:        n,
+			selected: selected,
+			suffix:   suffix,
+			cols:     p.columns(meta, suffix, filterTime),
+		})
+	}
+	if !parallel || len(tasks) <= 1 {
+		scratch := encoding.GetScratchBuf(0)
+		defer encoding.PutScratchBuf(scratch)
+		for _, t := range tasks {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			read, err := open(ctx, meta, scratch, t.suffix, t.cols...)
+			if err != nil {
+				return false, err
+			}
+			if err := p.granule(read, t.n, t.selected, start, end, meta.MaxTime, filterTime); err != nil {
+				return false, err
+			}
+		}
+		return true, nil
+	}
+
+	slots := make([]projectedSpans, len(tasks))
+	for i := range slots {
+		slots[i] = p.newSlot()
+	}
+	if err := parallelDo(ctx, maxColdReadWorkers, len(tasks), func(gctx context.Context, i int) error {
+		t := tasks[i]
+		scratch := encoding.GetScratchBuf(0)
+		defer encoding.PutScratchBuf(scratch)
+		read, err := open(gctx, meta, scratch, t.suffix, t.cols...)
 		if err != nil {
-			return false, err
+			return err
 		}
-		if err := p.granule(read, n, selected, start, end, meta.MaxTime, filterTime); err != nil {
-			return false, err
-		}
+		return slots[i].granule(read, t.n, t.selected, start, end, meta.MaxTime, filterTime)
+	}); err != nil {
+		return false, err
+	}
+	for i := range slots {
+		p.merge(&slots[i])
 	}
 	return true, nil
 }

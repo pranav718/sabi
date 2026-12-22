@@ -142,3 +142,20 @@ scaling linearly with range requests.
 | `projected/p99` | 8.27 ms | 1 | 3 | 59,151 |
 | `projected/services` | 10.97 ms | 1 | 4 | 7,624 |
 | `projected/topology` | 15.29 ms | 1 | 4 | 452,224 |
+
+### After bounded parallel cold reads (max 16 workers)
+
+Running the same `BenchmarkColdObjectLatency` benchmark after parallelizing
+cold segment, granule and range fetches keeps range counts and bytes
+fetched identical while cutting multi-granule latency by 2.5x to 11.7x:
+
+| Benchmark | Median time/op | Max in-flight | Ranges/op | Bytes/op |
+| --- | ---: | ---: | ---: | ---: |
+| `trace/granules=1` | 5.57 ms | 1 | 2 | 38,449 |
+| `trace/granules=4` | 5.89 ms | 4 | 8 | 163,135 |
+| `trace/granules=16` | 7.02 ms | 16 | 32 | 652,116 |
+| `trace/interleaved` | 7.17 ms | 4 | 8 | 895,918 |
+| `projected/count` | 600.4 ns | 0 | 0 | 0 |
+| `projected/p99` | 2.85 ms | 3 | 3 | 59,151 |
+| `projected/services` | 2.89 ms | 4 | 4 | 7,624 |
+| `projected/topology` | 6.07 ms | 4 | 4 | 452,224 |
