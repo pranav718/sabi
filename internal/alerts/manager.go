@@ -353,12 +353,23 @@ func (m *Manager) Statuses() []RuleStatus {
 	for i, entry := range m.rules {
 		s := entry.status
 		s.Labels = cloneMap(s.Labels)
+		s.LastEvaluated = cloneTimePtr(s.LastEvaluated)
+		s.PendingSince = cloneTimePtr(s.PendingSince)
+		s.FiringSince = cloneTimePtr(s.FiringSince)
 		out[i] = s
 	}
 	slices.SortFunc(out, func(a, b RuleStatus) int {
 		return cmp.Compare(a.Name, b.Name)
 	})
 	return out
+}
+
+func cloneTimePtr(src *time.Time) *time.Time {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	return &cp
 }
 
 type groupEval struct {

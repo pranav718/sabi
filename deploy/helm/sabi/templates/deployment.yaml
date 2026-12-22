@@ -41,27 +41,27 @@ spec:
             - --api-addr=0.0.0.0:8080
             - --otlp-grpc-addr=0.0.0.0:4317
             - --otlp-http-addr=0.0.0.0:4318
-            - {{ printf "--wal-sync=%s" .Values.sabi.walSync | quote }}
+            - {{ printf "--wal-sync=%v" .Values.sabi.walSync | quote }}
             {{- if .Values.sabi.retention }}
-            - {{ printf "--retention=%s" .Values.sabi.retention | quote }}
+            - {{ printf "--retention=%v" .Values.sabi.retention | quote }}
             {{- end }}
             {{- if gt (int64 .Values.sabi.maxDiskBytes) 0 }}
             - --max-disk-bytes={{ int64 .Values.sabi.maxDiskBytes }}
             {{- end }}
             {{- if .Values.sabi.coldTierAfter }}
-            - {{ printf "--cold-tier-after=%s" .Values.sabi.coldTierAfter | quote }}
+            - {{ printf "--cold-tier-after=%v" .Values.sabi.coldTierAfter | quote }}
             {{- end }}
             {{- if .Values.sabi.s3.bucket }}
-            - {{ printf "--s3-bucket=%s" .Values.sabi.s3.bucket | quote }}
+            - {{ printf "--s3-bucket=%v" .Values.sabi.s3.bucket | quote }}
             {{- end }}
             {{- if .Values.sabi.s3.region }}
-            - {{ printf "--s3-region=%s" .Values.sabi.s3.region | quote }}
+            - {{ printf "--s3-region=%v" .Values.sabi.s3.region | quote }}
             {{- end }}
             {{- if .Values.sabi.s3.endpoint }}
-            - {{ printf "--s3-endpoint=%s" .Values.sabi.s3.endpoint | quote }}
+            - {{ printf "--s3-endpoint=%v" .Values.sabi.s3.endpoint | quote }}
             {{- end }}
             {{- if .Values.sabi.s3.prefix }}
-            - {{ printf "--s3-prefix=%s" .Values.sabi.s3.prefix | quote }}
+            - {{ printf "--s3-prefix=%v" .Values.sabi.s3.prefix | quote }}
             {{- end }}
             {{- if .Values.sabi.s3.pathStyle }}
             - --s3-path-style

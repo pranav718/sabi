@@ -474,15 +474,15 @@ func serve(ctx context.Context, opts serveOptions, out io.Writer) (err error) {
 	case err = <-failures:
 	}
 	handler.Close()
-	srvCancel()
-	shutdownErr := shutdown(grpcServer, apiHTTP, otlpHTTP)
+	shutdownErr := shutdown(srvCancel, grpcServer, apiHTTP, otlpHTTP)
 	stopAlerts()
 	return errors.Join(err, shutdownErr)
 }
 
-func shutdown(grpcServer *ingest.GRPCServer, servers ...*http.Server) error {
+func shutdown(cancelRequests context.CancelFunc, grpcServer *ingest.GRPCServer, servers ...*http.Server) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	defer cancelRequests()
 	grpcDone := make(chan struct{})
 	go func() { grpcServer.GracefulStop(); close(grpcDone) }()
 	drained := make(chan error, len(servers))
@@ -490,6 +490,7 @@ func shutdown(grpcServer *ingest.GRPCServer, servers ...*http.Server) error {
 		go func() {
 			err := s.Shutdown(ctx)
 			if err != nil {
+				cancelRequests()
 				err = errors.Join(err, s.Close())
 			}
 			drained <- err
@@ -499,6 +500,7 @@ func shutdown(grpcServer *ingest.GRPCServer, servers ...*http.Server) error {
 	select {
 	case <-grpcDone:
 	case <-ctx.Done():
+		cancelRequests()
 		grpcServer.Stop()
 		<-grpcDone
 		err = ctx.Err()
