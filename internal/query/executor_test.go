@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -262,6 +263,49 @@ func TestPostFilterLimitsAndTotals(t *testing.T) {
 			if len(got.Groups) != 1 || got.Groups[0].Count != counts[got.Groups[0].Group] {
 				t.Fatal(got.Groups)
 			}
+		}
+	}
+}
+
+type projectionStore struct {
+	queryTestStore
+	err error
+}
+
+func (s projectionStore) CountSpans(_, _ int64, _ *index.Expr) (int, error) {
+	return len(s.queryTestStore), s.err
+}
+
+func (s projectionStore) SpanDurations(_, _ int64, _ *index.Expr) ([]float64, error) {
+	vals := make([]float64, len(s.queryTestStore))
+	for i := range vals {
+		vals[i] = float64(s.queryTestStore[i].DurationNanos())
+	}
+	return vals, s.err
+}
+
+func TestProjectionRouting(t *testing.T) {
+	spans := queryTestStore{{EndTime: 20}, {EndTime: 50}, {StartTime: 2, EndTime: 1}}
+	fail := errors.New("projection failed")
+	for _, rows := range []queryTestStore{nil, spans} {
+		for _, q := range []string{"| count()", "| p50(duration)", "| p90(duration)", "| p95(duration)", "| p99(Duration) | limit 1"} {
+			want, err := NewExecutor(rows).Execute(q, ExecOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := NewExecutor(projectionStore{rows, nil}).Execute(q, ExecOptions{})
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("%s got %+v, %v want %+v", q, got, err, want)
+			}
+			if _, err := NewExecutor(projectionStore{rows, fail}).Execute(q, ExecOptions{}); !errors.Is(err, fail) {
+				t.Fatalf("%s: got %v, want projection error", q, err)
+			}
+		}
+	}
+	exec := NewExecutor(projectionStore{spans, fail})
+	for _, q := range []string{"| count() by service", "| p99(duration) by name", "| p99(attr.duration)", "| avg(duration)", "duration>20ms | count()", "duration>20ms | p99(duration)"} {
+		if _, err := exec.Execute(q, ExecOptions{}); err != nil {
+			t.Fatalf("%s: %v", q, err)
 		}
 	}
 }
