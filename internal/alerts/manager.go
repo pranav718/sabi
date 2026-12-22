@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"slices"
 	"sync"
 	"time"
@@ -56,11 +57,19 @@ type WebhookPayload struct {
 	Timestamp time.Time         `json:"timestamp"`
 }
 
+type groupState struct {
+	state        State
+	pendingSince *time.Time
+	firingSince  *time.Time
+	lastValue    float64
+}
+
 type ruleEntry struct {
-	evalMu   sync.Mutex
-	rule     Rule
-	planErr  error
-	status   RuleStatus
+	evalMu  sync.Mutex
+	rule    Rule
+	planErr error
+	status  RuleStatus
+	groups  map[string]*groupState
 }
 
 type Manager struct {
@@ -73,6 +82,9 @@ type Manager struct {
 func NewManager(engine *storage.Engine, rules []Rule) *Manager {
 	entries := make([]*ruleEntry, len(rules))
 	for i, r := range rules {
+		if r.Window <= 0 {
+			r.Window = Duration(DefaultWindow)
+		}
 		var planErr error
 		if r.plan == nil {
 			if parsed, err := query.Parse(r.Query); err != nil {
@@ -84,6 +96,7 @@ func NewManager(engine *storage.Engine, rules []Rule) *Manager {
 		entries[i] = &ruleEntry{
 			rule:    r,
 			planErr: planErr,
+			groups:  make(map[string]*groupState),
 			status: RuleStatus{
 				Name:      r.Name,
 				Query:     r.Query,
@@ -175,14 +188,14 @@ func (m *Manager) evalEntry(ctx context.Context, entry *ruleEntry, now time.Time
 		return
 	}
 
-	var matched bool
-	var val float64
-	var group string
+	var evals []groupEval
+	var summaryVal float64
+	var summaryGroup string
 	if err == nil {
-		matched, val, group = evaluateResult(r, res)
+		evals, summaryVal, summaryGroup = evaluateResult(r, res)
 	}
 
-	var hookPayload *WebhookPayload
+	var hookPayloads []*WebhookPayload
 
 	m.mu.Lock()
 	ts := now
@@ -194,54 +207,108 @@ func (m *Manager) evalEntry(ctx context.Context, entry *ruleEntry, now time.Time
 	}
 
 	entry.status.LastError = ""
-	entry.status.LastValue = wire.Number(val)
-	entry.status.MatchingGroup = group
+	seenGroups := make(map[string]struct{}, len(evals))
+	for _, ev := range evals {
+		seenGroups[ev.group] = struct{}{}
+		gs := entry.groups[ev.group]
+		if ev.matched {
+			if gs == nil {
+				gs = &groupState{state: StateOK}
+				entry.groups[ev.group] = gs
+			}
+			gs.lastValue = ev.value
+			switch gs.state {
+			case StateOK:
+				if r.For == 0 {
+					gs.state = StateFiring
+					gs.pendingSince = nil
+					gs.firingSince = &ts
+					entry.status.Fires++
+					if r.WebhookURL != "" {
+						hookPayloads = append(hookPayloads, buildPayload(r, "firing", ev.value, ev.group, ts))
+					}
+				} else {
+					gs.state = StatePending
+					gs.pendingSince = &ts
+				}
+			case StatePending:
+				if gs.pendingSince != nil && now.Sub(*gs.pendingSince) >= r.For.Duration() {
+					gs.state = StateFiring
+					gs.firingSince = &ts
+					entry.status.Fires++
+					if r.WebhookURL != "" {
+						hookPayloads = append(hookPayloads, buildPayload(r, "firing", ev.value, ev.group, ts))
+					}
+				}
+			}
+		} else if gs != nil {
+			if gs.state == StateFiring && r.WebhookURL != "" {
+				hookPayloads = append(hookPayloads, buildPayload(r, "resolved", ev.value, ev.group, ts))
+			}
+			delete(entry.groups, ev.group)
+		}
+	}
 
-	switch {
-	case matched:
-		switch entry.status.State {
-		case StateOK:
-			if r.For == 0 {
-				entry.status.State = StateFiring
-				entry.status.PendingSince = nil
-				entry.status.FiringSince = &ts
-				entry.status.Fires++
-				if r.WebhookURL != "" {
-					hookPayload = buildPayload(r, "firing", val, group, ts)
-				}
-			} else {
-				entry.status.State = StatePending
-				entry.status.PendingSince = &ts
-			}
-		case StatePending:
-			if entry.status.PendingSince != nil && now.Sub(*entry.status.PendingSince) >= r.For.Duration() {
-				entry.status.State = StateFiring
-				entry.status.FiringSince = &ts
-				entry.status.Fires++
-				if r.WebhookURL != "" {
-					hookPayload = buildPayload(r, "firing", val, group, ts)
-				}
-			}
+	// Resolve and clear any previously tracked groups absent from this window.
+	var staleGroups []string
+	for grp := range entry.groups {
+		if _, ok := seenGroups[grp]; !ok {
+			staleGroups = append(staleGroups, grp)
 		}
-	default:
-		if entry.status.State == StateFiring && r.WebhookURL != "" {
-			hookPayload = buildPayload(r, "resolved", val, group, ts)
+	}
+	slices.Sort(staleGroups)
+	for _, grp := range staleGroups {
+		gs := entry.groups[grp]
+		if gs.state == StateFiring && r.WebhookURL != "" {
+			hookPayloads = append(hookPayloads, buildPayload(r, "resolved", 0, grp, ts))
 		}
+		delete(entry.groups, grp)
+	}
+
+	// Derive aggregate rule status from highest-severity active group.
+	var activeNames []string
+	for grp := range entry.groups {
+		activeNames = append(activeNames, grp)
+	}
+	slices.Sort(activeNames)
+	var chosen *groupState
+	var chosenName string
+	for _, grp := range activeNames {
+		gs := entry.groups[grp]
+		if chosen == nil || (gs.state == StateFiring && chosen.state != StateFiring) {
+			chosen = gs
+			chosenName = grp
+		}
+	}
+	if chosen != nil {
+		entry.status.State = chosen.state
+		entry.status.MatchingGroup = chosenName
+		entry.status.LastValue = wire.Number(chosen.lastValue)
+		entry.status.PendingSince = chosen.pendingSince
+		entry.status.FiringSince = chosen.firingSince
+	} else {
 		entry.status.State = StateOK
+		entry.status.MatchingGroup = summaryGroup
+		entry.status.LastValue = wire.Number(summaryVal)
 		entry.status.PendingSince = nil
 		entry.status.FiringSince = nil
 	}
 	webhookURL := r.WebhookURL
 	m.mu.Unlock()
 
-	if hookPayload != nil {
-		hookErr := m.sendWebhook(ctx, webhookURL, hookPayload)
-		if hookErr != nil && ctx.Err() != nil && errors.Is(hookErr, ctx.Err()) {
-			return
+	if len(hookPayloads) > 0 {
+		var lastHookErr error
+		for _, payload := range hookPayloads {
+			if hookErr := m.sendWebhook(ctx, webhookURL, payload); hookErr != nil {
+				if ctx.Err() != nil && errors.Is(hookErr, ctx.Err()) {
+					return
+				}
+				lastHookErr = hookErr
+			}
 		}
 		m.mu.Lock()
-		if hookErr != nil {
-			entry.status.LastWebhookError = hookErr.Error()
+		if lastHookErr != nil {
+			entry.status.LastWebhookError = lastHookErr.Error()
 		} else {
 			entry.status.LastWebhookError = ""
 		}
@@ -256,12 +323,12 @@ func (m *Manager) sendWebhook(ctx context.Context, webhookURL string, payload *W
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, webhookURL, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return sanitizeWebhookErr(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := m.client.Do(req)
 	if err != nil {
-		return err
+		return sanitizeWebhookErr(err)
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -269,6 +336,14 @@ func (m *Manager) sendWebhook(ctx context.Context, webhookURL string, payload *W
 		return fmt.Errorf("webhook returned HTTP %d", resp.StatusCode)
 	}
 	return nil
+}
+
+func sanitizeWebhookErr(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return fmt.Errorf("webhook %s failed: %w", ue.Op, ue.Err)
+	}
+	return err
 }
 
 func (m *Manager) Statuses() []RuleStatus {
@@ -286,29 +361,41 @@ func (m *Manager) Statuses() []RuleStatus {
 	return out
 }
 
-func evaluateResult(r Rule, res *query.Result) (bool, float64, string) {
+type groupEval struct {
+	group   string
+	value   float64
+	matched bool
+}
+
+func evaluateResult(r Rule, res *query.Result) ([]groupEval, float64, string) {
 	if len(res.Groups) > 0 {
+		evals := make([]groupEval, len(res.Groups))
 		bestVal := res.Groups[0].Value
 		bestGroup := res.Groups[0].Group
-		for _, g := range res.Groups {
-			if Compare(g.Value, r.Condition, r.Threshold) {
-				return true, g.Value, g.Group
+		for i, g := range res.Groups {
+			evals[i] = groupEval{
+				group:   g.Group,
+				value:   g.Value,
+				matched: Compare(g.Value, r.Condition, r.Threshold),
 			}
 			if math.IsNaN(bestVal) || (!math.IsNaN(g.Value) && g.Value > bestVal) {
 				bestVal = g.Value
 				bestGroup = g.Group
 			}
 		}
-		return false, bestVal, bestGroup
+		slices.SortFunc(evals, func(a, b groupEval) int {
+			return cmp.Compare(a.group, b.group)
+		})
+		return evals, bestVal, bestGroup
 	}
 	if r.plan != nil && r.plan.Query != nil && r.plan.Query.Agg != nil {
 		agg := r.plan.Query.Agg
 		if agg.Func != query.AggCount || index.NormalizeTerm(agg.GroupBy) != "" {
-			return false, 0, ""
+			return nil, 0, ""
 		}
 	}
 	val := float64(res.Matched)
-	return Compare(val, r.Condition, r.Threshold), val, ""
+	return []groupEval{{group: "", value: val, matched: Compare(val, r.Condition, r.Threshold)}}, val, ""
 }
 
 func buildPayload(r Rule, status string, val float64, group string, ts time.Time) *WebhookPayload {
