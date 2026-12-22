@@ -321,6 +321,9 @@ func (e *Engine) EnforceRetention(now time.Time) (int, error) {
 			continue
 		}
 		if _, ok := dropCold[ms.ID]; ok {
+			if ms.ObjectKey != "" {
+				candidate.PendingColdDeletes = append(candidate.PendingColdDeletes, ms.ObjectKey)
+			}
 			continue
 		}
 		keptMeta = append(keptMeta, ms)
@@ -390,7 +393,7 @@ func (e *Engine) EnforceRetention(now time.Time) (int, error) {
 			continue
 		}
 		if syncErr == nil {
-			if cr.ReleaseForDelete(func() { _ = e.deleteColdObjects([]string{key}) }) {
+			if cr.ReleaseForDelete(func() { e.enqueueAsyncColdDelete(key) }) {
 				coldKeys = append(coldKeys, key)
 			}
 		} else if cr.ReleaseForDelete(func() { e.queuePendingColdDelete(key) }) {
@@ -405,13 +408,93 @@ func (e *Engine) EnforceRetention(now time.Time) (int, error) {
 	return removedCount, e.deleteColdObjects(coldKeys)
 }
 
+func (e *Engine) enqueueAsyncColdDelete(key string) {
+	if key == "" || e.opts.ObjStore == nil {
+		return
+	}
+	select {
+	case <-e.stopCh:
+		e.queuePendingColdDelete(key)
+	case e.coldDeleteCh <- key:
+	default:
+		e.queuePendingColdDelete(key)
+	}
+}
+
+func (e *Engine) coldDeleteLoop() {
+	defer e.wg.Done()
+	for {
+		select {
+		case <-e.stopCh:
+			return
+		case key := <-e.coldDeleteCh:
+			_ = e.deleteColdObjects([]string{key})
+		}
+	}
+}
+
 func (e *Engine) queuePendingColdDelete(key string) {
 	if key == "" {
 		return
 	}
 	e.mu.Lock()
-	e.pendingColdDeletes = append(e.pendingColdDeletes, key)
+	e.pendingColdDeletes = normalizePendingColdDeletes(append(e.pendingColdDeletes, key))
 	e.mu.Unlock()
+}
+
+func (e *Engine) clearManifestPendingColdDeletes(deleted []string) {
+	if len(deleted) == 0 {
+		return
+	}
+	drop := make(map[string]struct{}, len(deleted))
+	for _, k := range deleted {
+		drop[k] = struct{}{}
+	}
+
+	e.manifestMu.Lock()
+	defer e.manifestMu.Unlock()
+	e.mu.RLock()
+	closed := e.closed
+	e.mu.RUnlock()
+	if closed || len(e.manifest.PendingColdDeletes) == 0 {
+		return
+	}
+
+	candidate := e.manifest.clone()
+	kept := candidate.PendingColdDeletes[:0]
+	removed := false
+	for _, k := range candidate.PendingColdDeletes {
+		if _, ok := drop[k]; ok {
+			removed = true
+			continue
+		}
+		kept = append(kept, k)
+	}
+	if !removed {
+		return
+	}
+	candidate.PendingColdDeletes = kept
+	syncErr := saveManifest(e.dir, candidate)
+	if syncErr != nil && !isManifestSyncError(syncErr) {
+		e.retentionErrors.Add(1)
+		e.recordError("retention", syncErr)
+		e.mu.Lock()
+		e.pendingColdDeletes = normalizePendingColdDeletes(append(e.pendingColdDeletes, deleted...))
+		e.mu.Unlock()
+		return
+	}
+	e.manifestDirDirty.Store(syncErr != nil)
+	e.manifest = candidate
+	if syncErr != nil {
+		e.retentionErrors.Add(1)
+		e.recordError("manifest_sync", syncErr)
+	} else {
+		e.mu.Lock()
+		if isManifestSyncError(e.flushErr) {
+			e.flushErr = nil
+		}
+		e.mu.Unlock()
+	}
 }
 
 func (e *Engine) deleteColdObjects(keys []string) error {
@@ -422,6 +505,7 @@ func (e *Engine) deleteColdObjects(keys []string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	var succeeded []string
 	var failed []string
 	var firstErr error
 	for _, key := range keys {
@@ -437,11 +521,16 @@ func (e *Engine) deleteColdObjects(keys []string) error {
 			if firstErr == nil {
 				firstErr = err
 			}
+			continue
 		}
+		succeeded = append(succeeded, key)
+	}
+	if len(succeeded) > 0 {
+		e.clearManifestPendingColdDeletes(succeeded)
 	}
 	if len(failed) > 0 {
 		e.mu.Lock()
-		e.pendingColdDeletes = append(e.pendingColdDeletes, failed...)
+		e.pendingColdDeletes = normalizePendingColdDeletes(append(e.pendingColdDeletes, failed...))
 		e.mu.Unlock()
 		return &coldDeleteError{err: firstErr}
 	}

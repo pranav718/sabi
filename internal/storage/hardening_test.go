@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -378,5 +379,234 @@ func TestWriteBlockRejectsOversizedBlock(t *testing.T) {
 	oversized := make([]byte, encoding.DefaultMaxDecompressSize+1)
 	if err := sw.writeBlock("test.oversized", oversized); !errors.Is(err, encoding.ErrLimitExceeded) {
 		t.Fatalf("writeBlock oversized err = %v, want ErrLimitExceeded", err)
+	}
+}
+
+type hookColdStore struct {
+	objstore.Store
+	onRange  func()
+	onDelete func(ctx context.Context, key string) error
+}
+
+func (h *hookColdStore) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	if h.onRange != nil {
+		h.onRange()
+	}
+	return h.Store.GetRange(ctx, key, offset, length)
+}
+
+func (h *hookColdStore) Delete(ctx context.Context, key string) error {
+	if h.onDelete != nil {
+		return h.onDelete(ctx, key)
+	}
+	return h.Store.Delete(ctx, key)
+}
+
+func TestColdReaderReleaseDoesNotBlockQuery(t *testing.T) {
+	dir := t.TempDir()
+	localObj, err := objstore.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	inRange := make(chan struct{})
+	releaseRange := make(chan struct{})
+	delStarted := make(chan struct{})
+	releaseDel := make(chan struct{})
+	var rangeOnce atomic.Bool
+	var delOnce atomic.Bool
+
+	store := &hookColdStore{
+		Store: localObj,
+		onRange: func() {
+			if rangeOnce.CompareAndSwap(false, true) {
+				close(inRange)
+				<-releaseRange
+			}
+		},
+		onDelete: func(ctx context.Context, key string) error {
+			if delOnce.CompareAndSwap(false, true) {
+				close(delStarted)
+				select {
+				case <-releaseDel:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			return localObj.Delete(ctx, key)
+		},
+	}
+
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	eng, err := Open(dir, Options{
+		SyncMode:                    wal.SyncAlways,
+		FlushBytes:                  1 << 20,
+		FlushInterval:               time.Hour,
+		ColdTierAfter:               time.Hour,
+		RetentionDuration:           24 * time.Hour,
+		ObjStore:                    store,
+		DisableBackgroundCompaction: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		select {
+		case <-releaseDel:
+		default:
+			close(releaseDel)
+		}
+		_ = eng.Close()
+	}()
+
+	if err := eng.WriteSpans(t.Context(), []model.Span{makeTimedSpan(1, now.Add(-12*time.Hour), "svc")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if tiered, err := eng.TierColdSegments(t.Context(), now); err != nil || tiered != 1 {
+		t.Fatalf("TierColdSegments: tiered=%d err=%v", tiered, err)
+	}
+	objs, err := localObj.List(t.Context(), "stores/")
+	if err != nil || len(objs) != 1 {
+		t.Fatalf("List: len=%d err=%v", len(objs), err)
+	}
+	objKey := objs[0].Key
+
+	queryDone := make(chan error, 1)
+	go func() {
+		spans, qErr := eng.QuerySpansContext(t.Context(), 0, 0, nil)
+		if qErr == nil && len(spans) != 1 {
+			qErr = errors.New("unexpected span count")
+		}
+		queryDone <- qErr
+	}()
+
+	<-inRange
+	if removed, err := eng.EnforceRetention(now.Add(48 * time.Hour)); err != nil || removed != 1 {
+		close(releaseRange)
+		t.Fatalf("EnforceRetention: removed=%d err=%v", removed, err)
+	}
+
+	// Verify query finishes promptly even while ObjStore.Delete is blocked.
+	close(releaseRange)
+	select {
+	case err := <-queryDone:
+		if err != nil {
+			t.Fatalf("QuerySpansContext failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("QuerySpansContext blocked waiting for cold object deletion")
+	}
+
+	<-delStarted
+	close(releaseDel)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		_, statErr := localObj.Stat(t.Context(), objKey)
+		eng.manifestMu.Lock()
+		pending := append([]string(nil), eng.manifest.PendingColdDeletes...)
+		eng.manifestMu.Unlock()
+		if errors.Is(statErr, objstore.ErrNotFound) && len(pending) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for async cold delete & manifest cleanup: statErr=%v pending=%v", statErr, pending)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := eng.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	m, ok, err := loadManifest(dir)
+	if err != nil || !ok || len(m.PendingColdDeletes) != 0 {
+		t.Fatalf("expected persisted manifest PendingColdDeletes empty after close, got ok=%v err=%v pending=%v", ok, err, m.PendingColdDeletes)
+	}
+}
+
+func TestPendingColdDeletesPersistAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	coldRoot := t.TempDir()
+	localObj, err := objstore.NewLocalStore(coldRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	failDel := &hookColdStore{
+		Store: localObj,
+		onDelete: func(context.Context, string) error {
+			return errors.New("transient s3 delete error")
+		},
+	}
+
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	eng1, err := Open(dir, Options{
+		SyncMode:                    wal.SyncAlways,
+		FlushBytes:                  1 << 20,
+		FlushInterval:               time.Hour,
+		ColdTierAfter:               time.Hour,
+		RetentionDuration:           24 * time.Hour,
+		ObjStore:                    failDel,
+		DisableBackgroundCompaction: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := eng1.WriteSpans(t.Context(), []model.Span{makeTimedSpan(1, now.Add(-12*time.Hour), "svc")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng1.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if tiered, err := eng1.TierColdSegments(t.Context(), now); err != nil || tiered != 1 {
+		t.Fatalf("TierColdSegments: tiered=%d err=%v", tiered, err)
+	}
+	objs, err := localObj.List(t.Context(), "stores/")
+	if err != nil || len(objs) != 1 {
+		t.Fatalf("List: len=%d err=%v", len(objs), err)
+	}
+	objKey := objs[0].Key
+
+	removed, err := eng1.EnforceRetention(now.Add(48 * time.Hour))
+	if removed != 1 || err == nil {
+		t.Fatalf("expected removed=1 with delete error, got removed=%d err=%v", removed, err)
+	}
+	if err := eng1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Confirm pending delete was persisted in MANIFEST and object still exists before restart.
+	m, ok, err := loadManifest(dir)
+	if err != nil || !ok || len(m.PendingColdDeletes) != 1 || m.PendingColdDeletes[0] != objKey {
+		t.Fatalf("unexpected persisted PendingColdDeletes: ok=%v err=%v pending=%v", ok, err, m.PendingColdDeletes)
+	}
+	if _, err := localObj.Stat(t.Context(), objKey); err != nil {
+		t.Fatalf("expected cold object to still exist after failed delete: %v", err)
+	}
+
+	// Reopen with working object store and verify EnforceRetention cleans up the orphan and manifest.
+	eng2, err := Open(dir, Options{
+		SyncMode:                    wal.SyncAlways,
+		FlushBytes:                  1 << 20,
+		FlushInterval:               time.Hour,
+		ObjStore:                    localObj,
+		DisableBackgroundCompaction: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng2.Close()
+
+	if _, err := eng2.EnforceRetention(now.Add(48 * time.Hour)); err != nil {
+		t.Fatalf("post-restart EnforceRetention: %v", err)
+	}
+	if _, err := localObj.Stat(t.Context(), objKey); !errors.Is(err, objstore.ErrNotFound) {
+		t.Fatalf("expected orphaned cold object deleted after restart, got %v", err)
+	}
+	m2, ok, err := loadManifest(dir)
+	if err != nil || !ok || len(m2.PendingColdDeletes) != 0 {
+		t.Fatalf("expected PendingColdDeletes cleared from manifest, got ok=%v err=%v pending=%v", ok, err, m2.PendingColdDeletes)
 	}
 }
