@@ -322,6 +322,32 @@ func (e *Engine) QueryLogsLimitContext(ctx context.Context, q LogQuery) ([]model
 		return nil, 0, err
 	}
 
+	out, matched, err = collectTieredLimit(ctx, segs, coldSegs, limit, out, matched,
+		func(sr *SegmentReader, rem int) ([]model.LogRecord, int, error) {
+			return sr.QueryLogsLimit(q, expr, rem)
+		},
+		func(gctx context.Context, cr *ColdSegmentReader, rem int) ([]model.LogRecord, int, error) {
+			return cr.QueryLogsLimit(gctx, q, expr, rem)
+		},
+	)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	sortTraceLogs(out)
+	return out, matched, ctx.Err()
+}
+
+func collectTieredLimit[T any](
+	ctx context.Context,
+	segs []*SegmentReader,
+	coldSegs []*ColdSegmentReader,
+	limit int,
+	out []T,
+	matched int,
+	queryLocal func(*SegmentReader, int) ([]T, int, error),
+	queryCold func(context.Context, *ColdSegmentReader, int) ([]T, int, error),
+) ([]T, int, error) {
 	for _, sr := range segs {
 		if err := ctx.Err(); err != nil {
 			return nil, 0, err
@@ -330,7 +356,7 @@ func (e *Engine) QueryLogsLimitContext(ctx context.Context, q LogQuery) ([]model
 		if limit >= 0 {
 			rem = max(0, limit-len(out))
 		}
-		batch, segMatched, err := sr.QueryLogsLimit(q, expr, rem)
+		batch, segMatched, err := queryLocal(sr, rem)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -340,10 +366,10 @@ func (e *Engine) QueryLogsLimitContext(ctx context.Context, q LogQuery) ([]model
 
 	if limit < 0 {
 		if len(coldSegs) > 0 {
-			coldResults := make([][]model.LogRecord, len(coldSegs))
+			coldResults := make([][]T, len(coldSegs))
 			coldCounts := make([]int, len(coldSegs))
 			if err := parallelDo(ctx, maxColdReadWorkers, len(coldSegs), func(gctx context.Context, k int) error {
-				batch, segMatched, err := coldSegs[k].QueryLogsLimit(gctx, q, expr, -1)
+				batch, segMatched, err := queryCold(gctx, coldSegs[k], -1)
 				coldResults[k] = batch
 				coldCounts[k] = segMatched
 				return err
@@ -355,39 +381,38 @@ func (e *Engine) QueryLogsLimitContext(ctx context.Context, q LogQuery) ([]model
 				matched += coldCounts[k]
 			}
 		}
-	} else {
-		i := 0
-		for i < len(coldSegs) && len(out) < limit {
-			if err := ctx.Err(); err != nil {
-				return nil, 0, err
-			}
-			rem := limit - len(out)
-			batch, segMatched, err := coldSegs[i].QueryLogsLimit(ctx, q, expr, rem)
-			if err != nil {
-				return nil, 0, err
-			}
-			out = append(out, batch...)
-			matched += segMatched
-			i++
-		}
-		if i < len(coldSegs) {
-			tail := coldSegs[i:]
-			counts := make([]int, len(tail))
-			if err := parallelDo(ctx, maxColdReadWorkers, len(tail), func(gctx context.Context, k int) error {
-				_, segMatched, err := tail[k].QueryLogsLimit(gctx, q, expr, 0)
-				counts[k] = segMatched
-				return err
-			}); err != nil {
-				return nil, 0, err
-			}
-			for _, c := range counts {
-				matched += c
-			}
-		}
+		return out, matched, nil
 	}
 
-	sortTraceLogs(out)
-	return out, matched, ctx.Err()
+	i := 0
+	for i < len(coldSegs) && len(out) < limit {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+		rem := limit - len(out)
+		batch, segMatched, err := queryCold(ctx, coldSegs[i], rem)
+		if err != nil {
+			return nil, 0, err
+		}
+		out = append(out, batch...)
+		matched += segMatched
+		i++
+	}
+	if i < len(coldSegs) {
+		tail := coldSegs[i:]
+		counts := make([]int, len(tail))
+		if err := parallelDo(ctx, maxColdReadWorkers, len(tail), func(gctx context.Context, k int) error {
+			_, segMatched, err := queryCold(gctx, tail[k], 0)
+			counts[k] = segMatched
+			return err
+		}); err != nil {
+			return nil, 0, err
+		}
+		for _, c := range counts {
+			matched += c
+		}
+	}
+	return out, matched, nil
 }
 
 type MetricQuery struct {
@@ -512,68 +537,16 @@ func (e *Engine) QueryMetricsLimitContext(ctx context.Context, q MetricQuery) ([
 		return nil, 0, err
 	}
 
-	for _, sr := range segs {
-		if err := ctx.Err(); err != nil {
-			return nil, 0, err
-		}
-		rem := -1
-		if limit >= 0 {
-			rem = max(0, limit-len(out))
-		}
-		batch, segMatched, err := sr.QueryMetricsLimit(q, rem)
-		if err != nil {
-			return nil, 0, err
-		}
-		out = append(out, batch...)
-		matched += segMatched
-	}
-
-	if limit < 0 {
-		if len(coldSegs) > 0 {
-			coldResults := make([][]model.MetricPoint, len(coldSegs))
-			coldCounts := make([]int, len(coldSegs))
-			if err := parallelDo(ctx, maxColdReadWorkers, len(coldSegs), func(gctx context.Context, k int) error {
-				batch, segMatched, err := coldSegs[k].QueryMetricsLimit(gctx, q, -1)
-				coldResults[k] = batch
-				coldCounts[k] = segMatched
-				return err
-			}); err != nil {
-				return nil, 0, err
-			}
-			for k, batch := range coldResults {
-				out = append(out, batch...)
-				matched += coldCounts[k]
-			}
-		}
-	} else {
-		i := 0
-		for i < len(coldSegs) && len(out) < limit {
-			if err := ctx.Err(); err != nil {
-				return nil, 0, err
-			}
-			rem := limit - len(out)
-			batch, segMatched, err := coldSegs[i].QueryMetricsLimit(ctx, q, rem)
-			if err != nil {
-				return nil, 0, err
-			}
-			out = append(out, batch...)
-			matched += segMatched
-			i++
-		}
-		if i < len(coldSegs) {
-			tail := coldSegs[i:]
-			counts := make([]int, len(tail))
-			if err := parallelDo(ctx, maxColdReadWorkers, len(tail), func(gctx context.Context, k int) error {
-				_, segMatched, err := tail[k].QueryMetricsLimit(gctx, q, 0)
-				counts[k] = segMatched
-				return err
-			}); err != nil {
-				return nil, 0, err
-			}
-			for _, c := range counts {
-				matched += c
-			}
-		}
+	out, matched, err = collectTieredLimit(ctx, segs, coldSegs, limit, out, matched,
+		func(sr *SegmentReader, rem int) ([]model.MetricPoint, int, error) {
+			return sr.QueryMetricsLimit(q, rem)
+		},
+		func(gctx context.Context, cr *ColdSegmentReader, rem int) ([]model.MetricPoint, int, error) {
+			return cr.QueryMetricsLimit(gctx, q, rem)
+		},
+	)
+	if err != nil {
+		return nil, 0, err
 	}
 
 	sortMetricPoints(out)
