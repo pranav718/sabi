@@ -26,6 +26,13 @@
   </header>
 
   <main class="workspace">
+    <form id="auth-form" hidden>
+      <div class="toolbar">
+        <label>Bearer token <input id="auth-token" type="password" autocomplete="off" required></label>
+        <button class="btn primary" type="submit">Connect</button>
+        <span>Kept in this tab until reload. Use sabi tail for authenticated live spans.</span>
+      </div>
+    </form>
     <section id="tab-search" class="panel active">
       <form id="search-form" class="toolbar">
         <input id="search-query" type="text" placeholder="SabiQL e.g. status = error | count() by service" autocomplete="off">

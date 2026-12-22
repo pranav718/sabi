@@ -86,8 +86,24 @@
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   });
 
+  let authToken = "";
+  $("auth-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    authToken = $("auth-token").value;
+    $("auth-token").value = "";
+    $("auth-form").hidden = true;
+    refreshStatus();
+    loadServices();
+    runSearch();
+  });
+
   async function apiJSON(url) {
-    const res = await fetch(url);
+    const headers = authToken ? { Authorization: "Bearer " + authToken } : {};
+    const res = await fetch(url, { headers });
+    if (res.status === 401) {
+      $("auth-form").hidden = false;
+      throw new Error("A valid bearer token is required");
+    }
     const body = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(body.error || ("HTTP " + res.status));
     return body;
@@ -104,7 +120,7 @@
         "local:" + st.local_segments + " (" + fmtBytes(st.local_bytes) + ") cold:" +
         st.cold_segments + " (" + fmtBytes(st.cold_bytes) + ")";
     } catch {
-      $("health-pill").textContent = "unreachable";
+      $("health-pill").textContent = $("auth-form").hidden ? "unreachable" : "auth required";
       $("health-pill").className = "pill pill-err";
     }
   }
@@ -644,7 +660,9 @@
     ws.onerror = () => {
       if (state.tailSocket !== ws) return;
       tailFailed = true;
-      $("tail-status").textContent = "WebSocket error";
+      $("tail-status").textContent = authToken || !$("auth-form").hidden
+        ? "Use sabi tail with SABI_AUTH_TOKEN for authenticated live spans"
+        : "WebSocket error";
     };
     ws.onmessage = (evt) => {
       if (state.tailSocket !== ws || state.tailPaused) return;
