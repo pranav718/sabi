@@ -71,7 +71,8 @@ Pass `--alerts-config <path.json>` to `sabi serve` (see [deploy/alerts.example.j
 ## HTTP & WebSocket API
 
 - `GET /healthz` — returns `200 {"status":"ok"}` or `503 {"status":"degraded","error":...}`
-- `GET /api/stats` — segment counts, byte totals, compaction/tiering/WAL counters, tail subscribers
+- `GET /metrics` — Prometheus exposition format (`sabi_up`, ingest totals, storage segment/byte/compaction/tiering/WAL counters, tail hub, alert rule states, and Go runtime stats)
+- `GET /api/stats` — segment counts, byte totals, ingest/compaction/tiering/WAL counters, tail subscribers
 - `GET /api/search?q=...&start=...&end=...&limit=...` — SabiQL search & aggregations
 - `GET /api/traces/{id}` — reconstructed trace tree (`?logs=1` or `?include_logs=1` attaches correlated logs)
 - `GET /api/traces/{id}/logs` — trace-correlated logs across memtable, local, and cold tiers
@@ -86,7 +87,7 @@ Pass `--alerts-config <path.json>` to `sabi serve` (see [deploy/alerts.example.j
 ## Deployment
 
 - **Docker / Compose**: Build with [Dockerfile](Dockerfile) (`distroless/nonroot`, ports `8080`, `4317`, `4318`) or run `docker compose -f deploy/docker-compose.yml up`.
-- **Kubernetes Helm**: Chart under [deploy/helm/sabi](deploy/helm/sabi/Chart.yaml) with single-writer `Recreate` deployment, persistent volume claim, `/healthz` probes, S3 secret wiring (`SABI_S3_ACCESS_KEY` / `SABI_S3_SECRET_KEY`), and optional alerts ConfigMap.
+- **Kubernetes Helm**: Chart under [deploy/helm/sabi](deploy/helm/sabi/Chart.yaml) with single-writer `Recreate` deployment, persistent volume claim, `/healthz` probes, Prometheus `/metrics` scrape annotations and optional `ServiceMonitor`, S3 secret wiring (`SABI_S3_ACCESS_KEY` / `SABI_S3_SECRET_KEY`), and optional alerts ConfigMap.
 
 ## Verification & benchmarks
 

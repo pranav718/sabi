@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/pranav718/sabi/internal/alerts"
 	"github.com/pranav718/sabi/internal/index"
@@ -16,17 +17,23 @@ import (
 )
 
 type Server struct {
-	ingest.Sink
-	engine    *storage.Engine
-	tail      *pubsub.Hub
-	mux       *http.ServeMux
-	alertsMu  sync.RWMutex
-	alertsFn  func() []alerts.RuleStatus
+	engine          *storage.Engine
+	tail            *pubsub.Hub
+	mux             *http.ServeMux
+	alertsMu        sync.RWMutex
+	alertsFn        func() []alerts.RuleStatus
+	ingestedSpans   atomic.Uint64
+	ingestedLogs    atomic.Uint64
+	ingestedMetrics atomic.Uint64
+	ingestErrors    atomic.Uint64
 }
 
+var _ ingest.Sink = (*Server)(nil)
+
 func New(engine *storage.Engine, capacity int) *Server {
-	s := &Server{Sink: engine, engine: engine, tail: pubsub.New(capacity), mux: http.NewServeMux()}
+	s := &Server{engine: engine, tail: pubsub.New(capacity), mux: http.NewServeMux()}
 	s.mux.HandleFunc("GET /healthz", s.healthz)
+	s.mux.HandleFunc("GET /metrics", s.promMetrics)
 	s.mux.HandleFunc("GET /api/stats", s.stats)
 	s.mux.HandleFunc("GET /api/search", s.search)
 	s.mux.HandleFunc("GET /api/traces/{id}", s.getTrace)
@@ -67,12 +74,29 @@ func (s *Server) SetAlertStatuses(fn func() []alerts.RuleStatus) {
 
 func (s *Server) Close() { s.tail.Close() }
 
+func (s *Server) recordIngest(n int, err error, counter *atomic.Uint64) error {
+	if err != nil {
+		s.ingestErrors.Add(1)
+		return err
+	}
+	counter.Add(uint64(n))
+	return nil
+}
+
 func (s *Server) WriteSpans(ctx context.Context, spans []model.Span) error {
-	if err := s.engine.WriteSpans(ctx, spans); err != nil {
+	if err := s.recordIngest(len(spans), s.engine.WriteSpans(ctx, spans), &s.ingestedSpans); err != nil {
 		return err
 	}
 	s.tail.Publish(spans)
 	return nil
+}
+
+func (s *Server) WriteLogs(ctx context.Context, logs []model.LogRecord) error {
+	return s.recordIngest(len(logs), s.engine.WriteLogs(ctx, logs), &s.ingestedLogs)
+}
+
+func (s *Server) WriteMetrics(ctx context.Context, metrics []model.MetricPoint) error {
+	return s.recordIngest(len(metrics), s.engine.WriteMetrics(ctx, metrics), &s.ingestedMetrics)
 }
 
 type requestStore struct {

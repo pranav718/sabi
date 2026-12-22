@@ -44,6 +44,14 @@ alerts:
   enabled: false
   rules: []
 
+metrics:
+  scrapeAnnotations: true
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 10s
+    labels: {}
+
 resources:
   requests:
     cpu: 100m

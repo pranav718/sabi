@@ -341,6 +341,10 @@ type statsResponse struct {
 	Degraded         bool   `json:"degraded"`
 	TailSubscribers  int    `json:"tail_subscribers"`
 	TailDropped      uint64 `json:"tail_dropped"`
+	IngestedSpans    uint64 `json:"ingested_spans"`
+	IngestedLogs     uint64 `json:"ingested_logs"`
+	IngestedMetrics  uint64 `json:"ingested_metrics"`
+	IngestErrors     uint64 `json:"ingest_errors"`
 }
 
 func (s *Server) healthz(w http.ResponseWriter, r *http.Request) {
@@ -373,6 +377,10 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 		Degraded:         es.Degraded,
 		TailSubscribers:  ts.Subscribers,
 		TailDropped:      ts.Dropped,
+		IngestedSpans:    s.ingestedSpans.Load(),
+		IngestedLogs:     s.ingestedLogs.Load(),
+		IngestedMetrics:  s.ingestedMetrics.Load(),
+		IngestErrors:     s.ingestErrors.Load(),
 	})
 }
 

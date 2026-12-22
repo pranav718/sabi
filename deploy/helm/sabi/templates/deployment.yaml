@@ -15,14 +15,21 @@ spec:
     metadata:
       labels:
         {{- include "sabi.selectorLabels" . | nindent 8 }}
-      {{- if or .Values.podAnnotations .Values.alerts.enabled }}
+      {{- $annotations := dict }}
+      {{- if .Values.alerts.enabled }}
+      {{- $_ := set $annotations "checksum/alerts" (include (print $.Template.BasePath "/configmap-alerts.yaml") . | sha256sum) }}
+      {{- end }}
+      {{- if .Values.metrics.scrapeAnnotations }}
+      {{- $_ := set $annotations "prometheus.io/scrape" "true" }}
+      {{- $_ := set $annotations "prometheus.io/path" "/metrics" }}
+      {{- $_ := set $annotations "prometheus.io/port" "8080" }}
+      {{- end }}
+      {{- if .Values.podAnnotations }}
+      {{- $annotations = mergeOverwrite $annotations (deepCopy .Values.podAnnotations) }}
+      {{- end }}
+      {{- if $annotations }}
       annotations:
-        {{- if .Values.alerts.enabled }}
-        checksum/alerts: {{ include (print $.Template.BasePath "/configmap-alerts.yaml") . | sha256sum }}
-        {{- end }}
-        {{- with .Values.podAnnotations }}
-        {{- toYaml . | nindent 8 }}
-        {{- end }}
+        {{- toYaml $annotations | nindent 8 }}
       {{- end }}
     spec:
       serviceAccountName: {{ include "sabi.serviceAccountName" . }}
