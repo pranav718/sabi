@@ -33,6 +33,7 @@ var _ ingest.Sink = (*Server)(nil)
 func New(engine *storage.Engine, capacity int) *Server {
 	s := &Server{engine: engine, tail: pubsub.New(capacity), mux: http.NewServeMux()}
 	s.mux.HandleFunc("GET /healthz", s.healthz)
+	s.mux.HandleFunc("GET /metrics", s.promMetrics)
 	s.mux.HandleFunc("GET /api/stats", s.stats)
 	s.mux.HandleFunc("GET /api/search", s.search)
 	s.mux.HandleFunc("GET /api/traces/{id}", s.getTrace)
