@@ -116,3 +116,29 @@ The current time order was fastest to compact and read the least data for
 the error search. These results cover one synthetic workload and two
 individual traces. They don't measure network latency or the cost of a
 single-pass replacement for the current sort.
+
+## Simulated object-store latency baseline
+
+Run all cold trace lookups and projected queries through a local object
+store wrapper with a fixed 2 ms per-RPC round-trip delay:
+
+```sh
+go test ./internal/storage -run '^$' -bench '^BenchmarkColdObjectLatency$' -benchmem -benchtime=200ms -count=3
+```
+
+### Results on an Apple M2 with Go 1.27.4
+
+Three runs returned identical range counts, byte counts and in-flight
+concurrency. Every cold read executes sequentially (`max-inflight` = 1),
+scaling linearly with range requests.
+
+| Benchmark | Median time/op | Max in-flight | Ranges/op | Bytes/op |
+| --- | ---: | ---: | ---: | ---: |
+| `trace/granules=1` | 5.07 ms | 1 | 2 | 38,449 |
+| `trace/granules=4` | 20.23 ms | 1 | 8 | 163,135 |
+| `trace/granules=16` | 82.15 ms | 1 | 32 | 652,116 |
+| `trace/interleaved` | 25.06 ms | 1 | 8 | 895,918 |
+| `projected/count` | 568.3 ns | 0 | 0 | 0 |
+| `projected/p99` | 8.27 ms | 1 | 3 | 59,151 |
+| `projected/services` | 10.97 ms | 1 | 4 | 7,624 |
+| `projected/topology` | 15.29 ms | 1 | 4 | 452,224 |

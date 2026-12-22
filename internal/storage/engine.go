@@ -112,10 +112,12 @@ type Engine struct {
 	tierErrors       atomic.Uint64
 	retentionErrors  atomic.Uint64
 
-	flushCh chan struct{}
-	stopCh  chan struct{}
-	errCh   chan engineError
-	wg      sync.WaitGroup
+	flushCh    chan struct{}
+	stopCh     chan struct{}
+	stopCtx    context.Context
+	stopCancel context.CancelFunc
+	errCh      chan engineError
+	wg         sync.WaitGroup
 
 	beforeFlush    func()
 	beforeWaitSync func()
@@ -274,6 +276,7 @@ func Open(dir string, opts Options) (*Engine, error) {
 		}
 	}
 
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 	active := NewMemtable()
 	e := &Engine{
 		dir:          dir,
@@ -290,6 +293,8 @@ func Open(dir string, opts Options) (*Engine, error) {
 		nextSegID:    maxSegID + 1,
 		flushCh:      make(chan struct{}, 1),
 		stopCh:       make(chan struct{}),
+		stopCtx:      stopCtx,
+		stopCancel:   stopCancel,
 	}
 	e.flushCond = sync.NewCond(&e.mu)
 	if opts.OnError != nil {
@@ -306,6 +311,7 @@ func Open(dir string, opts Options) (*Engine, error) {
 		},
 	})
 	if err != nil {
+		stopCancel()
 		closeSegments()
 		return nil, err
 	}
@@ -316,6 +322,7 @@ func Open(dir string, opts Options) (*Engine, error) {
 		return applyWALBatch(active, lsn, payload)
 	})
 	if err != nil {
+		stopCancel()
 		_ = w.Close()
 		closeSegments()
 		return nil, err
@@ -989,6 +996,7 @@ func (e *Engine) Close() error {
 	e.mu.Unlock()
 	e.writeMu.Unlock()
 
+	e.stopCancel()
 	close(e.stopCh)
 	e.wg.Wait()
 	if e.errCh != nil {
@@ -1115,11 +1123,11 @@ func (e *Engine) maintenanceLoop() {
 				e.recordError("compact", err)
 			}
 			now := e.opts.Now()
-			if _, err := e.TierColdSegments(context.Background(), now); err != nil && !errors.Is(err, ErrEngineClosed) && !isManifestSyncError(err) {
+			if _, err := e.TierColdSegments(e.stopCtx, now); err != nil && !errors.Is(err, ErrEngineClosed) && !errors.Is(err, context.Canceled) && !isManifestSyncError(err) {
 				e.tierErrors.Add(1)
 				e.recordError("tier", err)
 			}
-			if _, err := e.EnforceRetention(now); err != nil && !errors.Is(err, ErrEngineClosed) && !isManifestSyncError(err) && !isColdDeleteError(err) {
+			if _, err := e.EnforceRetention(now); err != nil && !errors.Is(err, ErrEngineClosed) && !errors.Is(err, context.Canceled) && !isManifestSyncError(err) && !isColdDeleteError(err) {
 				e.retentionErrors.Add(1)
 				e.recordError("retention", err)
 			}

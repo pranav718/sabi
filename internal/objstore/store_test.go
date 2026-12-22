@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -372,4 +375,291 @@ func TestS3StoreSigV4RangeAndPagination(t *testing.T) {
 	if _, err := store.Stat(ctx, "segments/seg-003/data.col"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound after delete, got %v", err)
 	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+type unseekableReader struct {
+	r io.Reader
+}
+
+func (u unseekableReader) Read(p []byte) (int, error) {
+	return u.r.Read(p)
+}
+
+func TestS3StoreRetriesAndSigning(t *testing.T) {
+	var attempts atomic.Int32
+	var dates []string
+	var auths []string
+	var mu sync.Mutex
+
+	tick := atomic.Int64{}
+	store, err := NewS3Store(S3Config{
+		Endpoint:   "https://s3.example.test",
+		Region:     "us-west-2",
+		Bucket:     "my-bucket",
+		Prefix:     "v1",
+		AccessKey:  "AKIA",
+		SecretKey:  "SECRET",
+		PathStyle:  false,
+		MaxRetries: 3,
+		RetryDelay: time.Millisecond,
+		Now: func() time.Time {
+			n := tick.Add(1)
+			return time.Date(2026, 12, 22, 10, 0, int(n), 0, time.UTC)
+		},
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				mu.Lock()
+				dates = append(dates, r.Header.Get("X-Amz-Date"))
+				auths = append(auths, r.Header.Get("Authorization"))
+				mu.Unlock()
+				if r.URL.Host != "my-bucket.s3.example.test" {
+					return nil, fmt.Errorf("unexpected virtual host: %s", r.URL.Host)
+				}
+				switch attempts.Add(1) {
+				case 1:
+					return nil, &net.OpError{Op: "read", Err: io.EOF}
+				case 2:
+					return &http.Response{
+						StatusCode: http.StatusServiceUnavailable,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader(`<Error><Code>SlowDown</Code><Message>slow down</Message></Error>`)),
+					}, nil
+				default:
+					body, err := io.ReadAll(r.Body)
+					if err != nil {
+						return nil, err
+					}
+					if string(body) != "payload" {
+						return nil, fmt.Errorf("unexpected retried body %q", string(body))
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader("")),
+					}, nil
+				}
+			}),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rs := bytes.NewReader([]byte("prefix-payload"))
+	if _, err := rs.Seek(int64(len("prefix-")), io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(t.Context(), "seg/a.bin", rs, int64(len("payload"))); err != nil {
+		t.Fatalf("Put retry from offset failed: %v", err)
+	}
+	if attempts.Load() != 3 {
+		t.Fatalf("got %d attempts, want 3", attempts.Load())
+	}
+	if len(dates) != 3 || dates[0] == dates[1] || dates[1] == dates[2] || auths[0] == auths[2] {
+		t.Fatalf("expected fresh signing per attempt, got dates=%v auths=%v", dates, auths)
+	}
+
+	err = store.Put(t.Context(), "seg/bad-size.bin", bytes.NewReader([]byte("abc")), 5)
+	if err == nil || !strings.Contains(err.Error(), "expected 5") {
+		t.Fatalf("expected size mismatch error, got %v", err)
+	}
+
+	// *os.File implements io.Closer + io.ReadSeeker and must survive retries without closing early.
+	f, err := os.CreateTemp(t.TempDir(), "s3-retry-*.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString("payload"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	attempts.Store(0)
+	if err := store.Put(t.Context(), "seg/file.bin", f, int64(len("payload"))); err != nil {
+		t.Fatalf("Put retry with *os.File failed: %v", err)
+	}
+	if attempts.Load() != 3 {
+		t.Fatalf("file Put attempts=%d, want 3", attempts.Load())
+	}
+
+	// Retry 400 RequestTimeout XML error, but do not retry permanent non-network errors.
+	var xmlAttempts atomic.Int32
+	xmlStore, err := NewS3Store(S3Config{
+		Endpoint:   "https://s3.example.test",
+		Region:     "us-east-1",
+		Bucket:     "b",
+		PathStyle:  true,
+		MaxRetries: 2,
+		RetryDelay: time.Millisecond,
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/b/perm" {
+					xmlAttempts.Add(1)
+					return nil, errors.New("x509: certificate signed by unknown authority")
+				}
+				if xmlAttempts.Add(1) == 1 {
+					return &http.Response{
+						StatusCode: http.StatusBadRequest,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader(`<Error><Code>RequestTimeout</Code><Message>retry me</Message></Error>`)),
+					}, nil
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("ok"))}, nil
+			}),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc, err := xmlStore.Get(t.Context(), "timeout-xml")
+	if err != nil {
+		t.Fatalf("400 RequestTimeout retry failed: %v", err)
+	}
+	rc.Close()
+	if xmlAttempts.Load() != 2 {
+		t.Fatalf("expected 2 attempts for 400 RequestTimeout, got %d", xmlAttempts.Load())
+	}
+	xmlAttempts.Store(0)
+	if _, err := xmlStore.Stat(t.Context(), "perm"); err == nil || xmlAttempts.Load() != 1 {
+		t.Fatalf("expected 1 attempt without retry on permanent error, got attempts=%d err=%v", xmlAttempts.Load(), err)
+	}
+}
+
+func TestS3StoreRangeListAndErrorHandling(t *testing.T) {
+	store, err := NewS3Store(S3Config{
+		Endpoint:   "https://s3.example.test",
+		Region:     "us-east-1",
+		Bucket:     "b",
+		AccessKey:  "AKIA",
+		SecretKey:  "SECRET",
+		PathStyle:  true,
+		MaxRetries: -1,
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.Path {
+				case "/b/oversize":
+					return &http.Response{
+						StatusCode: http.StatusPartialContent,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader("0123456789")),
+					}, nil
+				case "/b/full200":
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader("0123456789abcdef")),
+					}, nil
+				case "/b/r416":
+					return &http.Response{
+						StatusCode: http.StatusRequestedRangeNotSatisfiable,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader("")),
+					}, nil
+				case "/b/nosuchkey":
+					return &http.Response{
+						StatusCode: http.StatusBadRequest,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader(`<Error><Code>NoSuchKey</Code><Message>missing</Message><RequestId>req-1</RequestId></Error>`)),
+					}, nil
+				case "/b/unseekable":
+					if r.Header.Get("X-Amz-Content-Sha256") != unsignedSHA256 {
+						return nil, fmt.Errorf("expected UNSIGNED-PAYLOAD, got %q", r.Header.Get("X-Amz-Content-Sha256"))
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader("")),
+					}, nil
+				case "/b":
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader(`<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>`)),
+					}, nil
+				default:
+					return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}, nil
+				}
+			}),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+
+	if _, err := store.GetRange(ctx, "oversize", math.MaxInt64, 2); err == nil {
+		t.Fatal("expected overflow error")
+	}
+	if _, err := store.GetRange(ctx, "oversize", 0, 4); err == nil || !strings.Contains(err.Error(), "exceeded") {
+		t.Fatalf("expected oversized 206 error, got %v", err)
+	}
+	got200, err := store.GetRange(ctx, "full200", 4, 5)
+	if err != nil || string(got200) != "45678" {
+		t.Fatalf("200 fallback: got %q, %v", got200, err)
+	}
+	got416, err := store.GetRange(ctx, "r416", 100, 4)
+	if err != nil || len(got416) != 0 {
+		t.Fatalf("416: got %q, %v", got416, err)
+	}
+	if _, err := store.Stat(ctx, "nosuchkey"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for XML NoSuchKey, got %v", err)
+	}
+	if err := store.Put(ctx, "unseekable", unseekableReader{strings.NewReader("stream")}, 6); err != nil {
+		t.Fatalf("unseekable Put: %v", err)
+	}
+	if _, err := store.List(ctx, "../bad"); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("expected ErrInvalidKey for traversal prefix, got %v", err)
+	}
+	if _, err := store.List(ctx, "segments/"); err == nil || !strings.Contains(err.Error(), "missing continuation token") {
+		t.Fatalf("expected truncated list error, got %v", err)
+	}
+
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := store.GetRange(cancelCtx, "full200", 0, 4); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+func BenchmarkS3StoreConcurrentGetRange(b *testing.B) {
+	payload := bytes.Repeat([]byte("sabi-s3-block-"), 1024)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(time.Millisecond)
+		w.Header().Set("Content-Length", "4096")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(payload[:4096])
+	}))
+	defer srv.Close()
+
+	store, err := NewS3Store(S3Config{
+		Endpoint:   srv.URL,
+		Region:     "us-east-1",
+		Bucket:     "bench",
+		AccessKey:  "AKIA",
+		SecretKey:  "SECRET",
+		PathStyle:  true,
+		MaxRetries: -1,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	ctx := b.Context()
+	b.ReportAllocs()
+	b.SetParallelism(8)
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			got, err := store.GetRange(ctx, "segments/000001/data.col", 0, 4096)
+			if err != nil || len(got) != 4096 {
+				b.Fatal(len(got), err)
+			}
+		}
+	})
 }
