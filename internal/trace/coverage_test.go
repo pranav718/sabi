@@ -27,11 +27,16 @@ func checkoutTrace(calls int) *TraceTree {
 }
 
 func TestCheckoutParallelCalls(t *testing.T) {
-	diff := DiffTrees(checkoutTrace(1), checkoutTrace(12))
-	db := diff.Roots[0].Children[0]
-	if db.CountDelta != 11 || db.TargetTotalNs <= diff.TargetDurationNs || diff.DurationDeltaNs != 0 {
-		t.Fatalf("extra calls=%d, query time=%d, checkout time=%d, change=%d",
-			db.CountDelta, db.TargetTotalNs, diff.TargetDurationNs, diff.DurationDeltaNs)
+	report, err := Explain(checkoutTrace(12), checkoutTrace(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, db := report.Operations[0], report.Operations[1]
+	if db.Calls-db.ReferenceCalls != 11 || len(db.SpanIDs) != 12 || db.TotalNS != 120e6 || report.DurationNS != report.ReferenceDurationNS {
+		t.Fatalf("unexpected query comparison: %+v", db)
+	}
+	if root.CoveredNS != 65e6 || root.UncoveredNS != 35e6 {
+		t.Fatalf("unexpected checkout coverage: %+v", root)
 	}
 }
 
@@ -52,7 +57,8 @@ func TestChildCoverage(t *testing.T) {
 		makeTestSpan(id, 2, 1, "db", "query", 90, 30, model.StatusOk),
 		makeTestSpan(id, 3, 1, "db", "query", 180, 40, model.StatusOk),
 	})
-	if got := time.Duration(childCoverage(tree.Roots[0])); got != 50*time.Millisecond {
-		t.Fatalf("clock-adjusted calls covered %s, want 50ms", got)
+	report, err := Explain(tree, nil)
+	if err != nil || report.Operations[0].CoveredNS != 50e6 || len(report.Warnings) == 0 {
+		t.Fatalf("clock adjustment: %+v, %v", report, err)
 	}
 }
