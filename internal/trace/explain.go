@@ -18,6 +18,19 @@ type Explanation struct {
 	Baseline            *Baseline         `json:"baseline,omitempty"`
 	Warnings            []string          `json:"warnings,omitempty"`
 	Operations          []OperationTiming `json:"operations"`
+	Events              []EventCount      `json:"events,omitempty"`
+	LogRefs             []LogRef          `json:"log_refs,omitempty"`
+}
+
+type EventCount struct {
+	Name   string `json:"name"`
+	Count  int    `json:"count"`
+	SpanID string `json:"span_id"`
+}
+
+type LogRef struct {
+	SpanID string `json:"span_id,omitempty"`
+	TimeNS int64  `json:"time_ns,string"`
 }
 
 type Operation struct {
@@ -27,6 +40,7 @@ type Operation struct {
 
 type OperationTiming struct {
 	Path             []Operation `json:"path"`
+	Change           string      `json:"change,omitempty"`
 	Calls            int         `json:"calls"`
 	ReferenceCalls   int         `json:"reference_calls,omitempty"`
 	TotalNS          int64       `json:"total_ns"`
@@ -72,6 +86,9 @@ func Explain(target, reference *TraceTree) (*Explanation, error) {
 				Path: next, Calls: node.TargetCount, ReferenceCalls: node.BaseCount,
 				TotalNS: node.TargetTotalNs, ReferenceTotalNS: node.BaseTotalNs,
 			})
+			if reference != nil {
+				report.Operations[pos].Change = operationChange(node)
+			}
 			if err := indexDiff(node.Children, pos, next, pathSize); err != nil {
 				return err
 			}
@@ -89,12 +106,44 @@ func Explain(target, reference *TraceTree) (*Explanation, error) {
 			covered := childCoverage(n)
 			row.CoveredNS += covered
 			row.UncoveredNS += n.Span.DurationNanos() - covered
-			row.SpanIDs = append(row.SpanIDs, n.Span.SpanID.String())
+			spanID := n.Span.SpanID.String()
+			row.SpanIDs = append(row.SpanIDs, spanID)
+			for _, event := range n.Span.Events {
+				if isEvidenceEvent(event.Name) {
+					report.countEvent(event.Name, spanID)
+				}
+			}
 			measure(n.Children, pos)
 		}
 	}
 	measure(target.Roots, -1)
 	return report, nil
+}
+
+func operationChange(node *DiffNode) string {
+	switch {
+	case node.CountDelta > 0:
+		return "more_calls"
+	case node.CountDelta < 0:
+		return "fewer_calls"
+	case node.Kind == DiffRegression:
+		return "slower"
+	case node.Kind == DiffImprovement:
+		return "faster"
+	case node.Kind == DiffErrorSpike:
+		return "more_errors"
+	}
+	return ""
+}
+
+func (r *Explanation) countEvent(name, spanID string) {
+	for i := range r.Events {
+		if r.Events[i].Name == name {
+			r.Events[i].Count++
+			return
+		}
+	}
+	r.Events = append(r.Events, EventCount{Name: name, Count: 1, SpanID: spanID})
 }
 
 func (r *Explanation) checkTree(tree *TraceTree, label string) error {

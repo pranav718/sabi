@@ -77,7 +77,33 @@ func (s *Server) explainTrace(w http.ResponseWriter, r *http.Request) {
 	}
 	report.Baseline = baseline
 	report.Warnings = append(report.Warnings, warnings...)
+	if wantsTraceLogs(r) {
+		s.explainLogs(ctx, id, report)
+	}
 	respond(w, 200, report)
+}
+
+func (s *Server) explainLogs(ctx context.Context, id model.TraceID, report *trace.Explanation) {
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	logs, matched, err := s.engine.QueryLogsLimitContext(ctx, storage.LogQuery{TraceID: id, Limit: 100})
+	if err != nil {
+		report.Warnings = append(report.Warnings, "related logs unavailable")
+		return
+	}
+	if matched > len(logs) {
+		report.Warnings = append(report.Warnings, "showing only 100 related log references")
+	}
+	for _, l := range logs {
+		ref := trace.LogRef{TimeNS: l.Timestamp}
+		if ref.TimeNS == 0 {
+			ref.TimeNS = l.ObservedTime
+		}
+		if !l.SpanID.IsZero() {
+			ref.SpanID = l.SpanID.String()
+		}
+		report.LogRefs = append(report.LogRefs, ref)
+	}
 }
 
 func (s *Server) automaticBaseline(ctx context.Context, target *trace.TraceTree) (*trace.Baseline, *trace.TraceTree, []string) {

@@ -137,6 +137,18 @@ func TestExplainTrace(t *testing.T) {
 		report.Operations[0].UncoveredNS != 35 || report.Operations[1].SpanIDs[0] != (model.SpanID{2}).String() {
 		t.Fatal(report)
 	}
+	log := model.LogRecord{TraceID: model.TraceID{1}, SpanID: model.SpanID{2}, ObservedTime: 110, Body: "private log body"}
+	if err := s.WriteLogs(t.Context(), []model.LogRecord{log}); err != nil {
+		t.Fatal(err)
+	}
+	var raw json.RawMessage
+	get(t, s, path+ref+"&logs=1", 200, &raw)
+	if strings.Contains(string(raw), log.Body) {
+		t.Fatal("explanation included a log body")
+	}
+	if err := json.Unmarshal(raw, &report); err != nil || !slices.Equal(report.LogRefs, []trace.LogRef{{SpanID: log.SpanID.String(), TimeNS: 110}}) {
+		t.Fatal(report.LogRefs, err)
+	}
 	get(t, s, path+id, 400, nil)
 	get(t, s, path+"%ZZ", 400, nil)
 	get(t, s, path+model.TraceID{3}.String(), 404, nil)
