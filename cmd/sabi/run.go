@@ -122,12 +122,12 @@ func runChild(ctx context.Context, child *exec.Cmd) (code int, interrupted bool,
 	defer signal.Stop(signals)
 
 	// A separate background process group cannot read the controlling terminal.
-	group := true
+	foreground := false
 	if f, ok := child.Stdin.(*os.File); ok {
-		_, err := unix.IoctlGetInt(int(f.Fd()), unix.TIOCGPGRP)
-		group = err != nil
+		pgrp, err := unix.IoctlGetInt(int(f.Fd()), unix.TIOCGPGRP)
+		foreground = err == nil && pgrp == syscall.Getpgrp()
 	}
-	child.SysProcAttr = &syscall.SysProcAttr{Setpgid: group}
+	child.SysProcAttr = &syscall.SysProcAttr{Setpgid: !foreground}
 	if err := ctx.Err(); err != nil {
 		return 0, false, err
 	}
@@ -168,9 +168,10 @@ func runChild(ctx context.Context, child *exec.Cmd) (code int, interrupted bool,
 		} else {
 			force = time.After(5 * time.Second)
 		}
-		if group {
+		if !foreground {
 			_ = syscall.Kill(-child.Process.Pid, sig)
-		} else {
+		} else if sig != syscall.SIGINT {
+			// The terminal already delivered Ctrl-C to the whole foreground group.
 			_ = child.Process.Signal(sig)
 		}
 	}

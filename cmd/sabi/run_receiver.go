@@ -49,7 +49,7 @@ func startRunReceiver(sink ingest.Sink, protocol string) (*runReceiver, error) {
 		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       30 * time.Second,
 	}
-	g := ingest.NewGRPCServer(sink, ingest.WithBearerAuth(bearer))
+	g := ingest.NewGRPCServer(sink, ingest.WithBearerAuth(bearer), grpc.ConnectionTimeout(2*time.Second))
 	httpDone := make(chan error, 1)
 	grpcDone := make(chan error, 1)
 	go func() { httpDone <- h.Serve(httpLn) }()
