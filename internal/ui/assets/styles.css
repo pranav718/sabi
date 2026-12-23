@@ -215,6 +215,24 @@ tr:last-child td { border-bottom: none; }
   text-decoration: underline;
 }
 
+#trace-explain:disabled { opacity: .55; cursor: default; }
+
+#trace-evidence {
+  padding: 12px 14px;
+  margin-bottom: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+#trace-evidence .note { color: var(--muted); font-size: 12px; }
+#trace-evidence .warning { color: var(--warn); font-size: 12px; }
+#trace-evidence .link-btn { overflow-wrap: anywhere; text-align: left; }
+#trace-evidence .finding { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+#trace-evidence .finding .mono { min-width: 0; }
+
 .trace-layout {
   display: grid;
   grid-template-columns: 1fr;

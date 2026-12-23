@@ -72,8 +72,10 @@
         <input id="trace-id-input" type="text" placeholder="32-hex trace ID" autocomplete="off">
         <label class="check-label"><input id="trace-include-logs" type="checkbox" checked> Correlated logs</label>
         <button class="btn primary" type="submit">Load Trace</button>
+        <button class="btn" type="button" id="trace-explain" aria-controls="trace-evidence" disabled>Explain trace</button>
       </form>
       <div id="trace-summary" class="status-line"></div>
+      <section id="trace-evidence" aria-label="Trace explanation" aria-live="polite" hidden></section>
       <div class="trace-layout">
         <div id="trace-waterfall" class="waterfall"></div>
         <aside id="span-inspector" class="inspector" hidden>
