@@ -92,7 +92,7 @@ func (s *Server) automaticBaseline(ctx context.Context, target *trace.TraceTree)
 	defer cancel()
 	since := max(0, root.StartTime-int64(15*time.Minute))
 	candidates, limited, err := s.baselineCandidates(ctx, root, since)
-	if ctx.Err() != nil {
+	if errors.Is(err, context.DeadlineExceeded) {
 		return nil, nil, []string{"baseline lookup timed out"}
 	}
 	if err != nil {
@@ -127,6 +127,7 @@ func (s *Server) baselineCandidates(ctx context.Context, root model.Span, since 
 		case errors.Is(err, storage.ErrTraceLimit):
 			limited = true
 			remaining -= limit
+			continue
 		case err != nil:
 			return nil, false, err
 		default:

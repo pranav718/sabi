@@ -51,60 +51,92 @@ func (e *Engine) RecentTraceIDsContext(ctx context.Context, root model.Span, sin
 		}
 	}
 
+	type source struct {
+		id      uint64
+		maxTime int64
+		meta    *SegmentMeta
+		cold    *ColdSegmentReader
+		open    columnReader
+	}
+	var sources []source
+	for _, sr := range local {
+		m := &sr.meta
+		if m.SpanCount > 0 && m.MinTime < root.StartTime && m.MaxTime >= since {
+			sources = append(sources, source{id: m.ID, maxTime: m.MaxTime, meta: m, open: sr.columnReader})
+		}
+	}
+	for _, cr := range cold {
+		m := cr.manifestSeg
+		if m.SpanCount > 0 && m.MinTime < root.StartTime && m.MaxTime >= since {
+			sources = append(sources, source{id: m.ID, maxTime: m.MaxTime, cold: cr, open: cr.columnReader})
+		}
+	}
+	slices.SortFunc(sources, func(a, b source) int {
+		return cmp.Or(cmp.Compare(b.maxTime, a.maxTime), cmp.Compare(b.id, a.id))
+	})
+
 	scratch := encoding.GetScratchBuf(0)
 	defer encoding.PutScratchBuf(scratch)
 	groups := 16
-	scan := func(meta *SegmentMeta, open columnReader) error {
+	for _, src := range sources {
+		if groups == 0 {
+			limited = true
+			break
+		}
+		meta := src.meta
+		if src.cold != nil {
+			meta, err = src.cold.loadMeta(ctx)
+			if err != nil {
+				return nil, false, err
+			}
+		}
 		layout := newGranuleLayout(meta.SpanCount, meta.SpanGranules, meta.SpanGranuleRows)
-		for g := layout.count - 1; g >= 0; g-- {
+		if layout.rows > SpanGranuleRows {
+			limited = true
+			groups--
+			continue
+		}
+		end := layout.count
+		// Timestamp probes share the same read budget as full root groups.
+		if meta.Sorted && meta.MaxTime >= root.StartTime && end > 1 {
+			for lo := 0; lo < end && groups > 0; {
+				mid := lo + (end-lo)/2
+				groups--
+				read, err := src.open(ctx, meta, scratch, layout.suffix(mid), colSpanStartTS)
+				if err != nil {
+					return nil, false, err
+				}
+				first, err := readTimes(read, colSpanStartTS, layout.size(mid), []uint32{0})
+				if err != nil {
+					return nil, false, err
+				}
+				if first[0] < root.StartTime {
+					lo = mid + 1
+				} else {
+					end = mid
+				}
+			}
+		}
+		for g := end - 1; g >= 0; g-- {
 			if groups == 0 {
 				limited = true
 				break
 			}
 			groups--
-			n := layout.size(g)
-			if n > SpanGranuleRows {
-				limited = true
-				continue
-			}
-			read, err := open(ctx, meta, scratch, layout.suffix(g), colSpanTraceID, colSpanStartTS, colSpanParentID, colSpanService, colSpanName)
+			read, err := src.open(ctx, meta, scratch, layout.suffix(g), colSpanTraceID, colSpanStartTS, colSpanParentID, colSpanService, colSpanName)
 			if err != nil {
-				return err
+				return nil, false, err
 			}
-			if err := readRoots(read, n, consider); err != nil {
-				return err
+			starts, err := readTimes(read, colSpanStartTS, layout.size(g), nil)
+			if err != nil {
+				return nil, false, err
 			}
-		}
-		return nil
-	}
-	for _, sr := range slices.Backward(local) {
-		m := &sr.meta
-		if outsideTimeWindow(m.SpanCount, m.MinTime, m.MaxTime, since, root.StartTime) {
-			continue
-		}
-		if groups == 0 {
-			limited = true
-			break
-		}
-		if err := scan(m, sr.columnReader); err != nil {
-			return nil, false, err
-		}
-	}
-	for _, cr := range slices.Backward(cold) {
-		m := cr.manifestSeg
-		if outsideTimeWindow(m.SpanCount, m.MinTime, m.MaxTime, since, root.StartTime) {
-			continue
-		}
-		if groups == 0 {
-			limited = true
-			break
-		}
-		meta, err := cr.loadMeta(ctx)
-		if err != nil {
-			return nil, false, err
-		}
-		if err := scan(meta, cr.columnReader); err != nil {
-			return nil, false, err
+			if err := readRoots(read, starts, consider); err != nil {
+				return nil, false, err
+			}
+			if meta.Sorted && starts[0] < since {
+				break
+			}
 		}
 	}
 	ids := make([]model.TraceID, 0, len(latest))
@@ -117,7 +149,8 @@ func (e *Engine) RecentTraceIDsContext(ctx context.Context, root model.Span, sin
 	return ids[:min(len(ids), max(limit, 0))], limited || len(ids) > limit, ctx.Err()
 }
 
-func readRoots(read func(string) ([]byte, error), n int, consider func(model.TraceID, int64, string, string)) error {
+func readRoots(read func(string) ([]byte, error), starts []int64, consider func(model.TraceID, int64, string, string)) error {
+	n := len(starts)
 	parents, err := read(colSpanParentID)
 	if err != nil {
 		return err
@@ -133,10 +166,6 @@ func readRoots(read func(string) ([]byte, error), n int, consider func(model.Tra
 	}
 	if len(rows) == 0 {
 		return nil
-	}
-	starts, err := readTimes(read, colSpanStartTS, n, rows)
-	if err != nil {
-		return err
 	}
 	values := func(col string) ([]string, error) {
 		raw, err := read(col)
@@ -165,7 +194,7 @@ func readRoots(read func(string) ([]byte, error), n int, consider func(model.Tra
 		return ErrCorruptSegment
 	}
 	for i, r := range rows {
-		consider(model.TraceID(ids[r*16:r*16+16]), starts[i], services[i], names[i])
+		consider(model.TraceID(ids[r*16:r*16+16]), starts[r], services[i], names[i])
 	}
 	return nil
 }
