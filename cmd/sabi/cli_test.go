@@ -200,7 +200,7 @@ func TestCLIQueryAndTrace(t *testing.T) {
 	}
 }
 
-func waitForTailSubscriber(t *testing.T, baseURL string) {
+func waitForTailSubscribers(t *testing.T, baseURL string, want int) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for {
@@ -209,14 +209,14 @@ func waitForTailSubscriber(t *testing.T, baseURL string) {
 			var st struct {
 				TailSubscribers int `json:"tail_subscribers"`
 			}
-			_ = json.NewDecoder(resp.Body).Decode(&st)
+			err = json.NewDecoder(resp.Body).Decode(&st)
 			resp.Body.Close()
-			if st.TailSubscribers > 0 {
+			if err == nil && resp.StatusCode == http.StatusOK && st.TailSubscribers == want {
 				return
 			}
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("tail subscriber did not connect in time")
+			t.Fatalf("timed out waiting for %d tail subscribers", want)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -244,7 +244,7 @@ func TestCLITail(t *testing.T) {
 		done <- err
 	}()
 
-	waitForTailSubscriber(t, hs.URL)
+	waitForTailSubscribers(t, hs.URL, 1)
 
 	// Verify spans > 32 KiB (default coder/websocket limit) succeed when SetReadLimit is raised.
 	bigVal := strings.Repeat("x", 40<<10)
@@ -263,6 +263,7 @@ func TestCLITail(t *testing.T) {
 		t.Fatalf("unexpected tail output:\n%s", textOut)
 	}
 
+	waitForTailSubscribers(t, hs.URL, 0)
 	var jsonOut string
 	doneJSON := make(chan error, 1)
 	go func() {
@@ -270,7 +271,7 @@ func TestCLITail(t *testing.T) {
 		jsonOut, err = runCLICmd(ctx, "tail", "--addr", hs.URL, "--json", "-n", "1")
 		doneJSON <- err
 	}()
-	waitForTailSubscriber(t, hs.URL)
+	waitForTailSubscribers(t, hs.URL, 1)
 	if err := srv.WriteSpans(ctx, []model.Span{{TraceID: tid, SpanID: model.SpanID{11}, ServiceName: "api", Name: "POST /pay", StartTime: 1, EndTime: 100}}); err != nil {
 		t.Fatal(err)
 	}
@@ -282,13 +283,14 @@ func TestCLITail(t *testing.T) {
 		t.Fatalf("unexpected tail json: err=%v out=%s", err, jsonOut)
 	}
 
+	waitForTailSubscribers(t, hs.URL, 0)
 	cancelCtx, cancelTail := context.WithCancel(t.Context())
 	doneCancel := make(chan error, 1)
 	go func() {
 		_, err := runCLICmd(cancelCtx, "tail", "--addr", hs.URL)
 		doneCancel <- err
 	}()
-	waitForTailSubscriber(t, hs.URL)
+	waitForTailSubscribers(t, hs.URL, 1)
 	cancelTail()
 	if err := <-doneCancel; err != nil {
 		t.Fatalf("expected nil on canceled tail, got %v", err)
