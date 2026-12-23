@@ -142,3 +142,38 @@ func TestEngineQuerySpansLimitAcrossTiersAndTimeFilter(t *testing.T) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }
+
+func TestRecentRootsSearchByTimeWithinBudget(t *testing.T) {
+	e, err := Open(t.TempDir(), Options{FlushBytes: 64 << 20, FlushInterval: time.Hour, SyncMode: wal.SyncOff})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	write := func(spans []model.Span) {
+		t.Helper()
+		if err := e.WriteSpans(t.Context(), spans); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root := func(i int) model.Span {
+		return model.Span{
+			TraceID: model.TraceID{byte(i >> 16), byte(i >> 8), byte(i)}, SpanID: model.SpanID{1},
+			ServiceName: "web", Name: "checkout", StartTime: int64(i), EndTime: int64(i + 1),
+		}
+	}
+	write([]model.Span{root(90000)})
+	older := make([]model.Span, 17*SpanGranuleRows)
+	for i := range older {
+		older[i] = root(i + 1)
+	}
+	write(older)
+	for _, start := range []int{5, 90001} {
+		ids, _, err := e.RecentTraceIDsContext(t.Context(), root(start), 1, 1)
+		if err != nil || len(ids) != 1 || ids[0] != root(start-1).TraceID {
+			t.Fatalf("latest request before %d: %v, %v", start, ids, err)
+		}
+	}
+}

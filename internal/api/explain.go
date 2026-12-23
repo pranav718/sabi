@@ -56,16 +56,84 @@ func (s *Server) explainTrace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var reference *trace.TraceTree
+	var baseline *trace.Baseline
+	var warnings []string
 	if !against.IsZero() {
 		reference = load(against)
 		if reference == nil {
 			return
 		}
+	} else {
+		baseline, reference, warnings = s.automaticBaseline(ctx, target)
 	}
 	report, err := trace.Explain(target, reference)
+	if errors.Is(err, trace.ErrExplanationLimit) && baseline != nil && reference != nil {
+		warnings = append(warnings, "automatic reference too large to compare")
+		report, err = trace.Explain(target, nil)
+	}
 	if err != nil {
 		fail(w, 422, err.Error())
 		return
 	}
+	report.Baseline = baseline
+	report.Warnings = append(report.Warnings, warnings...)
 	respond(w, 200, report)
+}
+
+func (s *Server) automaticBaseline(ctx context.Context, target *trace.TraceTree) (*trace.Baseline, *trace.TraceTree, []string) {
+	if len(target.Roots) != 1 || !target.Roots[0].Span.ParentSpanID.IsZero() {
+		return nil, nil, []string{"cannot compare without a single root span"}
+	}
+	root := target.Roots[0].Span
+	if root.ServiceName == "" || root.Name == "" || root.StartTime <= 0 {
+		return nil, nil, []string{"cannot compare without a root service, operation and start time"}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	since := max(0, root.StartTime-int64(15*time.Minute))
+	candidates, limited, err := s.baselineCandidates(ctx, root, since)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return nil, nil, []string{"baseline lookup timed out"}
+	}
+	if err != nil {
+		return nil, nil, []string{"baseline lookup failed"}
+	}
+	b, ref := trace.SelectBaseline(target, candidates, since)
+	var warnings []string
+	if limited {
+		warnings = append(warnings, "baseline search reached its read limit")
+	}
+	if ref == nil {
+		warnings = append(warnings, "need at least three earlier healthy requests for comparison")
+	}
+	return &b, ref, warnings
+}
+
+func (s *Server) baselineCandidates(ctx context.Context, root model.Span, since int64) ([][]model.Span, bool, error) {
+	ids, limited, err := s.engine.RecentTraceIDsContext(ctx, root, since, 20)
+	if err != nil {
+		return nil, false, err
+	}
+	remaining := 2 * maxExplainSpans
+	var candidates [][]model.Span
+	for _, id := range ids {
+		if remaining == 0 {
+			limited = true
+			break
+		}
+		limit := min(remaining, maxExplainSpans)
+		spans, err := s.engine.FindTraceLimitContext(ctx, id, limit)
+		switch {
+		case errors.Is(err, storage.ErrTraceLimit):
+			limited = true
+			remaining -= limit
+			continue
+		case err != nil:
+			return nil, false, err
+		default:
+			remaining -= len(spans)
+		}
+		candidates = append(candidates, spans)
+	}
+	return candidates, limited, nil
 }

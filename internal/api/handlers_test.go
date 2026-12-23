@@ -19,6 +19,7 @@ import (
 	"github.com/coder/websocket/wsjson"
 	"github.com/pranav718/sabi/internal/alerts"
 	"github.com/pranav718/sabi/internal/model"
+	"github.com/pranav718/sabi/internal/objstore"
 	"github.com/pranav718/sabi/internal/storage"
 	"github.com/pranav718/sabi/internal/topology"
 	"github.com/pranav718/sabi/internal/trace"
@@ -132,13 +133,69 @@ func TestExplainTrace(t *testing.T) {
 	path := "/api/traces/" + id + "/explain?against="
 	var report trace.Explanation
 	get(t, s, path+ref, 200, &report)
-	if report.TraceID != id || report.ReferenceID != ref || len(report.Operations) != 2 ||
+	if report.TraceID != id || report.ReferenceID != ref || report.Baseline != nil || len(report.Operations) != 2 ||
 		report.Operations[0].UncoveredNS != 35 || report.Operations[1].SpanIDs[0] != (model.SpanID{2}).String() {
 		t.Fatal(report)
 	}
 	get(t, s, path+id, 400, nil)
 	get(t, s, path+"%ZZ", 400, nil)
 	get(t, s, path+model.TraceID{3}.String(), 404, nil)
+}
+
+func TestExplainAcrossTiers(t *testing.T) {
+	store, err := objstore.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := storage.Open(t.TempDir(), storage.Options{
+		ObjStore: store, ColdTierAfter: time.Second, FlushInterval: time.Hour, SyncMode: wal.SyncOff,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	s := New(e, 4)
+	defer s.Close()
+	root := func(id byte, duration int64) model.Span {
+		start := int64(id) * 100
+		return model.Span{
+			TraceID: model.TraceID{id}, SpanID: model.SpanID{1}, ServiceName: "web", Name: "checkout",
+			StartTime: start, EndTime: start + duration,
+		}
+	}
+	write := func(spans ...model.Span) {
+		t.Helper()
+		if err := e.WriteSpans(t.Context(), spans); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(root(1, 10), root(2, 50))
+	if err := e.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := e.TierColdSegments(t.Context(), time.Now()); err != nil || n != 1 {
+		t.Fatalf("tiered %d segments: %v", n, err)
+	}
+	write(root(3, 20))
+	if err := e.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	failed := model.Span{TraceID: model.TraceID{2}, SpanID: model.SpanID{2}, ParentSpanID: model.SpanID{1},
+		ServiceName: "db", Name: "select", StartTime: 201, EndTime: 205, Status: model.StatusError}
+	write(failed, root(5, 90), root(6, 20))
+	path := "/api/traces/" + model.TraceID{5}.String() + "/explain"
+	var few trace.Explanation
+	get(t, s, path, 200, &few)
+	if few.ReferenceID != "" || few.Baseline == nil || few.Baseline.Samples != 2 || len(few.Warnings) == 0 {
+		t.Fatal(few)
+	}
+	write(root(4, 30))
+	var report trace.Explanation
+	get(t, s, path, 200, &report)
+	b := report.Baseline
+	if b == nil || b.Samples != 3 || b.Excluded != 1 || b.MedianNS != 20 || report.ReferenceID != (model.TraceID{3}).String() || len(report.Warnings) != 0 {
+		t.Fatalf("baseline %+v, report %+v", b, report)
+	}
 }
 
 func TestTraceAndDiff(t *testing.T) {

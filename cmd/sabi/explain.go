@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/pranav718/sabi/internal/model"
 	"github.com/pranav718/sabi/internal/trace"
@@ -79,6 +80,13 @@ func writeExplanation(out io.Writer, exp *trace.Explanation) error {
 		fmt.Fprintf(&buf, " against=%s reference=%s", terminalText(exp.ReferenceID), formatDurationNS(exp.ReferenceDurationNS))
 	}
 	buf.WriteByte('\n')
+	if b := exp.Baseline; b != nil {
+		fmt.Fprintf(&buf, "baseline: %d healthy, %d excluded, window=%s", b.Samples, b.Excluded, time.Duration(b.EndNS-b.StartNS))
+		if b.Samples > 0 {
+			fmt.Fprintf(&buf, " median=%s", formatDurationNS(b.MedianNS))
+		}
+		buf.WriteByte('\n')
+	}
 	for _, warning := range exp.Warnings {
 		fmt.Fprintln(&buf, "warning:", terminalText(warning))
 	}
