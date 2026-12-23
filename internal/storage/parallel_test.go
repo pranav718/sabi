@@ -188,3 +188,19 @@ func TestParallelDoWaitsAndCancelsOnError(t *testing.T) {
 		t.Fatalf("parallelDo returned with %d workers still running", rem)
 	}
 }
+
+func TestTraceLimitAcrossGranulesAndMemory(t *testing.T) {
+	spans, trace := placedTraceSpans(2*SpanGranuleRows, 2)
+	e, _, _ := projectionFixture(t, spans)
+	id := trace[0].TraceID
+	if got, err := e.FindTraceLimitContext(t.Context(), id, len(trace)-1); !errors.Is(err, ErrTraceLimit) || got != nil {
+		t.Fatalf("partial cold trace: %d spans, %v", len(got), err)
+	}
+	e.active.InsertSpans(1, []model.Span{{TraceID: id, SpanID: model.SpanID{42}}})
+	if _, err := e.FindTraceLimitContext(t.Context(), id, len(trace)); !errors.Is(err, ErrTraceLimit) {
+		t.Fatalf("combined trace exceeded limit: %v", err)
+	}
+	if got, err := e.FindTraceLimitContext(t.Context(), id, len(trace)+1); err != nil || len(got) != len(trace)+1 {
+		t.Fatalf("trace at limit: %d spans, %v", len(got), err)
+	}
+}

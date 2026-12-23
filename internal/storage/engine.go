@@ -29,6 +29,7 @@ const (
 )
 
 var (
+	ErrTraceLimit   = errors.New("storage: trace exceeds span limit")
 	ErrEngineClosed = errors.New("storage: engine closed")
 	ErrCorruptWAL   = errors.New("storage: corrupt wal batch")
 )
@@ -116,10 +117,10 @@ type Engine struct {
 	flushCh      chan struct{}
 	coldDeleteCh chan string
 	stopCh       chan struct{}
-	stopCtx    context.Context
-	stopCancel context.CancelFunc
-	errCh      chan engineError
-	wg         sync.WaitGroup
+	stopCtx      context.Context
+	stopCancel   context.CancelFunc
+	errCh        chan engineError
+	wg           sync.WaitGroup
 
 	beforeFlush    func()
 	beforeWaitSync func()
@@ -589,6 +590,16 @@ func (e *Engine) FindTrace(traceID model.TraceID) ([]model.Span, error) {
 }
 
 func (e *Engine) FindTraceContext(ctx context.Context, traceID model.TraceID) ([]model.Span, error) {
+	return e.FindTraceLimitContext(ctx, traceID, 0)
+}
+
+// A positive limit rejects oversized traces before decoding all their spans.
+func (e *Engine) FindTraceLimitContext(ctx context.Context, traceID model.TraceID, limit int) ([]model.Span, error) {
+	var remaining *atomic.Int64
+	if limit > 0 {
+		remaining = new(atomic.Int64)
+		remaining.Store(int64(limit))
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -601,7 +612,7 @@ func (e *Engine) FindTraceContext(ctx context.Context, traceID model.TraceID) ([
 
 	coldBatches := make([][]model.Span, len(coldSegs))
 	if err := parallelDo(ctx, maxColdReadWorkers, len(coldSegs), func(gctx context.Context, i int) error {
-		matched, err := coldSegs[i].FindSpansByTraceID(gctx, traceID)
+		matched, err := coldSegs[i].findSpansByTraceID(gctx, traceID, remaining)
 		if err != nil {
 			return err
 		}
@@ -618,26 +629,30 @@ func (e *Engine) FindTraceContext(ctx context.Context, traceID model.TraceID) ([
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		matched, err := sr.FindSpansByTraceID(traceID)
+		matched, err := sr.findSpansByTraceID(ctx, traceID, remaining)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, matched...)
 	}
-	if flushing != nil {
-		flushing.ScanSpans(func(s model.Span) bool {
+	for _, mem := range []*Memtable{flushing, active} {
+		if mem == nil {
+			continue
+		}
+		mem.ScanSpans(func(s model.Span) bool {
 			if s.TraceID == traceID {
+				if limit > 0 && len(out) == limit {
+					err = ErrTraceLimit
+					return false
+				}
 				out = append(out, s)
 			}
 			return ctx.Err() == nil
 		})
-	}
-	active.ScanSpans(func(s model.Span) bool {
-		if s.TraceID == traceID {
-			out = append(out, s)
+		if err != nil {
+			return nil, err
 		}
-		return ctx.Err() == nil
-	})
+	}
 	return out, ctx.Err()
 }
 
