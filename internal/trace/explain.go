@@ -15,6 +15,7 @@ type Explanation struct {
 	DurationNS          int64             `json:"duration_ns"`
 	ReferenceID         string            `json:"reference_id,omitempty"`
 	ReferenceDurationNS int64             `json:"reference_duration_ns,omitempty"`
+	Baseline            *Baseline         `json:"baseline,omitempty"`
 	Warnings            []string          `json:"warnings,omitempty"`
 	Operations          []OperationTiming `json:"operations"`
 }
