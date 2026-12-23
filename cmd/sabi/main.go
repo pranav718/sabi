@@ -20,7 +20,7 @@ func newRootCmd() *cobra.Command {
 		SilenceUsage: true,
 	}
 
-	root.AddCommand(newVersionCmd(), newServeCmd(), newTailCmd(), newQueryCmd(), newTraceCmd(), newStatusCmd(), newAlertsCmd(), newDiffCmd(), newExplainCmd(), newServicesCmd(), newLogsCmd(), newMetricsCmd(), newTopologyCmd())
+	root.AddCommand(newVersionCmd(), newServeCmd(), newRunCmd(), newTailCmd(), newQueryCmd(), newTraceCmd(), newStatusCmd(), newAlertsCmd(), newDiffCmd(), newExplainCmd(), newServicesCmd(), newLogsCmd(), newMetricsCmd(), newTopologyCmd())
 	return root
 }
 
@@ -51,6 +51,9 @@ func newVersionCmd() *cobra.Command {
 
 func main() {
 	if err := newRootCmd().Execute(); err != nil {
+		if code, ok := err.(childExit); ok {
+			os.Exit(int(code))
+		}
 		os.Exit(1)
 	}
 }
