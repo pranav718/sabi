@@ -34,3 +34,25 @@ func TestCheckoutParallelCalls(t *testing.T) {
 			db.CountDelta, db.TargetTotalNs, diff.TargetDurationNs, diff.DurationDeltaNs)
 	}
 }
+
+func TestChildCoverage(t *testing.T) {
+	id := model.TraceID{1}
+	parent := makeTestSpan(id, 1, 0, "checkout", "order", 100, 100, model.StatusOk)
+	tree := BuildTree([]model.Span{
+		parent,
+		makeTestSpan(id, 3, 1, "db", "query", 130, 60, model.StatusOk),
+		makeTestSpan(id, 2, 1, "db", "query", 100, 70, model.StatusOk),
+	})
+	if got := time.Duration(childCoverage(tree.Roots[0])); got != 90*time.Millisecond {
+		t.Fatalf("overlapping calls covered %s, want 90ms", got)
+	}
+
+	tree = BuildTree([]model.Span{
+		parent,
+		makeTestSpan(id, 2, 1, "db", "query", 90, 30, model.StatusOk),
+		makeTestSpan(id, 3, 1, "db", "query", 180, 40, model.StatusOk),
+	})
+	if got := time.Duration(childCoverage(tree.Roots[0])); got != 50*time.Millisecond {
+		t.Fatalf("clock-adjusted calls covered %s, want 50ms", got)
+	}
+}
