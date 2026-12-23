@@ -9,11 +9,12 @@ import (
 )
 
 type Baseline struct {
-	StartNS  int64 `json:"start_ns,string"`
-	EndNS    int64 `json:"end_ns,string"`
-	Samples  int   `json:"samples"`
-	MedianNS int64 `json:"median_ns"`
-	Excluded int   `json:"excluded"`
+	StartNS    int64       `json:"start_ns,string"`
+	EndNS      int64       `json:"end_ns,string"`
+	Samples    int         `json:"samples"`
+	MedianNS   int64       `json:"median_ns"`
+	Excluded   int         `json:"excluded"`
+	Comparison *Comparison `json:"comparison,omitempty"`
 }
 
 func SelectBaseline(target *TraceTree, candidates [][]model.Span, start int64) (Baseline, *TraceTree) {
@@ -55,6 +56,7 @@ func SelectBaseline(target *TraceTree, candidates [][]model.Span, start int64) (
 			ref = t
 		}
 	}
+	b.Comparison = compareSignals(target, healthy, b.MedianNS)
 	return b, ref
 }
 
@@ -69,8 +71,7 @@ func healthyTrace(target *model.Span, start int64, spans []model.Span) *TraceTre
 		}
 	}
 	tree := BuildTree(spans)
-	var check Explanation
-	if check.checkTree(tree, "candidate") != nil || len(check.Warnings) != 0 {
+	if !completeTrace(tree) {
 		return nil
 	}
 	root := &tree.Roots[0].Span
@@ -78,4 +79,9 @@ func healthyTrace(target *model.Span, start int64, spans []model.Span) *TraceTre
 		return nil
 	}
 	return tree
+}
+
+func completeTrace(tree *TraceTree) bool {
+	var check Explanation
+	return check.checkTree(tree, "trace") == nil && len(check.Warnings) == 0
 }
