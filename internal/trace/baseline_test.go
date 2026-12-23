@@ -53,3 +53,27 @@ func TestBaselineMedianTie(t *testing.T) {
 		slices.Reverse(candidates)
 	}
 }
+
+func TestBaselineCountsRequestsWithEvidence(t *testing.T) {
+	request := func(id byte, duration int64) []model.Span {
+		spans := baselineRequest(id, int64(id)*100, duration)
+		if duration >= 20 {
+			spans[0].Events = []model.SpanEvent{{Name: "retry"}, {Name: "retry"}, {Name: "private"}}
+			spans[0].Attributes = []model.Attribute{model.StringAttr("db.system", "postgresql"), model.StringAttr("db.statement", "private")}
+		}
+		return spans
+	}
+	target := BuildTree(request(7, 20))
+	target.Roots[0].Span.Attributes = append(target.Roots[0].Span.Attributes, model.StringAttr("http.method", "POST"))
+	prior := [][]model.Span{request(1, 10), request(2, 10), request(3, 10), request(4, 10)}
+	b, _ := SelectBaseline(target, prior, 0)
+	if c := b.Comparison; c == nil || c.Slow != 1 || c.Typical != 4 || len(c.Differences) != 0 {
+		t.Fatalf("single slow request: %+v", c)
+	}
+	b, _ = SelectBaseline(target, append(prior, request(5, 20), request(6, 30)), 0)
+	id := target.Roots[0].Span.SpanID.String()
+	want := []Difference{{Label: "db.system=postgresql", Slow: 3, SpanID: id}, {Label: "event=retry", Slow: 3, SpanID: id}}
+	if c := b.Comparison; c == nil || c.Slow != 3 || c.Typical != 4 || !slices.Equal(c.Differences, want) {
+		t.Fatalf("comparison: %+v", c)
+	}
+}

@@ -286,6 +286,10 @@
     const withLogs = $("trace-include-logs").checked;
     $("trace-summary").textContent = "Loading trace " + id + "...";
     clear($("trace-waterfall"));
+    clear($("trace-logs-body"));
+    clear($("trace-evidence"));
+    $("trace-evidence").hidden = true;
+    $("trace-explain").disabled = true;
     $("span-inspector").hidden = true;
     document.querySelector(".trace-layout").classList.remove("with-inspector");
     $("trace-logs-wrap").hidden = true;
@@ -294,9 +298,121 @@
       const data = await apiJSON("/api/traces/" + encodeURIComponent(id) + (withLogs ? "?logs=1" : ""));
       if (seq !== reqSeq.trace) return;
       renderTrace(data);
+      $("trace-explain").disabled = false;
     } catch (err) {
       if (seq !== reqSeq.trace) return;
       $("trace-summary").textContent = "Error: " + err.message;
+    }
+  }
+
+  async function explainTrace() {
+    const seq = reqSeq.trace;
+    const box = $("trace-evidence");
+    const logs = !$("trace-logs-wrap").hidden;
+    $("trace-explain").disabled = true;
+    box.hidden = false;
+    box.textContent = "Looking for earlier requests…";
+    try {
+      const path = "/api/traces/" + encodeURIComponent(state.selectedTrace) + "/explain";
+      const report = await apiJSON(path + (logs ? "?logs=1" : ""));
+      if (seq === reqSeq.trace) renderExplanation(box, report);
+    } catch (err) {
+      if (seq === reqSeq.trace) box.textContent = "Could not explain trace: " + err.message;
+    } finally {
+      if (seq === reqSeq.trace) $("trace-explain").disabled = false;
+    }
+  }
+
+  function renderExplanation(box, report) {
+    clear(box);
+    const rows = new Map();
+    for (const row of $("trace-waterfall").children) {
+      const id = row.dataset.spanId;
+      if (id && id !== "0000000000000000") rows.set(id, rows.has(id) ? null : row);
+    }
+    const seen = new Set();
+    for (const op of report.operations) {
+      for (const id of op.span_ids || []) {
+        if (seen.has(id)) rows.delete(id);
+        seen.add(id);
+      }
+    }
+    const logs = new Map();
+    const refs = new Set((report.log_refs || []).map(r => (r.span_id || "") + "/" + r.time_ns));
+    for (const row of $("trace-logs-body").children) {
+      const id = row.dataset.spanId;
+      if (refs.has(id + "/" + row.dataset.time) && !logs.has(id)) logs.set(id, row);
+    }
+
+    function link(text, action) {
+      const button = el("button", "link-btn", text);
+      button.type = "button";
+      button.addEventListener("click", action);
+      return button;
+    }
+
+    function finding(text, ids) {
+      const line = el("div", "finding");
+      line.appendChild(el("span", "mono", text));
+      const matches = ids.filter(id => rows.get(id));
+      if (matches.length) {
+        let i = 0;
+        const jump = link(matches.length === 1 ? "View span" : "View 1 of " + matches.length, () => {
+          const row = rows.get(matches[i]);
+          row.click();
+          row.scrollIntoView({ block: "center" });
+          if (matches.length > 1) {
+            i = (i + 1) % matches.length;
+            jump.textContent = "View " + (i + 1) + " of " + matches.length;
+          }
+        });
+        line.appendChild(jump);
+      }
+      const logged = matches.find(id => logs.has(id));
+      if (logged) line.appendChild(link("View log", () => {
+        rows.get(logged).click();
+        logs.get(logged).scrollIntoView({ block: "center" });
+      }));
+      box.appendChild(line);
+    }
+
+    const b = report.baseline;
+    const heading = el("div", "", "This request took " + fmtDur(report.duration_ns));
+    if (report.reference_id) {
+      heading.append(" · ", link("Reference", () => openTrace(report.reference_id)), " took " + fmtDur(report.reference_duration_ns));
+    }
+    box.appendChild(heading);
+    if (b) {
+      const median = b.samples ? " · median " + fmtDur(b.median_ns) : "";
+      box.appendChild(el("div", "note", b.samples + " earlier successful request" + (b.samples === 1 ? "" : "s") + median + " · " + b.excluded + " excluded"));
+    }
+    for (const warning of report.warnings || []) box.appendChild(el("div", "warning", warning));
+
+    const changes = report.operations.filter(op => op.change);
+    if (report.reference_id && !changes.length) box.appendChild(el("div", "", "No notable call count or timing changes."));
+    const ops = report.reference_id ? changes : report.operations;
+    for (const op of ops.slice(0, 8)) {
+      const name = op.path.map(p => p.service + " / " + p.name).join(" › ");
+      const calls = op.calls + (op.calls === 1 ? " call" : " calls");
+      let detail = calls + " · " + fmtDur(op.total_ns) + " total";
+      if (op.change === "more_calls" || op.change === "fewer_calls") {
+        const delta = op.calls - (op.reference_calls || 0);
+        detail = (op.reference_calls || 0) + " → " + calls + " (" + (delta > 0 ? "+" : "") + delta + ")";
+      } else if (op.change === "more_errors") {
+        detail = "more errors · " + calls;
+      } else if (op.change) {
+        detail = calls + " · " + fmtDur(op.reference_total_ns) + " → " + fmtDur(op.total_ns) + " total";
+      }
+      finding(name + " · " + detail, op.span_ids || []);
+    }
+    if (ops.length > 8) box.appendChild(el("div", "note", "Showing 8 of " + ops.length + " operations."));
+    for (const ev of report.events || []) finding(ev.name + " × " + ev.count + " in this request", [ev.span_id]);
+
+    const c = b && b.comparison;
+    if (!c) return;
+    box.appendChild(el("div", "note", c.slow + " slow (≥2× the median, including this request) · " + c.typical + " typical"));
+    for (const d of c.differences || []) {
+      finding(d.label + " · " + d.slow + "/" + c.slow + " slow vs " + d.typical + "/" + c.typical + " typical", [d.span_id]);
     }
   }
 
@@ -322,6 +438,7 @@
 
     flat.forEach((n) => {
       const row = el("div", "wf-row");
+      row.dataset.spanId = n.span_id;
       const label = el("div", "wf-label");
       label.style.paddingLeft = Math.min(n.depth * 14, 160) + "px";
       label.appendChild(el("span", "mono", n.service + " / " + n.name));
@@ -437,6 +554,7 @@
     logs.forEach((l) => {
       const tr = el("tr");
       tr.dataset.spanId = l.span_id || "";
+      tr.dataset.time = l.timestamp_ns !== "0" ? l.timestamp_ns : (l.observed_ns || "0");
       tr.appendChild(el("td", "mono", fmtNS(l.timestamp_ns !== "0" ? l.timestamp_ns : l.observed_ns)));
       const sevCell = el("td");
       sevCell.appendChild(pill(l.severity_text || l.severity, statusKind(l.severity)));
@@ -865,6 +983,7 @@
 
   $("search-form").addEventListener("submit", runSearch);
   $("trace-form").addEventListener("submit", loadTrace);
+  $("trace-explain").addEventListener("click", explainTrace);
   $("diff-form").addEventListener("submit", runDiff);
   $("topo-refresh").addEventListener("click", loadTopology);
   $("logs-form").addEventListener("submit", loadLogs);

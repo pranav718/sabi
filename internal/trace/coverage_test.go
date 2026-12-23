@@ -32,11 +32,28 @@ func TestCheckoutParallelCalls(t *testing.T) {
 		t.Fatal(err)
 	}
 	root, db := report.Operations[0], report.Operations[1]
-	if db.Calls-db.ReferenceCalls != 11 || len(db.SpanIDs) != 12 || db.TotalNS != 120e6 || report.DurationNS != report.ReferenceDurationNS {
+	if db.Change != "more_calls" || db.Calls-db.ReferenceCalls != 11 || len(db.SpanIDs) != 12 || db.TotalNS != 120e6 || report.DurationNS != report.ReferenceDurationNS {
 		t.Fatalf("unexpected query comparison: %+v", db)
 	}
 	if root.CoveredNS != 65e6 || root.UncoveredNS != 35e6 {
 		t.Fatalf("unexpected checkout coverage: %+v", root)
+	}
+}
+
+func TestCheckoutSlowerCall(t *testing.T) {
+	target := checkoutTrace(1)
+	child := &target.Roots[0].Children[0].Span
+	child.EndTime += 40e6
+	child.Events = []model.SpanEvent{{Name: "retry"}, {Name: "retry"}, {Name: "user-provided message"}}
+	report, err := Explain(target, checkoutTrace(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Operations[0].Change != "" || report.Operations[1].Change != "slower" {
+		t.Fatal(report.Operations)
+	}
+	if len(report.Events) != 1 || report.Events[0] != (EventCount{Name: "retry", Count: 2, SpanID: child.SpanID.String()}) {
+		t.Fatal(report.Events)
 	}
 }
 
