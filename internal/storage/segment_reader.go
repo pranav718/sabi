@@ -2,6 +2,7 @@ package storage
 
 import (
 	"cmp"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -372,6 +373,10 @@ func (sr *SegmentReader) LogIndex() (*index.SegmentIndex, error) {
 }
 
 func (sr *SegmentReader) FindSpansByTraceID(traceID model.TraceID) ([]model.Span, error) {
+	return sr.findSpansByTraceID(context.Background(), traceID, nil)
+}
+
+func (sr *SegmentReader) findSpansByTraceID(ctx context.Context, traceID model.TraceID, remaining *atomic.Int64) ([]model.Span, error) {
 	n := int(sr.meta.SpanCount)
 	if n == 0 {
 		return nil, nil
@@ -389,6 +394,9 @@ func (sr *SegmentReader) FindSpansByTraceID(traceID model.TraceID) ([]model.Span
 	var localRows []uint32
 
 	for g := 0; g < numGranules; g++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if idx != nil && !traceID.IsZero() && !idx.MayContainTraceIDInGranule(g, traceID) {
 			continue
 		}
@@ -411,6 +419,9 @@ func (sr *SegmentReader) FindSpansByTraceID(traceID model.TraceID) ([]model.Span
 		rel()
 		if len(localRows) == 0 {
 			continue
+		}
+		if remaining != nil && remaining.Add(-int64(len(localRows))) < 0 {
+			return nil, ErrTraceLimit
 		}
 		matched, err := sr.readSpanGranuleRows(g, localRows, &traceID)
 		if err != nil {

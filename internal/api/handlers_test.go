@@ -21,6 +21,7 @@ import (
 	"github.com/pranav718/sabi/internal/model"
 	"github.com/pranav718/sabi/internal/storage"
 	"github.com/pranav718/sabi/internal/topology"
+	"github.com/pranav718/sabi/internal/trace"
 	"github.com/pranav718/sabi/internal/wal"
 	"github.com/pranav718/sabi/internal/wire"
 )
@@ -122,6 +123,22 @@ func TestTraceHandlerNotFound(t *testing.T) {
 	get(t, s, "/api/traces/"+model.TraceID{}.String(), 400, nil)
 	get(t, s, "/api/diff?base=bad", 400, nil)
 	get(t, s, "/api/diff?base="+model.TraceID{1}.String()+"&target="+model.TraceID{9}.String(), 404, nil)
+}
+
+func TestExplainTrace(t *testing.T) {
+	s := fixture(t)
+	id := model.TraceID{1}.String()
+	ref := model.TraceID{2}.String()
+	path := "/api/traces/" + id + "/explain?against="
+	var report trace.Explanation
+	get(t, s, path+ref, 200, &report)
+	if report.TraceID != id || report.ReferenceID != ref || len(report.Operations) != 2 ||
+		report.Operations[0].UncoveredNS != 35 || report.Operations[1].SpanIDs[0] != (model.SpanID{2}).String() {
+		t.Fatal(report)
+	}
+	get(t, s, path+id, 400, nil)
+	get(t, s, path+"%ZZ", 400, nil)
+	get(t, s, path+model.TraceID{3}.String(), 404, nil)
 }
 
 func TestTraceAndDiff(t *testing.T) {

@@ -368,6 +368,10 @@ func TestCLIStatusAlertsDiffAndServices(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
+	explanation, err := runCLICmd(t.Context(), "explain", "--addr", hs.URL, baseTID.String(), "--against", targetTID.String())
+	if err != nil || !strings.Contains(explanation, "payments / charge") || !strings.Contains(explanation, "0->1 (+1)") {
+		t.Fatalf("explain: %v\n%s", err, explanation)
+	}
 	diffOut, err := runCLICmd(t.Context(), "diff", "--addr", hs.URL, baseTID.String(), targetTID.String())
 	if err != nil {
 		t.Fatal(err)
@@ -517,7 +521,7 @@ func TestCLIAuth(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			for _, args := range [][]string{
-				{"query"}, {"trace", tid}, {"logs"}, {"metrics"}, {"diff", tid, tid}, {"tail", "-n", "1"},
+				{"query"}, {"trace", tid}, {"logs"}, {"metrics"}, {"diff", tid, tid}, {"explain", tid}, {"tail", "-n", "1"},
 				{"topology"}, {"services"}, {"alerts"}, {"status"},
 			} {
 				args = append(args, "--addr", srv.URL, "--json")

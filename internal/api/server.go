@@ -42,6 +42,7 @@ func NewWithAuth(engine *storage.Engine, capacity int, bearer auth.Bearer) *Serv
 	private.HandleFunc("GET /api/stats", s.stats)
 	private.HandleFunc("GET /api/search", s.search)
 	private.HandleFunc("GET /api/traces/{id}", s.getTrace)
+	private.HandleFunc("GET /api/traces/{id}/explain", s.explainTrace)
 	private.HandleFunc("GET /api/traces/{id}/logs", s.getTraceLogs)
 	private.HandleFunc("GET /api/logs", s.logs)
 	private.HandleFunc("GET /api/metrics", s.metrics)

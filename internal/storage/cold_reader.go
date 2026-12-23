@@ -281,6 +281,10 @@ func (cr *ColdSegmentReader) spanColBlockName(meta *SegmentMeta, col string, g i
 }
 
 func (cr *ColdSegmentReader) FindSpansByTraceID(ctx context.Context, traceID model.TraceID) ([]model.Span, error) {
+	return cr.findSpansByTraceID(ctx, traceID, nil)
+}
+
+func (cr *ColdSegmentReader) findSpansByTraceID(ctx context.Context, traceID model.TraceID, remaining *atomic.Int64) ([]model.Span, error) {
 	if cr.manifestSeg.SpanCount == 0 {
 		return nil, nil
 	}
@@ -329,6 +333,9 @@ func (cr *ColdSegmentReader) FindSpansByTraceID(ctx context.Context, traceID mod
 		}
 		if len(localRows) == 0 {
 			return nil
+		}
+		if remaining != nil && remaining.Add(-int64(len(localRows))) < 0 {
+			return ErrTraceLimit
 		}
 		matched, err := cr.readSpanGranuleRows(gctx, meta, g, localRows, &traceID, scratch)
 		if err != nil {
