@@ -19,6 +19,9 @@ import (
 func TestRunExport(t *testing.T) {
 	if os.Getenv("SABI_RUN_TEST_CHILD") == "1" {
 		endpoint := os.Getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+		if os.Getenv("OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE") != "" {
+			t.Fatal("inherited remote collector certificate")
+		}
 		const body = `{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"00000000000000000000000000000001","spanId":"0000000000000001","name":"private-operation","startTimeUnixNano":"10","endTimeUnixNano":"20"}]}]}]}`
 		header, err := url.PathUnescape(strings.TrimPrefix(os.Getenv("OTEL_EXPORTER_OTLP_TRACES_HEADERS"), "authorization="))
 		if err != nil {
@@ -45,6 +48,7 @@ func TestRunExport(t *testing.T) {
 		return
 	}
 	t.Setenv("SABI_RUN_TEST_CHILD", "1")
+	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE", "collector.pem")
 	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://127.0.0.1:1")
 	out := filepath.Join(t.TempDir(), "run.json")
 	output, err := runCLICmd(t.Context(), "run", "--out", out, "--protocol", "http/json", "--", os.Args[0], "-test.run=^TestRunExport$")

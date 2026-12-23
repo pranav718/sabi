@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -68,7 +69,10 @@ func startRunReceiver(sink ingest.Sink, protocol string) (*runReceiver, error) {
 
 func runEnvironment(protocol, httpAddr, grpcAddr, token string) ([]string, error) {
 	const prefix = "OTEL_EXPORTER_OTLP_"
-	env := os.Environ()
+	env := slices.DeleteFunc(os.Environ(), func(entry string) bool {
+		key, _, _ := strings.Cut(entry, "=")
+		return strings.HasPrefix(key, prefix) && (strings.HasSuffix(key, "_CERTIFICATE") || strings.HasSuffix(key, "_CLIENT_KEY"))
+	})
 	base := cmp.Or(os.Getenv(prefix+"PROTOCOL"), "http/protobuf")
 	for _, signal := range []string{"", "TRACES", "LOGS", "METRICS"} {
 		key := prefix
