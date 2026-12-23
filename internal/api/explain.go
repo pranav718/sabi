@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/pranav718/sabi/internal/model"
@@ -18,9 +19,13 @@ func (s *Server) explainTrace(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	params, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		fail(w, 400, "invalid query parameters")
+		return
+	}
 	var against model.TraceID
-	if ids, found := r.URL.Query()["against"]; found {
-		var err error
+	if ids, found := params["against"]; found {
 		against, err = model.ParseTraceID(ids[0])
 		if len(ids) != 1 || err != nil || against.IsZero() || against == id {
 			fail(w, 400, "against must identify a different trace")

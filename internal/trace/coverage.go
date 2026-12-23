@@ -1,17 +1,17 @@
 package trace
 
-import "math"
-
 func childCoverage(n *SpanNode) int64 {
-	var covered uint64
-	until := n.DisplayStart
+	duration := n.Span.DurationNanos()
+	var covered, until int64
+	// Use each parent's own timeline. Display times may be clipped by an ancestor.
 	for _, child := range n.Children {
-		start := max(until, child.DisplayStart)
-		end := min(n.DisplayEnd, child.DisplayEnd)
-		if end > start {
-			covered += uint64(end) - uint64(start)
-			until = end
+		start := max(child.Span.StartTime, n.Span.StartTime) - n.Span.StartTime
+		if start < 0 || start >= duration {
+			break
 		}
+		end := start + min(child.Span.DurationNanos(), duration-start)
+		covered += max(0, end-max(until, start))
+		until = max(until, end)
 	}
-	return int64(min(covered, math.MaxInt64))
+	return covered
 }

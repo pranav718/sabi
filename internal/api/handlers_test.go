@@ -137,6 +137,7 @@ func TestExplainTrace(t *testing.T) {
 		t.Fatal(report)
 	}
 	get(t, s, path+id, 400, nil)
+	get(t, s, path+"%ZZ", 400, nil)
 	get(t, s, path+model.TraceID{3}.String(), 404, nil)
 }
 

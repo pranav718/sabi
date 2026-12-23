@@ -56,9 +56,10 @@ func TestChildCoverage(t *testing.T) {
 		parent,
 		makeTestSpan(id, 2, 1, "db", "query", 90, 30, model.StatusOk),
 		makeTestSpan(id, 3, 1, "db", "query", 180, 40, model.StatusOk),
+		makeTestSpan(id, 4, 3, "db", "read", 180, 40, model.StatusOk),
 	})
 	report, err := Explain(tree, nil)
-	if err != nil || report.Operations[0].CoveredNS != 50e6 || len(report.Warnings) == 0 {
+	if err != nil || report.Operations[0].CoveredNS != 50e6 || report.Operations[1].UncoveredNS != 30e6 || len(report.Warnings) == 0 {
 		t.Fatalf("clock adjustment: %+v, %v", report, err)
 	}
 }
