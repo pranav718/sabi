@@ -59,12 +59,18 @@ func captureRun(cmd *cobra.Command, opts runOptions, args []string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	file, err := os.CreateTemp(filepath.Dir(opts.out), ".sabi-run-*")
-	if err != nil {
+	if strings.HasSuffix(opts.out, string(os.PathSeparator)) {
+		return errors.New("--out must name a file")
+	}
+	if info, err := os.Lstat(opts.out); err == nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("--out %q is not a regular file", opts.out)
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	defer os.Remove(file.Name())
-	defer file.Close()
+	dir := filepath.Dir(opts.out)
+	if err := unix.Access(dir, unix.W_OK|unix.X_OK); err != nil {
+		return fmt.Errorf("cannot write summary in %q: %w", dir, err)
+	}
 	if opts.workload == "" {
 		sum := sha256.Sum256([]byte(strings.Join(args, "\x00")))
 		opts.workload = fmt.Sprintf("%x", sum[:16])
@@ -100,12 +106,7 @@ func captureRun(cmd *cobra.Command, opts runOptions, args []string) error {
 	} else if summary.Incomplete {
 		fmt.Fprintln(cmd.ErrOrStderr(), "sabi: incomplete capture")
 	}
-	err = json.NewEncoder(file).Encode(summary)
-	err = errors.Join(err, file.Close())
-	if err == nil {
-		err = os.Rename(file.Name(), opts.out)
-	}
-	err = errors.Join(err, drainErr)
+	err = errors.Join(saveRun(opts.out, summary), drainErr)
 	if code != 0 {
 		if err != nil {
 			fmt.Fprintln(cmd.ErrOrStderr(), "sabi:", err)
@@ -114,6 +115,19 @@ func captureRun(cmd *cobra.Command, opts runOptions, args []string) error {
 		return childExit(code)
 	}
 	return err
+}
+
+func saveRun(path string, summary run.Summary) error {
+	file, err := os.CreateTemp(filepath.Dir(path), ".sabi-run-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	err = json.NewEncoder(file).Encode(summary)
+	if err = errors.Join(err, file.Close()); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), path)
 }
 
 func runChild(ctx context.Context, child *exec.Cmd) (code int, interrupted bool, err error) {

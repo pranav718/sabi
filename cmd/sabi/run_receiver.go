@@ -73,6 +73,15 @@ func runEnvironment(protocol, httpAddr, grpcAddr, token string) ([]string, error
 		key, _, _ := strings.Cut(entry, "=")
 		return strings.HasPrefix(key, prefix) && (strings.HasSuffix(key, "_CERTIFICATE") || strings.HasSuffix(key, "_CLIENT_KEY"))
 	})
+	for _, key := range []string{"NO_PROXY", "no_proxy"} {
+		existing := cmp.Or(os.Getenv(key), os.Getenv("no_proxy"), os.Getenv("NO_PROXY"))
+		if existing == "" {
+			existing = "127.0.0.1"
+		} else if existing != "*" && !slices.Contains(strings.Split(existing, ","), "127.0.0.1") {
+			existing += ",127.0.0.1"
+		}
+		env = append(env, key+"="+existing)
+	}
 	base := cmp.Or(os.Getenv(prefix+"PROTOCOL"), "http/protobuf")
 	for _, signal := range []string{"", "TRACES", "LOGS", "METRICS"} {
 		key := prefix

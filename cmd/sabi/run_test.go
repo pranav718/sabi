@@ -22,6 +22,11 @@ func TestRunExport(t *testing.T) {
 		if os.Getenv("OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE") != "" {
 			t.Fatal("inherited remote collector certificate")
 		}
+		for _, key := range []string{"NO_PROXY", "no_proxy"} {
+			if os.Getenv(key) != "internal.example,127.0.0.1" {
+				t.Fatalf("%s lost the existing bypass or the capture endpoint", key)
+			}
+		}
 		const body = `{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"00000000000000000000000000000001","spanId":"0000000000000001","name":"private-operation","startTimeUnixNano":"10","endTimeUnixNano":"20"}]}]}]}`
 		header, err := url.PathUnescape(strings.TrimPrefix(os.Getenv("OTEL_EXPORTER_OTLP_TRACES_HEADERS"), "authorization="))
 		if err != nil {
@@ -48,6 +53,8 @@ func TestRunExport(t *testing.T) {
 		return
 	}
 	t.Setenv("SABI_RUN_TEST_CHILD", "1")
+	t.Setenv("NO_PROXY", "internal.example")
+	t.Setenv("no_proxy", "")
 	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE", "collector.pem")
 	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://127.0.0.1:1")
 	out := filepath.Join(t.TempDir(), "run.json")
@@ -69,11 +76,12 @@ func TestRunExport(t *testing.T) {
 }
 
 func TestRunEmptyFailure(t *testing.T) {
-	out := filepath.Join(t.TempDir(), "run.json")
+	t.Chdir(t.TempDir())
+	out := "run.json"
 	var stderr bytes.Buffer
 	cmd := newRootCmd()
 	cmd.SetErr(&stderr)
-	cmd.SetArgs([]string{"run", "--out", out, "--", "sh", "-c", "exit 27"})
+	cmd.SetArgs([]string{"run", "--out", out, "--", "sh", "-c", `test -z "$(ls -A)" && exit 27`})
 	if err := cmd.ExecuteContext(t.Context()); err != childExit(27) || !strings.Contains(stderr.String(), "no telemetry received") {
 		t.Fatalf("exit %v: %s", err, stderr.String())
 	}
