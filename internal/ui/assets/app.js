@@ -325,7 +325,18 @@
 
   function renderExplanation(box, report) {
     clear(box);
-    const rows = new Map(Array.from($("trace-waterfall").children, row => [row.dataset.spanId, row]));
+    const rows = new Map();
+    for (const row of $("trace-waterfall").children) {
+      const id = row.dataset.spanId;
+      if (id && id !== "0000000000000000") rows.set(id, rows.has(id) ? null : row);
+    }
+    const seen = new Set();
+    for (const op of report.operations) {
+      for (const id of op.span_ids || []) {
+        if (seen.has(id)) rows.delete(id);
+        seen.add(id);
+      }
+    }
     const logs = new Map();
     const refs = new Set((report.log_refs || []).map(r => (r.span_id || "") + "/" + r.time_ns));
     for (const row of $("trace-logs-body").children) {
@@ -343,7 +354,7 @@
     function finding(text, ids) {
       const line = el("div", "finding");
       line.appendChild(el("span", "mono", text));
-      const matches = ids.filter(id => rows.has(id));
+      const matches = ids.filter(id => rows.get(id));
       if (matches.length) {
         let i = 0;
         const jump = link(matches.length === 1 ? "View span" : "View 1 of " + matches.length, () => {
