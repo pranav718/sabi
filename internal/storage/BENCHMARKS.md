@@ -159,3 +159,61 @@ fetched identical while cutting multi-granule latency by 2.5x to 11.7x:
 | `projected/p99` | 2.85 ms | 3 | 3 | 59,151 |
 | `projected/services` | 2.89 ms | 4 | 4 | 7,624 |
 | `projected/topology` | 6.07 ms | 4 | 4 | 452,224 |
+
+## Trace retention replay (P14 experiment)
+
+Run the non-destructive trace retention replay over a 4-segment synthetic cold
+archive (1,928 traces / 30,488 spans across 4 catalog segments, evaluated
+against a fixed 252-trace reference window):
+
+```sh
+go test ./internal/bench/retention -run '^$' -bench BenchmarkTraceRetentionReplay -benchmem -count=3
+```
+
+Slow (`>= max(p95, 2 * median, 50ms)`) and rare (`< 5` reference traces or
+`< 1%` share) routes are frozen from the fixed prior reference window before
+scanning the archive. Protected traces (errors, slow, rare, ambiguous/orphan)
+are kept 100%, including 20 late-error cross-file traces whose first segment
+appeared complete and routine (`20` decision flips) and 16 rare cross-file
+traces split across segments in both root-first and child-first order.
+
+### Results on an Apple M2 with Go 1.27.4
+
+Three runs produced identical byte counts and audit totals; runtime and heap
+deltas below show the medians from `-count=3`:
+
+| Metric | Routine drop (`0%`) | Routine `10%` sample |
+| --- | ---: | ---: |
+| Median replay runtime | 120.51 ms | 148.11 ms |
+| Sampled peak heap delta (post-GC baseline) | 86,535,776 B | 88,411,776 B |
+| Original active bytes (indexes+footer / catalog) | 1,619,247 B (373,528 / 1,619) | 1,619,247 B (373,528 / 1,619) |
+| Simulated active bytes (indexes+footer / catalog) | 141,275 B (49,377 / 1,611) | 309,402 B (101,855 / 1,614) |
+| Active bytes saved | 91.28% | 80.89% |
+| Protected traces retained / expected | 128 / 128 | 128 / 128 |
+| Lost protected IDs / missing cross-file spans | 0 / 0 | 0 / 0 |
+| Late-error cross-file flips from routine | 20 / 20 | 20 / 20 |
+| Queries losing detail | 5 / 8 | 5 / 8 |
+
+### Queries losing detail (`verbose` 1x replay)
+
+| Query | Routine drop (`0%`) | Routine `10%` | Exact? |
+| --- | --- | --- | --- |
+| `\| count()` | 30,488 -> 1,688 (`5.5%`) | 30,488 -> 4,520 (`14.8%`) | No |
+| `status=error \| count()` | 60 -> 60 | 60 -> 60 | Yes |
+| `service=gateway \| count()` | 1,900 -> 100 (`5.3%`) | 1,900 -> 277 (`14.6%`) | No |
+| `service=gateway \| p95(duration)` | 55.28 ms -> 183.25 ms (`3.32x`) | 55.28 ms -> 172.55 ms (`3.12x`) | No |
+| `\| bucket(1m) count()` | 30,488 -> 1,688 (12 buckets) | 30,488 -> 4,520 (12 buckets) | No |
+| `service="billing-admin" name="POST /backfill"` | 8 -> 8 spans | 8 -> 8 spans | Yes |
+| `trace_id=<protected-late-error>` | 16 -> 16 spans | 16 -> 16 spans | Yes |
+| `trace_id=<dropped-routine>` | 16 -> 0 spans | 16 -> 0 spans | No |
+
+### Decision before P15
+
+Proceed to **P15 (`feat/archive-summary`)** only for opt-in summarized
+archives: cross-file trace stitching protected every slow, rare, ambiguous and
+late-error trace (`0` lost protected IDs, `80.89%–91.28%` active byte reduction
+on ~93% routine checkout traffic), **but dropping routine traces alone inflates
+`p95(duration)` by `3.1x–3.3x` and undercounts totals**, proving P15 must write
+separate pre-retention summaries with bounded error alongside protected trace
+examples. These results measure one synthetic 1,928-trace checkout replay;
+other workload mixes or segment sizes may see different savings.
