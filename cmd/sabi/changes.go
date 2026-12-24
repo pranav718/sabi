@@ -73,7 +73,7 @@ func writeChanges(out io.Writer, r wire.ChangeReport, width time.Duration, addr 
 	if base := normalizeBaseURL(addr); base != defaultCLIAddr {
 		u, err := url.Parse(base)
 		if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-			endpoint = ` --addr "$SABI_ADDR"`
+			endpoint = ` --addr "${SABI_ADDR:?set SABI_ADDR to the Sabi server URL}"`
 		} else {
 			endpoint = " --addr " + shellArg(base)
 		}
