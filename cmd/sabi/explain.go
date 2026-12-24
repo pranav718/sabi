@@ -10,6 +10,7 @@ import (
 	"strings"
 	"text/tabwriter"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pranav718/sabi/internal/model"
 	"github.com/pranav718/sabi/internal/trace"
@@ -98,7 +99,7 @@ func writeExplanation(out io.Writer, exp *trace.Explanation) error {
 			continue
 		}
 		leaf := op.Path[len(op.Path)-1]
-		indent := strings.Repeat("  ", len(op.Path)-1)
+		indent := strings.Repeat("  ", min(max(0, len(op.Path)-1), 16))
 		calls := strconv.Itoa(op.Calls)
 		total := formatDurationNS(op.TotalNS)
 		if exp.ReferenceID != "" {
@@ -109,12 +110,12 @@ func writeExplanation(out io.Writer, exp *trace.Explanation) error {
 		}
 		span := "-"
 		if len(op.SpanIDs) != 0 {
-			span = terminalText(op.SpanIDs[0])
+			span = terminalText(clipUTF8(op.SpanIDs[0], 64))
 			if len(op.SpanIDs) > 1 {
 				span += fmt.Sprintf(" (+%d)", len(op.SpanIDs)-1)
 			}
 		}
-		fmt.Fprintf(tw, "%s%s / %s\t%s\t%s\t%s\t%s\t%s\n", indent, terminalText(leaf.Service), terminalText(leaf.Name),
+		fmt.Fprintf(tw, "%s%s / %s\t%s\t%s\t%s\t%s\t%s\n", indent, terminalText(clipUTF8(leaf.Service, 256)), terminalText(clipUTF8(leaf.Name, 256)),
 			calls, total, formatDurationNS(op.CoveredNS), formatDurationNS(op.UncoveredNS), span)
 	}
 	if err := tw.Flush(); err != nil {
@@ -127,4 +128,18 @@ func writeExplanation(out io.Writer, exp *trace.Explanation) error {
 func terminalText(s string) string {
 	quoted := strconv.Quote(s)
 	return quoted[1 : len(quoted)-1]
+}
+
+func clipUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 3 {
+		return s[:max(0, maxBytes)]
+	}
+	n := maxBytes - 3
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + "..."
 }

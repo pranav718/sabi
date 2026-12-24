@@ -181,7 +181,7 @@ func writeIndentedJSON(w io.Writer, raw []byte) error {
 
 func newTailCmd() *cobra.Command {
 	var queryStr string
-	var jsonOut bool
+	var jsonOut, interactive bool
 	var count int
 	cmd := &cobra.Command{
 		Use:   "tail",
@@ -190,6 +190,9 @@ func newTailCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			sigCtx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
+			if interactive {
+				return interactiveTail(sigCtx, cmd.InOrStdin(), cmd.OutOrStdout(), clientFor(cmd), queryStr)
+			}
 			return runTail(sigCtx, cmd.OutOrStdout(), clientFor(cmd), queryStr, jsonOut, count)
 		},
 	}
@@ -197,6 +200,9 @@ func newTailCmd() *cobra.Command {
 	cmd.Flags().StringVarP(&queryStr, "query", "q", "", "SabiQL filter expression")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Emit one JSON object per line")
 	cmd.Flags().IntVarP(&count, "count", "n", 0, "Stop after printing N spans (0 streams indefinitely)")
+	cmd.Flags().BoolVarP(&interactive, "interactive", "i", false, "Browse live spans, filter with / and inspect a trace with Enter")
+	cmd.MarkFlagsMutuallyExclusive("interactive", "json")
+	cmd.MarkFlagsMutuallyExclusive("interactive", "count")
 	return cmd
 }
 
@@ -454,7 +460,7 @@ func runTrace(ctx context.Context, out io.Writer, client apiClient, traceID stri
 	}
 
 	if _, err := fmt.Fprintf(out, "trace=%s spans=%d duration=%s orphans=%d cycles=%d skews=%d\n",
-		resp.TraceID, resp.TotalSpans, formatDurationNS(resp.DurationNS), resp.Orphans, resp.Cycles, resp.Skews); err != nil {
+		terminalText(resp.TraceID), resp.TotalSpans, formatDurationNS(resp.DurationNS), resp.Orphans, resp.Cycles, resp.Skews); err != nil {
 		return err
 	}
 
@@ -478,7 +484,7 @@ func runTrace(ctx context.Context, out io.Writer, client apiClient, traceID stri
 		const barWidth = 24
 		for _, n := range flat {
 			bar := renderASCIIBar(n.DisplayStart-minTS, n.DisplayEnd-minTS, spanRange, barWidth)
-			indent := strings.Repeat("  ", min(n.Depth, 16))
+			indent := strings.Repeat("  ", max(0, min(n.Depth, 16)))
 			flags := ""
 			if n.Orphan {
 				flags += " [orphan]"
@@ -490,16 +496,16 @@ func runTrace(ctx context.Context, out io.Writer, client apiClient, traceID stri
 				flags += " [skew]"
 			}
 			if _, err := fmt.Fprintf(out, "[%s] %s%s / %s (%s, %s)%s\n",
-				bar, indent, n.Service, n.Name, n.Status, formatDurationNS(n.Duration), flags); err != nil {
+				bar, indent, terminalText(n.Service), terminalText(n.Name), terminalText(n.Status), formatDurationNS(n.Duration), flags); err != nil {
 				return err
 			}
 			for _, ev := range n.Events {
-				if _, err := fmt.Fprintf(out, "%s  * +%s %s\n", indent, formatDurationNS(ev.Timestamp-n.Start), ev.Name); err != nil {
+				if _, err := fmt.Fprintf(out, "%s  * +%s %s\n", indent, formatDurationNS(ev.Timestamp-n.Start), terminalText(ev.Name)); err != nil {
 					return err
 				}
 			}
 			for _, lk := range n.Links {
-				if _, err := fmt.Fprintf(out, "%s  -> link %s/%s\n", indent, lk.TraceID, lk.SpanID); err != nil {
+				if _, err := fmt.Fprintf(out, "%s  -> link %s/%s\n", indent, terminalText(lk.TraceID), terminalText(lk.SpanID)); err != nil {
 					return err
 				}
 			}
@@ -518,7 +524,7 @@ func runTrace(ctx context.Context, out io.Writer, client apiClient, traceID stri
 				if sev == "" {
 					sev = l.Severity
 				}
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", sev, l.Service, l.SpanID, l.Body)
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", terminalText(clipUTF8(sev, 32)), terminalText(clipUTF8(l.Service, 256)), terminalText(clipUTF8(l.SpanID, 64)), terminalText(l.Body))
 			}
 			return tw.Flush()
 		}
