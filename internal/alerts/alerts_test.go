@@ -55,6 +55,14 @@ func TestParseConfigValidation(t *testing.T) {
 		`{"rules":[{"name":"a","query":"status=error","interval":"-1s","condition":"gt","threshold":1}]}`,
 		`{"rules":[{"name":"a","query":"status=error","for":"-1s","condition":"gt","threshold":1}]}`,
 		`{"rules":[{"name":"a","query":"status=error","condition":"gt","threshold":1,"webhook_url":"ftp://example.com"}]}`,
+		`{"rules":[{"name":"a","change":"faster"}]}`,
+		`{"rules":[{"name":"a","change":" "}]}`,
+		`{"rules":[{"name":"a","change":"more_calls","query":"status=error"}]}`,
+		`{"rules":[{"name":"a","change":"more_calls","condition":"gt"}]}`,
+		`{"rules":[{"name":"a","change":"more_calls","threshold":0}]}`,
+		`{"rules":[{"name":"a","change":"more_calls","threshold":2}]}`,
+		`{"rules":[{"name":"a","change":"more_calls","window":"30s"}]}`,
+		`{"rules":[{"name":"a","change":"more_calls","window":"25h"}]}`,
 		`{"rules":[]} {"extra":true}`,
 	}
 	for _, raw := range badConfigs {
@@ -440,5 +448,78 @@ func TestAlertsAuditRegressions(t *testing.T) {
 	mu.Unlock()
 	if len(gotEvents) != 2 || gotEvents[0].Status != "firing" || gotEvents[0].Group != "checkout" || gotEvents[1].Status != "resolved" || gotEvents[1].Group != "checkout" {
 		t.Fatalf("unexpected webhook sequence: %+v", gotEvents)
+	}
+}
+
+func TestChangeAlertWebhookLifecycle(t *testing.T) {
+	eng, err := storage.Open(t.TempDir(), storage.Options{SyncMode: wal.SyncOff, FlushInterval: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	var mu sync.Mutex
+	var events []WebhookPayload
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var event WebhookPayload
+		if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
+			t.Error(err)
+			return
+		}
+		mu.Lock()
+		events = append(events, event)
+		mu.Unlock()
+	}))
+	defer hook.Close()
+
+	rules, err := ParseConfig([]byte(`{"rules":[{"name":"errors","change":"new_error","window":"1m","webhook_url":"` + hook.URL + `"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(eng, rules)
+	now := time.Date(2026, 1, 2, 13, 0, 0, 0, time.UTC)
+	var spans []model.Span
+	for i := range 30 {
+		at := now.Add(time.Duration(i/10-3)*time.Minute + time.Second)
+		s := model.Span{TraceID: model.TraceID{byte(i + 1)}, SpanID: model.SpanID{1}, ServiceName: "shop", Name: "checkout",
+			StartTime: at.UnixNano(), EndTime: at.Add(time.Millisecond).UnixNano()}
+		if i >= 10 && i < 20 {
+			s.Status = model.StatusError
+			s.StatusMsg = "private timeout"
+			if i >= 15 {
+				s.StatusMsg = "private deadlock"
+			}
+		}
+		spans = append(spans, s)
+	}
+	if err := eng.WriteSpans(t.Context(), spans); err != nil {
+		t.Fatal(err)
+	}
+	mgr.EvaluateOnce(t.Context(), now)
+	mgr.EvaluateOnce(t.Context(), now.Add(30*time.Second))
+	if st := mgr.Statuses()[0]; st.State != StateFiring || st.Fires != 1 || st.LastValue != float64(2) {
+		t.Fatal(st)
+	}
+
+	broken, err := storage.Open(t.TempDir(), storage.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := broken.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mgr.engine = broken
+	mgr.EvaluateOnce(t.Context(), now.Add(time.Minute))
+	if st := mgr.Statuses()[0]; st.State != StateFiring || st.LastError == "" {
+		t.Fatal(st)
+	}
+	mgr.engine = eng
+	mgr.EvaluateOnce(t.Context(), now.Add(time.Minute))
+	mgr.EvaluateOnce(t.Context(), now.Add(90*time.Second))
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) != 2 || events[0].Status != "firing" || events[1].Status != "resolved" ||
+		events[0].Change != "new_error" || events[0].Group != events[1].Group || strings.Contains(events[0].Group, "private") {
+		t.Fatal(events)
 	}
 }
