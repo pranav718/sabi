@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -285,6 +286,19 @@ func (h mcpHandler) explainTrace(ctx context.Context, _ *mcp.CallToolRequest, in
 			step.Name, step.Service = mcpText(step.Name), mcpText(step.Service)
 		}
 	}
+	priority := func(change string) int {
+		switch change {
+		case "more_calls", "more_errors", "slower":
+			return 0
+		case "":
+			return 2
+		default:
+			return 1
+		}
+	}
+	slices.SortStableFunc(out.Operations, func(a, b trace.OperationTiming) int {
+		return priority(a.Change) - priority(b.Change)
+	})
 	err = boundMCPResult(&out, &out.Operations, &out.Truncated)
 	return nil, out, err
 }

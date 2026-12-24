@@ -14,6 +14,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/pranav718/sabi/internal/model"
+	"github.com/pranav718/sabi/internal/trace"
 	"go.uber.org/goleak"
 )
 
@@ -176,5 +177,24 @@ func TestMCPBoundaries(t *testing.T) {
 	case <-canceled:
 	case <-ctx.Done():
 		t.Fatal("MCP cancellation did not reach the API")
+	}
+}
+
+func TestMCPTruncatedExplanationKeepsRegression(t *testing.T) {
+	const id = "01000000000000000000000000000000"
+	ops := make([]trace.OperationTiming, 129)
+	for i := range ops {
+		ops[i].Path = []trace.Operation{{Service: "db", Name: strings.Repeat("x", 100)}}
+	}
+	ops[128].Change = "more_calls"
+	ops[128].Calls, ops[128].ReferenceCalls = 12, 1
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(trace.Explanation{TraceID: id, Operations: ops})
+	}))
+	defer api.Close()
+	h := mcpHandler{apiClient{addr: api.URL}}
+	_, out, err := h.explainTrace(t.Context(), nil, mcpExplainInput{TraceID: id})
+	if err != nil || !out.Truncated || len(out.Operations) == 0 || out.Operations[0].Change != "more_calls" {
+		t.Fatalf("regression missing from %d operations: %v", len(out.Operations), err)
 	}
 }
