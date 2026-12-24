@@ -133,7 +133,7 @@ func TestMCPCheckout(t *testing.T) {
 		t.Fatal(changes)
 	}
 	text, err := runCLICmd(ctx, "changes", "--addr", api.URL, "--auth-token", testToken, "--limit", "1")
-	if err != nil || !strings.Contains(text, "changes=2 showing=1") || !strings.Contains(text, "sabi explain "+changes.Changes[0].Example) || !strings.Contains(text, "private timeout") {
+	if err != nil || !strings.Contains(text, "changes=2 showing=1") || !strings.Contains(text, "sabi explain "+changes.Changes[0].Example) || !strings.Contains(text, "private timeout") || strings.Count(text, api.URL) != 3 || strings.Contains(text, testToken) {
 		t.Fatalf("changes: %v\n%s", err, text)
 	}
 

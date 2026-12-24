@@ -137,6 +137,10 @@ func (h mcpHandler) recentChanges(ctx context.Context, _ *mcp.CallToolRequest, i
 			op := &row.Path[j]
 			op.Service, op.Name = mcpText(op.Service), mcpText(op.Name)
 		}
+		if data, _ := json.Marshal(row.Path); len(data) > 18<<10 {
+			row.Path = []trace.Operation{row.Path[0], {Name: "..."}, row.Path[len(row.Path)-1]}
+			out.Truncated = true
+		}
 	}
 	err = boundMCPResult(&out, &out.Changes, &out.Truncated)
 	return nil, out, err

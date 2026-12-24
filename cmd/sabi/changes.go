@@ -29,7 +29,8 @@ func newChangesCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			data, err := clientFor(cmd).fetch(cmd.Context(), path)
+			client := clientFor(cmd)
+			data, err := client.fetch(cmd.Context(), path)
 			if err != nil {
 				return err
 			}
@@ -41,7 +42,7 @@ func newChangesCmd() *cobra.Command {
 			if err := json.Unmarshal(data, &report); err != nil {
 				return err
 			}
-			return writeChanges(out, report, window)
+			return writeChanges(out, report, window, client.addr)
 		},
 	}
 	addClientFlags(cmd)
@@ -62,8 +63,21 @@ func changesPath(width time.Duration, limit int) (string, error) {
 	return "/api/changes?" + params.Encode(), nil
 }
 
-func writeChanges(out io.Writer, r wire.ChangeReport, width time.Duration) error {
+func shellArg(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
+}
+
+func writeChanges(out io.Writer, r wire.ChangeReport, width time.Duration, addr string) error {
 	w := bufio.NewWriter(out)
+	var endpoint string
+	if base := normalizeBaseURL(addr); base != defaultCLIAddr {
+		u, err := url.Parse(base)
+		if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			endpoint = ` --addr "$SABI_ADDR"`
+		} else {
+			endpoint = " --addr " + shellArg(base)
+		}
+	}
 	start, err1 := strconv.ParseInt(r.StartNS, 10, 64)
 	split, err2 := strconv.ParseInt(r.SplitNS, 10, 64)
 	end, err3 := strconv.ParseInt(r.EndNS, 10, 64)
@@ -102,12 +116,12 @@ func writeChanges(out io.Writer, r wire.ChangeReport, width time.Duration) error
 		if c.FromVersion != "" && c.ToVersion != "" {
 			fmt.Fprintf(w, "  root service version %s -> %s", terminalText(c.FromVersion), terminalText(c.ToVersion))
 		}
-		fmt.Fprintf(w, "\n  sabi explain %s\n  sabi logs --trace %s\n", id, id)
+		fmt.Fprintf(w, "\n  sabi explain %s%s\n  sabi logs --trace %s%s\n", id, endpoint, id, endpoint)
 		root := c.Path[0]
 		lookback := 2*width + 2*time.Minute
 		step := max(1, int(lookback/time.Minute)/60)
-		query := fmt.Sprintf("service=%q AND name=%q | bucket(%dm) p50(duration)", root.Service, root.Name, step)
-		fmt.Fprintf(w, "  sabi query '%s' --since %s\n", strings.ReplaceAll(query, "'", "'\\''"), lookback)
+		query := fmt.Sprintf(`service=%q AND name=%q AND parent_span_id="0000000000000000" | bucket(%dm) p50(duration)`, root.Service, root.Name, step)
+		fmt.Fprintf(w, "  sabi query %s --since %s%s\n", shellArg(query), lookback, endpoint)
 	}
 	return w.Flush()
 }
