@@ -15,10 +15,11 @@ func (e *SyntaxError) Error() string {
 }
 
 type Query struct {
-	Filter FilterNode
-	Bucket time.Duration
-	Agg    *AggStage
-	Limit  int
+	Filter   FilterNode
+	Bucket   time.Duration
+	Agg      *AggStage
+	Limit    int
+	JoinLogs bool
 }
 
 type FilterKind uint8

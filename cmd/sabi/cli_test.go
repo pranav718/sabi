@@ -125,6 +125,11 @@ func TestCLIQueryAndTrace(t *testing.T) {
 		t.Fatalf("unexpected query output:\n%s", got)
 	}
 
+	got, err = runCLICmd(t.Context(), "query", "--addr", hs.URL, "| limit 2 | join logs on trace_id")
+	if err != nil || !strings.Contains(got, tid.String()+" spans=2 logs=1") || strings.Count(got, "card declined") != 1 {
+		t.Fatalf("log join: %v\n%s", err, got)
+	}
+
 	got, err = runCLICmd(t.Context(), "query", "--addr", hs.URL, "| count() by service")
 	if err != nil {
 		t.Fatal(err)

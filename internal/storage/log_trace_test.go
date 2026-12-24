@@ -65,7 +65,7 @@ func TestSegmentFindLogsByTraceID(t *testing.T) {
 		t.Fatalf("indexless segment lookup: err=%v got=%+v", err, got)
 	}
 
-	if _, err := matchLogTraceRows(2, []byte{1, 2, 3}, target); !errors.Is(err, ErrCorruptSegment) {
+	if _, err := matchLogTraceRows(2, []byte{1, 2, 3}, LogQuery{TraceID: target}, -1); !errors.Is(err, ErrCorruptSegment) {
 		t.Fatalf("expected ErrCorruptSegment, got %v", err)
 	}
 	badRead := func(col string) ([]byte, error) {
@@ -74,7 +74,7 @@ func TestSegmentFindLogsByTraceID(t *testing.T) {
 		}
 		return sr.readBlock(granuleBlockName(col, 0))
 	}
-	if _, err := readMatchedLogRows(badRead, int(sr.meta.LogCount), []uint32{5}, &target); !errors.Is(err, ErrCorruptSegment) {
+	if _, err := readMatchedLogRows(badRead, int(sr.meta.LogCount), []uint32{5}, []model.TraceID{target}); !errors.Is(err, ErrCorruptSegment) {
 		t.Fatalf("expected ErrCorruptSegment for short severity column, got %v", err)
 	}
 }
@@ -278,6 +278,22 @@ func TestEngineFindTraceLogsAcrossTiers(t *testing.T) {
 		t.Fatalf("engine trace logs mismatch:\n got=%+v\nwant=%+v", got, want)
 	}
 
+	others, err := e.FindTraceLogs(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := []model.TraceID{target, other, {}, target}
+	all := append(got, others...)
+	sortTraceLogs(all)
+	batch, total, err := e.QueryTraceLogsContext(t.Context(), ids, 1000)
+	if err != nil || total != len(all) || !reflect.DeepEqual(batch, all) {
+		t.Fatalf("batch lookup: total=%d logs=%v err=%v", total, batch, err)
+	}
+	batch, total, err = e.QueryTraceLogsContext(t.Context(), ids, 1)
+	if err != nil || total != len(all) || len(batch) != 1 || !reflect.DeepEqual(batch[0], activeLog) {
+		t.Fatalf("limited lookup: total=%d logs=%v err=%v", total, batch, err)
+	}
+
 	if got, err := e.FindTraceLogs(model.TraceID{}); err != nil || len(got) != 0 {
 		t.Fatalf("zero trace lookup: %v %v", got, err)
 	}
@@ -285,5 +301,8 @@ func TestEngineFindTraceLogsAcrossTiers(t *testing.T) {
 	cancel()
 	if _, err := e.FindTraceLogsContext(canceled, target); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if _, _, err := e.QueryTraceLogsContext(canceled, ids, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled batch lookup: %v", err)
 	}
 }

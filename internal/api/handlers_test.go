@@ -722,3 +722,49 @@ func TestLogsAndMetricsHandlers(t *testing.T) {
 	get(t, s, "/api/logs?start=100&end=0", 400, nil)
 	get(t, s, "/api/metrics?start=100&end=0", 400, nil)
 }
+
+func TestSearchJoinLogs(t *testing.T) {
+	s := fixture(t)
+	id := model.TraceID{1}
+	if err := s.WriteLogs(t.Context(), []model.LogRecord{
+		{TraceID: id, Timestamp: 99, Body: "before"},
+		{TraceID: id, Timestamp: 155, Body: "after"},
+		{Timestamp: 110, Body: "no trace"},
+		{TraceID: model.TraceID{2}, Timestamp: 110, Body: "other trace"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WriteMetrics(t.Context(), []model.MetricPoint{
+		{Name: "requests", ServiceName: "WEB", Timestamp: 110, Value: 1},
+		{Name: "requests", ServiceName: "db", Timestamp: 111, Value: 2},
+		{Name: "requests", ServiceName: "auth", Timestamp: 110},
+		{Name: "requests", ServiceName: "web", Timestamp: 200},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.engine.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	var result struct {
+		Matched int
+		Join    wire.LogJoin
+	}
+	path := "/api/search?q=" + url.QueryEscape("| join logs on trace_id")
+	get(t, s, path+"&context_metric=requests", 400, nil)
+	get(t, s, path+"&start=100&end=150&context_metric=requests", 200, &result)
+	j := result.Join
+	if result.Matched != 2 || len(j.Traces) != 1 || j.Traces[0].TraceID != id.String() || j.Traces[0].Spans != 2 {
+		t.Fatal(result)
+	}
+	logs := j.Traces[0].Logs
+	if j.MatchedLogs != 2 || j.LogsTruncated || len(logs) != 2 || logs[0].Body != "before" || logs[1].Body != "after" {
+		t.Fatal(j)
+	}
+	if m := j.MetricContext; m == nil || len(m.Points) != 2 || m.Points[0].Service != "WEB" || m.Points[1].Service != "db" {
+		t.Fatal(m)
+	}
+	get(t, s, path+"&limit=1", 200, &result)
+	if result.Matched != 3 || !result.Join.SpansTruncated || result.Join.SelectedSpans != 1 {
+		t.Fatal(result)
+	}
+}

@@ -257,7 +257,25 @@ func (p *parser) parseValue() (Value, error) {
 func (p *parser) parsePipeStage(q *Query) error {
 	tok := p.cur()
 	if tok.Kind != TokenIdent {
-		return &SyntaxError{Pos: tok.Pos, Msg: "expected pipe stage (bucket, aggregation, or limit)"}
+		return &SyntaxError{Pos: tok.Pos, Msg: "expected pipe stage (bucket, aggregation, limit, or join)"}
+	}
+
+	if p.isKeyword("join") {
+		if q.Agg != nil {
+			return &SyntaxError{Pos: tok.Pos, Msg: "join requires spans before aggregation"}
+		}
+		p.advance()
+		for _, keyword := range []string{"logs", "on", "trace_id"} {
+			if !p.isKeyword(keyword) {
+				return &SyntaxError{Pos: p.cur().Pos, Msg: "expected join logs on trace_id"}
+			}
+			p.advance()
+		}
+		if p.cur().Kind != TokenEOF {
+			return &SyntaxError{Pos: p.cur().Pos, Msg: "join must be the last stage"}
+		}
+		q.JoinLogs = true
+		return nil
 	}
 
 	if strings.EqualFold(tok.Text, "limit") {

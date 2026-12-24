@@ -200,7 +200,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q, err := query.Parse(rawQ)
-	if err != nil || q.Agg != nil || q.Limit != 0 {
+	if err != nil || q.JoinLogs || q.Agg != nil || q.Limit != 0 {
 		http.Error(w, "tail requires a valid span filter without aggregation or limit", http.StatusBadRequest)
 		return
 	}

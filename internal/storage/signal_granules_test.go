@@ -91,6 +91,7 @@ func TestLogMetricGranuleReads(t *testing.T) {
 		metrics[i] = makeTimedMetric(i, ts, "web")
 	}
 	logs[0].TraceID = target
+	logs[1].TraceID = model.TraceID{43}
 	logs[n-1].TraceID = target
 	logs[n-1].Timestamp = 0
 	logs[n-1].ServiceName = "worker"
@@ -161,9 +162,15 @@ func TestLogMetricGranuleReads(t *testing.T) {
 		t.Fatalf("cold trace: %d %v", len(got), err)
 	}
 
+	batch := LogQuery{traceIDs: map[model.TraceID]bool{target: true, logs[1].TraceID: true}}
+	got, total, err := cr.QueryLogsLimit(ctx, batch, nil, 3)
+	if err != nil || total != 3 || !reflect.DeepEqual(got, []model.LogRecord{logs[0], logs[1], logs[n-1]}) {
+		t.Fatalf("cold trace batch: %d/%d %v", len(got), total, err)
+	}
+
 	before := counted.rngCalls.Load()
 	q := LogQuery{Service: "worker"}
-	got, total, err := cr.QueryLogsLimit(ctx, q, q.indexExpr(), 1)
+	got, total, err = cr.QueryLogsLimit(ctx, q, q.indexExpr(), 1)
 	if err != nil || total != 1 || !reflect.DeepEqual(got, logs[n-1:]) || counted.rngCalls.Load()-before != 1 {
 		t.Fatalf("indexed tail: %d/%d %v", len(got), total, err)
 	}

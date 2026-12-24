@@ -144,6 +144,9 @@ func TestParserErrors(t *testing.T) {
 		{name: "missing-rparen", query: `(service=auth`, wantPos: 14},
 		{name: "unknown-pipe-stage", query: `service=auth | median(duration)`, wantPos: 16},
 		{name: "p99-missing-field", query: `| p99()`, wantPos: 7},
+		{name: "join-key", query: "| join logs on service", wantPos: 16},
+		{name: "join-aggregate", query: "| count() | join logs on trace_id", wantPos: 13},
+		{name: "join-terminal", query: "| join logs on trace_id | limit 1", wantPos: 25},
 		{name: "invalid-limit", query: `| limit 0`, wantPos: 9},
 		{name: "unexpected-bang", query: `!status=ok`, wantPos: 1},
 	}

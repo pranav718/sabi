@@ -89,6 +89,11 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "bucket queries require start < end (use --since in the CLI or choose a time window)")
 		return
 	}
+	metric := strings.TrimSpace(params.Get("context_metric"))
+	if params.Has("context_metric") && (!q.JoinLogs || metric == "" || !params.Has("start") || start >= end) {
+		fail(w, 400, "context_metric requires a metric name, a log join and start < end (use --since in the CLI)")
+		return
+	}
 	if q.Limit > 0 && !params.Has("limit") {
 		limit = 10000
 	}
@@ -105,6 +110,10 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Context().Err() != nil {
+		return
+	}
+	if result.Join != nil {
+		s.writeLogJoin(w, r, result, metric, start, end)
 		return
 	}
 	if q.Bucket > 0 {
