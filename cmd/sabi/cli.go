@@ -204,6 +204,26 @@ func runTail(ctx context.Context, out io.Writer, client apiClient, queryStr stri
 	if maxSpans < 0 {
 		return errors.New("--count must not be negative")
 	}
+	return streamTail(ctx, client, queryStr, maxSpans, func(data []byte) error {
+		if jsonOut {
+			_, err := fmt.Fprintf(out, "%s\n", bytes.TrimSpace(data))
+			return err
+		}
+		var s wire.SpanData
+		if err := json.Unmarshal(data, &s); err != nil {
+			return err
+		}
+		extra := ""
+		if len(s.Events) > 0 {
+			extra = fmt.Sprintf(" [%d events]", len(s.Events))
+		}
+		_, err := fmt.Fprintf(out, "%-5s  %-16s  %-28s  %9s  %s%s\n",
+			s.Status, s.Service, s.Name, formatDurationNS(s.Duration), s.TraceID, extra)
+		return err
+	})
+}
+
+func streamTail(ctx context.Context, client apiClient, queryStr string, maxSpans int, emit func([]byte) error) error {
 	path := "/ws/tail"
 	if queryStr != "" {
 		path += "?q=" + url.QueryEscape(queryStr)
@@ -242,23 +262,8 @@ func runTail(ctx context.Context, out io.Writer, client apiClient, queryStr stri
 			}
 			return err
 		}
-		if jsonOut {
-			if _, err := fmt.Fprintf(out, "%s\n", bytes.TrimSpace(data)); err != nil {
-				return err
-			}
-		} else {
-			var s wire.SpanData
-			if err := json.Unmarshal(data, &s); err != nil {
-				return err
-			}
-			extra := ""
-			if len(s.Events) > 0 {
-				extra = fmt.Sprintf(" [%d events]", len(s.Events))
-			}
-			if _, err := fmt.Fprintf(out, "%-5s  %-16s  %-28s  %9s  %s%s\n",
-				s.Status, s.Service, s.Name, formatDurationNS(s.Duration), s.TraceID, extra); err != nil {
-				return err
-			}
+		if err := emit(data); err != nil {
+			return err
 		}
 		seen++
 		if maxSpans > 0 && seen >= maxSpans {
