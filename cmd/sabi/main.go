@@ -21,6 +21,7 @@ func newRootCmd() *cobra.Command {
 	}
 
 	root.AddCommand(newVersionCmd(), newServeCmd(), newRunCmd(), newTailCmd(), newQueryCmd(), newTraceCmd(), newStatusCmd(), newAlertsCmd(), newDiffCmd(), newExplainCmd(), newServicesCmd(), newLogsCmd(), newMetricsCmd(), newTopologyCmd())
+	root.AddCommand(newMCPCmd())
 	return root
 }
 
