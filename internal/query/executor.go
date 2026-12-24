@@ -69,6 +69,7 @@ type Series struct {
 
 type Result struct {
 	Spans       []model.Span
+	Join        *LogJoin
 	Groups      []GroupResult
 	Matched     int
 	BucketStart int64
@@ -100,6 +101,13 @@ func (e *Executor) ExecutePlan(plan *ExecutionPlan, opts ExecOptions) (*Result, 
 	if plan.Query.Bucket != 0 {
 		return e.executeBucketed(plan, opts)
 	}
+	if plan.Query.JoinLogs {
+		return e.joinLogs(plan, opts)
+	}
+	return e.executeSpans(plan, opts)
+}
+
+func (e *Executor) executeSpans(plan *ExecutionPlan, opts ExecOptions) (*Result, error) {
 	maxGroups := opts.MaxGroups
 	if maxGroups <= 0 {
 		maxGroups = DefaultMaxGroups

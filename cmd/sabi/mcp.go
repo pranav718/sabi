@@ -145,7 +145,7 @@ func (h mcpHandler) searchSpans(ctx context.Context, _ *mcp.CallToolRequest, in 
 		return nil, out, errors.New("query exceeds 1024 bytes")
 	}
 	q, err := query.Parse(in.Query)
-	if err != nil || q.Agg != nil || !publicSpanFilter(q.Filter) {
+	if err != nil || q.JoinLogs || q.Agg != nil || !publicSpanFilter(q.Filter) {
 		return nil, out, errors.New("expected a span filter on service, name, kind, status, duration or IDs")
 	}
 	since, err := time.ParseDuration(cmp.Or(in.Since, "1h"))

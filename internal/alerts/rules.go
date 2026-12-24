@@ -96,7 +96,7 @@ func alertPlan(raw string) (*query.ExecutionPlan, error) {
 	if err != nil {
 		return nil, err
 	}
-	if q.Bucket > 0 {
+	if q.Bucket > 0 || q.JoinLogs {
 		return nil, errors.New("alert rules require one value per group")
 	}
 	return query.Plan(q), nil
