@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -273,6 +274,87 @@ func TestRunS3RefusesOverwriteExistingObject(t *testing.T) {
 	}
 }
 
+func TestRunRedactsS3ErrorThatEchoesCredentials(t *testing.T) {
+	clearS3BenchEnv(t)
+	const accessKey = "echo-access-key"
+	const secretKey = "echo-secret-key"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodHead:
+			w.WriteHeader(http.StatusNotFound)
+		case http.MethodPut:
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, "denied for "+accessKey+" / "+secretKey)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv(EnvS3Bucket, "test-bucket")
+	t.Setenv(EnvS3Endpoint, srv.URL)
+	t.Setenv(EnvS3Region, "us-east-1")
+	t.Setenv(EnvS3Prefix, "prefix")
+	t.Setenv(EnvS3PathStyle, "true")
+	t.Setenv(EnvS3AccessKey, accessKey)
+	t.Setenv(EnvS3SecretKey, secretKey)
+
+	_, err := Run(t.Context())
+	if err == nil {
+		t.Fatal("expected S3 upload error")
+	}
+	if strings.Contains(err.Error(), accessKey) || strings.Contains(err.Error(), secretKey) {
+		t.Fatalf("error leaked S3 credentials: %v", err)
+	}
+	if !strings.Contains(err.Error(), "[redacted]") {
+		t.Fatalf("error did not record redaction: %v", err)
+	}
+}
+
+func TestRunS3CleansUpWhenReadFails(t *testing.T) {
+	var mu sync.Mutex
+	deletes := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodHead:
+			w.WriteHeader(http.StatusNotFound)
+		case http.MethodPut:
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			w.WriteHeader(http.StatusForbidden)
+		case http.MethodDelete:
+			mu.Lock()
+			deletes++
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+	fx, err := buildFixture(t.TempDir())
+	if err != nil {
+		t.Fatalf("buildFixture: %v", err)
+	}
+	_, err = runS3(t.Context(), objstore.S3Config{
+		Endpoint:  srv.URL,
+		Region:    "us-east-1",
+		Bucket:    "test-bucket",
+		AccessKey: "k",
+		SecretKey: "s",
+		PathStyle: true,
+	}, fx)
+	if err == nil {
+		t.Fatal("expected read failure")
+	}
+	mu.Lock()
+	got := deletes
+	mu.Unlock()
+	if got != 1 {
+		t.Fatalf("delete calls = %d, want 1", got)
+	}
+}
+
 func TestS3ConfigValidation(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -326,6 +408,31 @@ func TestS3ConfigValidation(t *testing.T) {
 			name:    "invalid prefix traversal",
 			env:     map[string]string{EnvS3Bucket: "b", EnvS3Region: "us-east-1", EnvS3Prefix: "a/../b", EnvS3AccessKey: "a", EnvS3SecretKey: "s"},
 			wantErr: EnvS3Prefix,
+		},
+		{
+			name:    "invalid prefix dot segment",
+			env:     map[string]string{EnvS3Bucket: "b", EnvS3Region: "us-east-1", EnvS3Prefix: "a/./b", EnvS3AccessKey: "a", EnvS3SecretKey: "s"},
+			wantErr: EnvS3Prefix,
+		},
+		{
+			name:    "invalid prefix empty segment",
+			env:     map[string]string{EnvS3Bucket: "b", EnvS3Region: "us-east-1", EnvS3Prefix: "a//b", EnvS3AccessKey: "a", EnvS3SecretKey: "s"},
+			wantErr: EnvS3Prefix,
+		},
+		{
+			name:    "invalid bucket query character",
+			env:     map[string]string{EnvS3Bucket: "bad?bucket", EnvS3Region: "us-east-1", EnvS3AccessKey: "a", EnvS3SecretKey: "s"},
+			wantErr: EnvS3Bucket,
+		},
+		{
+			name:    "invalid bucket colon",
+			env:     map[string]string{EnvS3Bucket: "bad:bucket", EnvS3Region: "us-east-1", EnvS3AccessKey: "a", EnvS3SecretKey: "s"},
+			wantErr: EnvS3Bucket,
+		},
+		{
+			name:    "invalid endpoint empty query",
+			env:     map[string]string{EnvS3Bucket: "b", EnvS3Endpoint: "http://127.0.0.1:9000?", EnvS3AccessKey: "a", EnvS3SecretKey: "s"},
+			wantErr: EnvS3Endpoint,
 		},
 		{
 			name:    "invalid path style bool",
@@ -382,6 +489,29 @@ func TestRunCanceledContext(t *testing.T) {
 	cancel()
 	if _, err := Run(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Run(canceled) = %v, want context.Canceled", err)
+	}
+}
+
+func TestRunReportsTempCleanupFailure(t *testing.T) {
+	clearS3BenchEnv(t)
+	old := removeTempDir
+	t.Cleanup(func() { removeTempDir = old })
+	var cleaned string
+	removeTempDir = func(dir string) error {
+		cleaned = dir
+		return errors.New("injected cleanup failure")
+	}
+	t.Cleanup(func() {
+		if cleaned != "" {
+			_ = os.RemoveAll(cleaned)
+		}
+	})
+	results, err := Run(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "injected cleanup failure") {
+		t.Fatalf("Run cleanup error = %v, want injected failure", err)
+	}
+	if len(results) != 3 || cleaned == "" {
+		t.Fatalf("results=%d cleaned=%q", len(results), cleaned)
 	}
 }
 

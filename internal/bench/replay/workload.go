@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/rand/v2"
+	"reflect"
 	"time"
 
 	"github.com/pranav718/sabi/internal/model"
@@ -17,6 +18,7 @@ const (
 	BatchSize     = 1000
 	Seed          = 718
 	spansPerTrace = 4
+	serviceName   = "checkout"
 )
 
 var operations = [...]string{"POST /checkout", "cart.read", "inventory.reserve", "orders.insert"}
@@ -43,8 +45,9 @@ func (w Workload) span(i int) model.Span {
 	start := w.StartNS + int64(n+part*3)*int64(time.Millisecond)
 	s := model.Span{
 		TraceID: traceID(n), SpanID: spanID(i), StartTime: start,
-		Name: operations[part], ServiceName: "checkout", Status: model.StatusOk,
+		Name: operations[part], ServiceName: serviceName, Status: model.StatusOk,
 		Kind: model.SpanKindServer, EndTime: start + int64(12*time.Millisecond),
+		Attributes: []model.Attribute{model.StringAttr("service.name", serviceName)},
 	}
 	if part != 0 {
 		s.Kind = model.SpanKindClient
@@ -72,7 +75,7 @@ func (w Workload) Batch(first int) *collector.ExportTraceServiceRequest {
 	}
 	return &collector.ExportTraceServiceRequest{ResourceSpans: []*trace.ResourceSpans{{
 		Resource: &resource.Resource{Attributes: []*common.KeyValue{{
-			Key: "service.name", Value: &common.AnyValue{Value: &common.AnyValue_StringValue{StringValue: "checkout"}},
+			Key: "service.name", Value: &common.AnyValue{Value: &common.AnyValue_StringValue{StringValue: serviceName}},
 		}}},
 		ScopeSpans: []*trace.ScopeSpans{{Spans: spans}},
 	}}}
@@ -84,9 +87,7 @@ func (w Workload) checkSpan(s model.Span) error {
 		return fmt.Errorf("unexpected span ID %s", s.SpanID)
 	}
 	want := w.span(int(id) - 1)
-	if s.TraceID != want.TraceID || s.ParentSpanID != want.ParentSpanID || s.Name != want.Name ||
-		s.ServiceName != want.ServiceName || s.Kind != want.Kind || s.Status != want.Status ||
-		s.StartTime != want.StartTime || s.EndTime != want.EndTime {
+	if !reflect.DeepEqual(s, want) {
 		return fmt.Errorf("wrong data for span %s", s.SpanID)
 	}
 	return nil

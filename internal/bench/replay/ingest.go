@@ -3,8 +3,10 @@ package replay
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"runtime"
@@ -55,7 +57,8 @@ func httpExporter(client *http.Client, url string) exportFunc {
 			return nil, err
 		}
 		defer res.Body.Close()
-		if res.StatusCode != http.StatusOK || res.Header.Get("Content-Type") != "application/x-protobuf" {
+		mediaType, _, err := mime.ParseMediaType(res.Header.Get("Content-Type"))
+		if res.StatusCode != http.StatusOK || err != nil || mediaType != "application/x-protobuf" {
 			return nil, fmt.Errorf("OTLP HTTP %s (%s)", res.Status, res.Header.Get("Content-Type"))
 		}
 		b, err := io.ReadAll(res.Body)
@@ -71,6 +74,9 @@ func httpExporter(client *http.Client, url string) exportFunc {
 }
 
 func (r *Ingest) send(ctx context.Context, export exportFunc, batch *collector.ExportTraceServiceRequest, n int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	r.Attempted += n
@@ -111,11 +117,9 @@ func (r *Ingest) receive(ctx context.Context, dir string, w Workload) (err error
 		closeErr := e.Close()
 		stats := e.Stats()
 		r.WALSyncs = stats.WALSyncs
-		if err == nil {
-			err = closeErr
-			if stats.Degraded || stats.LastError != "" || stats.WALErrors+stats.FlushErrors+stats.CompactionErrors != 0 {
-				err = fmt.Errorf("engine error: %+v", stats)
-			}
+		err = errors.Join(err, closeErr)
+		if stats.Degraded || stats.LastError != "" || stats.WALErrors+stats.FlushErrors+stats.CompactionErrors != 0 {
+			err = errors.Join(err, fmt.Errorf("engine error: %+v", stats))
 		}
 	}()
 	srv := api.New(e, 256)

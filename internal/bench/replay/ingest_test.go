@@ -28,10 +28,59 @@ func TestPartialSuccess(t *testing.T) {
 			if err := r.send(t.Context(), httpExporter(s.Client(), s.URL), Workload{Rows: 4}.Batch(0), 4); err == nil {
 				t.Fatal("accepted failed batch")
 			}
-			if status == 200 && (r.Accepted != 1 || r.Rejected != 3) || status == 429 && r.Accepted != 0 {
+			if r.Attempted != 4 {
+				t.Fatalf("attempted = %d, want 4", r.Attempted)
+			}
+			if status == 200 && (r.Accepted != 1 || r.Rejected != 3) || status == 429 && (r.Accepted != 0 || r.Rejected != 0) {
 				t.Fatalf("wrong counts: %+v", r)
 			}
 		})
+	}
+}
+
+func TestPartialSuccessEdgeCases(t *testing.T) {
+	for name, resp := range map[string]*collector.ExportTraceServiceResponse{
+		"message without rejection": {PartialSuccess: &collector.ExportTracePartialSuccess{ErrorMessage: "dropped"}},
+		"negative rejection":        {PartialSuccess: &collector.ExportTracePartialSuccess{RejectedSpans: -1}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var r Ingest
+			err := r.send(t.Context(), func(context.Context, *collector.ExportTraceServiceRequest) (*collector.ExportTraceServiceResponse, error) {
+				return resp, nil
+			}, Workload{Rows: 4}.Batch(0), 4)
+			if err == nil {
+				t.Fatalf("accepted invalid partial success: %+v", r)
+			}
+		})
+	}
+}
+
+func TestHTTPExporterAcceptsContentTypeParameters(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/x-protobuf; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer s.Close()
+	var r Ingest
+	if err := r.send(t.Context(), httpExporter(s.Client(), s.URL), Workload{Rows: 4}.Batch(0), 4); err != nil {
+		t.Fatal(err)
+	}
+	if r.Accepted != 4 {
+		t.Fatalf("accepted = %d, want 4", r.Accepted)
+	}
+}
+
+func TestSendCanceledContextCountsNothing(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	var r Ingest
+	called := false
+	err := r.send(ctx, func(context.Context, *collector.ExportTraceServiceRequest) (*collector.ExportTraceServiceResponse, error) {
+		called = true
+		return &collector.ExportTraceServiceResponse{}, nil
+	}, Workload{Rows: 4}.Batch(0), 4)
+	if err == nil || called || r.Attempted != 0 || r.ProtobufBytes != 0 {
+		t.Fatalf("send on canceled context: err=%v called=%v %+v", err, called, r)
 	}
 }
 

@@ -41,3 +41,28 @@ func TestWorkload(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckSpanDetectsDroppedFields(t *testing.T) {
+	w := Workload{Rows: 4, StartNS: 1700000000000000000}
+	span := ingest.NormalizeTraces(w.Batch(0))[0]
+	if err := w.checkSpan(span); err != nil {
+		t.Fatal(err)
+	}
+	for name, mutate := range map[string]func(*model.Span){
+		"resource attribute": func(s *model.Span) { s.Attributes = nil },
+		"status message":     func(s *model.Span) { s.StatusMsg = "changed" },
+		"event":              func(s *model.Span) { s.Events = []model.SpanEvent{{Name: "changed"}} },
+		"link":               func(s *model.Span) { s.Links = []model.SpanLink{{TraceState: "changed"}} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			changed := span
+			changed.Attributes = append([]model.Attribute(nil), span.Attributes...)
+			changed.Events = append([]model.SpanEvent(nil), span.Events...)
+			changed.Links = append([]model.SpanLink(nil), span.Links...)
+			mutate(&changed)
+			if err := w.checkSpan(changed); err == nil {
+				t.Fatalf("accepted span with changed %s", name)
+			}
+		})
+	}
+}

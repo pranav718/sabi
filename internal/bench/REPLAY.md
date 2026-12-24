@@ -20,11 +20,14 @@ across configurations, with unique span IDs within each run.
 Check the exit code and `failures` before using results. A transport error,
 partial rejection or unexpected answer invalidates the run and suppresses
 its throughput and compression ratios. Accepted counts come from OTLP
-responses. After a flush and clean close the harness reopens storage, checks
-total and error counts and one complete trace, then scans every span for
-missing or duplicate IDs, parent links, timing, status, service, kind and
-operation. A clean reopen tests persistence through shutdown. It gives no
-evidence about crash recovery.
+responses. After a flush and clean close the harness reopens storage and
+requires every accepted span to be present in persisted segments, so rows
+that exist only through WAL replay never inflate the validation or hide a
+short compression denominator. It checks total and error counts and one
+complete trace, then scans every span for missing or duplicate IDs, parent
+links, timing, status, service, kind, operation, attributes, status message,
+events and links. A clean reopen tests persistence through shutdown. It gives
+no evidence about crash recovery.
 
 ## Measurement boundaries
 
@@ -37,8 +40,10 @@ evidence about crash recovery.
   `compactions_during_ingest` before drawing conclusions about sustained load.
   Small runs may finish before a single compaction.
 - Compression divides uncompressed OTLP protobuf request bytes by active
-  indexed segment bytes. Total logical file size also includes the WAL and
-  manifest. Sequential IDs and repeated operations affect compressibility.
+  indexed segment bytes. Total logical file size is measured from live files
+  after reopening storage, so temporary or orphaned files removed by that
+  reopen are excluded. It also includes the WAL and manifest. Sequential IDs
+  and repeated operations affect compressibility.
 - Three ordered samples per query time the in-process executor after reopen,
   with maintenance disabled. Allocation deltas are process-wide. The trace
   query can reuse indexes loaded by earlier queries.

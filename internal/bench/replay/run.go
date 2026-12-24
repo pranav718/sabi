@@ -47,6 +47,10 @@ func Run(ctx context.Context, w Workload, protocol, sync string) Result {
 		r.Failure = err.Error()
 		return r
 	}
+	if r.DurationNS <= 0 {
+		r.Failure = fmt.Sprintf("non-positive ingest duration: %d ns", r.DurationNS)
+		return r
+	}
 	r.Valid = true
 	r.SpansPerSecond = float64(r.Accepted) / time.Duration(r.DurationNS).Seconds()
 	r.Compression = float64(r.ProtobufBytes) / float64(r.SegmentBytes)
@@ -68,7 +72,39 @@ func (r *Result) run(ctx context.Context, w Workload) (err error) {
 	if r.Accepted != w.Rows {
 		return fmt.Errorf("accepted %d/%d spans", r.Accepted, w.Rows)
 	}
-	err = filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+	return r.reopen(ctx, dir, w)
+}
+
+func (r *Result) reopen(ctx context.Context, dir string, w Workload) (err error) {
+	e, err := storage.Open(dir, storage.Options{DisableBackgroundCompaction: true})
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, e.Close()) }()
+	if r.DiskBytes, err = diskBytes(dir); err != nil {
+		return err
+	}
+	r.SegmentBytes = e.Stats().LocalBytes
+	if r.SegmentBytes <= 0 {
+		return errors.New("no persisted segments")
+	}
+	persisted, err := persistedSpanRows(dir)
+	if err != nil {
+		return err
+	}
+	if persisted != uint64(w.Rows) {
+		return fmt.Errorf("persisted %d/%d spans in segments", persisted, w.Rows)
+	}
+	if err := r.measure(ctx, w, query.NewExecutor(e)); err != nil {
+		return err
+	}
+	r.Verified, err = w.audit(ctx, e)
+	return err
+}
+
+func diskBytes(dir string) (int64, error) {
+	var total int64
+	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil || entry.IsDir() {
 			return err
 		}
@@ -76,27 +112,33 @@ func (r *Result) run(ctx context.Context, w Workload) (err error) {
 		if err != nil {
 			return err
 		}
-		r.DiskBytes += info.Size()
+		total += info.Size()
 		return nil
 	})
-	if err != nil {
-		return err
-	}
+	return total, err
+}
 
-	e, err := storage.Open(dir, storage.Options{DisableBackgroundCompaction: true})
+func persistedSpanRows(dir string) (uint64, error) {
+	segmentsDir := filepath.Join(dir, "segments")
+	entries, err := os.ReadDir(segmentsDir)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	defer func() { err = errors.Join(err, e.Close()) }()
-	r.SegmentBytes = e.Stats().LocalBytes
-	if r.SegmentBytes <= 0 {
-		return errors.New("no persisted segments")
+	var rows uint64
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		sr, err := storage.OpenSegment(filepath.Join(segmentsDir, entry.Name()))
+		if err != nil {
+			return 0, err
+		}
+		rows += uint64(sr.Meta().SpanCount)
+		if err := sr.Close(); err != nil {
+			return 0, err
+		}
 	}
-	if err := r.measure(ctx, w, query.NewExecutor(e)); err != nil {
-		return err
-	}
-	r.Verified, err = w.audit(ctx, e)
-	return err
+	return rows, nil
 }
 
 func (w Workload) audit(ctx context.Context, e *storage.Engine) (int, error) {
@@ -152,7 +194,7 @@ func (r *Result) measure(ctx context.Context, w Workload, exec *query.Executor) 
 				Query: q, NS: elapsed.Nanoseconds(), Allocations: after.Mallocs - before.Mallocs,
 				Bytes: after.TotalAlloc - before.TotalAlloc, Matched: res.Matched, Expected: want,
 			})
-			if res.Matched != want || res.Truncated || res.Approximate {
+			if res.Matched != want || res.Truncated || res.Approximate || res.Summarized {
 				return fmt.Errorf("%s: expected %d exact matches, got %d", q, want, res.Matched)
 			}
 			if q != lookup {

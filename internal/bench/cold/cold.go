@@ -67,9 +67,11 @@ type Result struct {
 	Warm             ReadMetrics   `json:"warm,omitzero"`
 }
 
+var removeTempDir = os.RemoveAll
+
 // Run benchmarks fresh and warm index cold trace reads across local,
 // local simulated-latency, and optional opt-in S3 backends.
-func Run(ctx context.Context) ([]Result, error) {
+func Run(ctx context.Context) (results []Result, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -83,7 +85,11 @@ func Run(ctx context.Context) ([]Result, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cold bench: create temp dir: %w", err)
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() {
+		if rmErr := removeTempDir(tmpDir); rmErr != nil {
+			err = errors.Join(err, fmt.Errorf("cold bench: remove temp dir: %w", rmErr))
+		}
+	}()
 
 	fx, err := buildFixture(tmpDir)
 	if err != nil {
@@ -105,7 +111,7 @@ func Run(ctx context.Context) ([]Result, error) {
 		return nil, fmt.Errorf("cold bench: %s: %w", BackendLocalLatency, err)
 	}
 
-	results := []Result{localRes, latRes}
+	results = []Result{localRes, latRes}
 	if !s3Enabled {
 		results = append(results, Result{
 			Backend:    BackendS3,
@@ -355,12 +361,14 @@ func loadS3Config(lookup func(string) (string, bool)) (objstore.S3Config, bool, 
 		return objstore.S3Config{}, false, nil
 	}
 
-	if strings.ContainsAny(bucket, "/\\ \t\r\n") {
-		return objstore.S3Config{}, false, fmt.Errorf("cold bench s3 config: %s contains invalid characters", EnvS3Bucket)
+	for i := 0; i < len(bucket); i++ {
+		if c := bucket[i]; c <= ' ' || c == 0x7f || strings.ContainsRune("/\\?#:", rune(c)) {
+			return objstore.S3Config{}, false, fmt.Errorf("cold bench s3 config: %s contains invalid characters", EnvS3Bucket)
+		}
 	}
 	if endpoint != "" {
 		u, err := url.Parse(endpoint)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.RawQuery != "" || u.Fragment != "" {
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 			return objstore.S3Config{}, false, fmt.Errorf("cold bench s3 config: %s must be an http or https URL with a host", EnvS3Endpoint)
 		}
 		if u.User != nil {
@@ -374,12 +382,15 @@ func loadS3Config(lookup func(string) (string, bool)) (objstore.S3Config, bool, 
 		return objstore.S3Config{}, false, fmt.Errorf("cold bench s3 config: both %s and %s are required", EnvS3AccessKey, EnvS3SecretKey)
 	}
 
+	trimmedPrefix := strings.Trim(prefix, "/")
 	if strings.ContainsRune(prefix, '\\') || strings.ContainsRune(prefix, 0) {
 		return objstore.S3Config{}, false, fmt.Errorf("cold bench s3 config: %s is invalid", EnvS3Prefix)
 	}
-	for _, seg := range strings.Split(prefix, "/") {
-		if seg == ".." {
-			return objstore.S3Config{}, false, fmt.Errorf("cold bench s3 config: %s must not contain '..'", EnvS3Prefix)
+	if trimmedPrefix != "" {
+		for _, seg := range strings.Split(trimmedPrefix, "/") {
+			if seg == "" || seg == "." || seg == ".." {
+				return objstore.S3Config{}, false, fmt.Errorf("cold bench s3 config: %s must not contain '.', '..' or empty path segments", EnvS3Prefix)
+			}
 		}
 	}
 
@@ -396,7 +407,7 @@ func loadS3Config(lookup func(string) (string, bool)) (objstore.S3Config, bool, 
 		Endpoint:  endpoint,
 		Region:    region,
 		Bucket:    bucket,
-		Prefix:    strings.Trim(prefix, "/"),
+		Prefix:    trimmedPrefix,
 		AccessKey: accessKey,
 		SecretKey: secretKey,
 		PathStyle: pathStyle,
