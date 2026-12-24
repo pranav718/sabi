@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -239,6 +240,22 @@ func (e *Engine) FindTraceLogsContext(ctx context.Context, traceID model.TraceID
 	}
 
 	sortTraceLogs(out)
+	if len(out) == 0 && e.archiveSummary != nil && e.archiveSummary.HasDroppedLogs {
+		omitted, uncertain := e.archiveSummary.TraceStatus(traceID)
+		if omitted {
+			return nil, ErrTraceSummarized
+		}
+		if uncertain {
+			spans, fErr := e.FindTraceLimitContext(ctx, traceID, 1)
+			if fErr != nil && !errors.Is(fErr, ErrTraceLimit) {
+				return nil, fErr
+			}
+			if errors.Is(fErr, ErrTraceLimit) || len(spans) > 0 {
+				return nil, nil
+			}
+			return nil, ErrTraceUncertainInSummary
+		}
+	}
 	return out, nil
 }
 

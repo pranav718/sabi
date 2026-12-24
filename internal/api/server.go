@@ -127,3 +127,7 @@ func (s requestStore) QuerySpansLimit(start, end int64, expr *index.Expr, limit 
 func (s requestStore) QueryTraceLogs(ids []model.TraceID, limit int) ([]model.LogRecord, int, error) {
 	return s.engine.QueryTraceLogsContext(s.ctx, ids, limit)
 }
+
+func (s requestStore) ArchiveSummaryData() (model.SummaryData, bool, error) {
+	return s.engine.ArchiveSummaryDataContext(s.ctx)
+}

@@ -311,3 +311,72 @@ func TestCLIArchiveValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestCLISummarizedArchiveOutputAndGuard(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+
+	now := time.Now().UTC().Truncate(time.Minute)
+	base := now.Add(-2 * time.Hour)
+	srcDir := t.TempDir()
+	dstDir := t.TempDir()
+	srcStore, err := objstore.NewLocalStore(srcDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dstStore, err := objstore.NewLocalStore(dstDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := storage.Open(t.TempDir(), storage.Options{
+		SyncMode:                    wal.SyncOff,
+		FlushBytes:                  1 << 20,
+		FlushInterval:               time.Hour,
+		ColdTierAfter:               time.Hour,
+		ObjStore:                    srcStore,
+		DisableBackgroundCompaction: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	droppedTID := model.TraceID{0xca, 0x01}
+	var spans []model.Span
+	for i := range 12 {
+		ts := base.Add(time.Duration(i) * time.Second).UnixNano()
+		spans = append(spans, model.Span{
+			TraceID: model.TraceID{0xca, byte(i + 1)}, SpanID: model.SpanID{1},
+			ServiceName: "web", Name: "GET /", StartTime: ts, EndTime: ts + int64((10+i)*int(time.Millisecond)),
+			Status: model.StatusOk,
+		})
+	}
+	if err := eng.WriteSpans(t.Context(), spans); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.TierColdSegments(t.Context(), now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.PublishArchiveCatalog(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	storeID := eng.StoreID()
+	_ = eng.Close()
+
+	if _, err := storage.BuildSummarizedArchive(t.Context(), storage.SummaryArchiveConfig{
+		SourceStore: srcStore, SourceStoreID: storeID, TargetStore: dstStore,
+	}); err != nil {
+		t.Fatalf("BuildSummarizedArchive: %v", err)
+	}
+
+	out, err := runCLICmd(t.Context(), "query", "--archive", dstDir, "| p95(duration)")
+	if err != nil {
+		t.Fatalf("cli p95 on summarized archive: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "summarized=true") || !strings.Contains(out, "approximate=true") || !strings.Contains(out, "MAX_REL_ERR") {
+		t.Fatalf("expected summarized/approximate/bounds in CLI output, got:\n%s", out)
+	}
+	if _, err := runCLICmd(t.Context(), "trace", "--archive", dstDir, droppedTID.String()); err == nil || !strings.Contains(err.Error(), "HTTP 410") {
+		t.Fatalf("expected HTTP 410 on dropped trace lookup, got %v", err)
+	}
+}

@@ -17,8 +17,9 @@ import (
 )
 
 const (
-	ArchiveSegmentFormat  = "sabicol/v1"
-	ArchiveCatalogVersion = 1
+	ArchiveSegmentFormat         = "sabicol/v1"
+	ArchiveCatalogVersion        = 1
+	ArchiveCatalogSummaryVersion = 2
 
 	maxArchivePointerBytes = 1 << 20
 	maxArchiveCatalogBytes = 64 << 20
@@ -71,16 +72,26 @@ func (s ArchiveSegment) manifestSegment() ManifestSegment {
 	}
 }
 
+type ArchiveSummaryRef struct {
+	SummaryKey       string `json:"summary_key"`
+	SummaryCRC32     uint32 `json:"summary_crc32"`
+	SourceCatalogKey string `json:"source_catalog_key,omitempty"`
+	SourceGeneration uint64 `json:"source_generation,omitempty"`
+	WindowStart      int64  `json:"window_start"`
+	WindowEnd        int64  `json:"window_end"`
+}
+
 type ArchiveCatalog struct {
-	Version       uint32           `json:"version"`
-	StoreID       string           `json:"store_id,omitempty"`
-	Generation    uint64           `json:"generation"`
-	PublishedAt   int64            `json:"published_at"`
-	ExpiresAt     int64            `json:"expires_at,omitempty"`
-	SegmentFormat string           `json:"segment_format"`
-	MinTime       int64            `json:"min_time"`
-	MaxTime       int64            `json:"max_time"`
-	Segments      []ArchiveSegment `json:"segments"`
+	Version       uint32             `json:"version"`
+	StoreID       string             `json:"store_id,omitempty"`
+	Generation    uint64             `json:"generation"`
+	PublishedAt   int64              `json:"published_at"`
+	ExpiresAt     int64              `json:"expires_at,omitempty"`
+	SegmentFormat string             `json:"segment_format"`
+	MinTime       int64              `json:"min_time"`
+	MaxTime       int64              `json:"max_time"`
+	Segments      []ArchiveSegment   `json:"segments"`
+	Summary       *ArchiveSummaryRef `json:"summary,omitempty"`
 }
 
 type ArchivePointer struct {
@@ -105,6 +116,20 @@ func ArchiveCatalogVersionKey(storeID string, gen uint64) string {
 		return fmt.Sprintf("catalog/versions/v-%020d.json", gen)
 	}
 	return fmt.Sprintf("stores/%s/catalog/versions/v-%020d.json", storeID, gen)
+}
+
+func ArchiveSummaryVersionKey(storeID string, gen uint64) string {
+	if storeID == "" {
+		return fmt.Sprintf("catalog/summaries/v-%020d.json", gen)
+	}
+	return fmt.Sprintf("stores/%s/catalog/summaries/v-%020d.json", storeID, gen)
+}
+
+func ArchiveCatalogPointerVersionKey(storeID string, gen uint64) string {
+	if storeID == "" {
+		return fmt.Sprintf("catalog/versions/v-%020d.ptr.json", gen)
+	}
+	return fmt.Sprintf("stores/%s/catalog/versions/v-%020d.ptr.json", storeID, gen)
 }
 
 func archiveCatalogVersionsPrefix(storeID string) string {
@@ -414,6 +439,12 @@ func (e *Engine) pruneArchiveCatalogVersionsLocked(ctx context.Context, now time
 		return nil
 	}
 
+	unlock, err := acquireTargetBuildLock(e.opts.ObjStore, e.storeID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	curPtr, err := readArchivePointer(ctx, e.opts.ObjStore, e.storeID)
 	if err != nil {
 		if errors.Is(err, ErrArchiveNotFound) {
@@ -459,9 +490,24 @@ func (e *Engine) pruneArchiveCatalogVersionsLocked(ctx context.Context, now time
 			}
 		}
 	}
+	deleteSafeVersion := func(v versionObj) {
+		latestPtr, ptrErr := readArchivePointer(ctx, e.opts.ObjStore, e.storeID)
+		if ptrErr != nil {
+			if firstErr == nil {
+				firstErr = ptrErr
+			}
+			return
+		}
+		if v.gen == latestPtr.Generation || v.gen >= activeGen {
+			return
+		}
+		deleteVersion(v.key)
+		deleteVersion(ArchiveCatalogPointerVersionKey(e.storeID, v.gen))
+		deleteVersion(ArchiveSummaryVersionKey(e.storeID, v.gen))
+	}
 
 	for _, v := range superseded[keepByCount:] {
-		deleteVersion(v.key)
+		deleteSafeVersion(v)
 	}
 	if e.opts.CatalogTTL > 0 {
 		nowNano := now.UnixNano()
@@ -481,7 +527,7 @@ func (e *Engine) pruneArchiveCatalogVersionsLocked(ctx context.Context, now time
 				continue
 			}
 			if cat.ExpiresAt > 0 && nowNano >= cat.ExpiresAt {
-				deleteVersion(v.key)
+				deleteSafeVersion(v)
 			}
 		}
 	}
@@ -518,7 +564,7 @@ func readArchivePointer(ctx context.Context, store objstore.Store, storeID strin
 	if err := json.Unmarshal(raw, &ptr); err != nil {
 		return nil, fmt.Errorf("%w: invalid pointer json: %v", ErrArchiveCorrupt, err)
 	}
-	if ptr.Version != ArchiveCatalogVersion {
+	if ptr.Version != ArchiveCatalogVersion && ptr.Version != ArchiveCatalogSummaryVersion {
 		return nil, fmt.Errorf("%w: unsupported pointer version %d", ErrArchiveCorrupt, ptr.Version)
 	}
 	if ptr.StoreID != storeID {
@@ -579,17 +625,11 @@ func OpenArchiveCatalog(ctx context.Context, store objstore.Store, storeID strin
 	if err := json.Unmarshal(catBytes, &cat); err != nil {
 		return nil, fmt.Errorf("%w: invalid catalog json: %v", ErrArchiveCorrupt, err)
 	}
-	if cat.Version != ArchiveCatalogVersion {
-		return nil, fmt.Errorf("%w: unsupported catalog version %d", ErrArchiveCorrupt, cat.Version)
+	if err := validateArchiveCatalog(&cat, storeID, ptr.Generation); err != nil {
+		return nil, err
 	}
-	if cat.StoreID != storeID {
-		return nil, fmt.Errorf("%w: catalog store_id %q != %q", ErrArchiveCorrupt, cat.StoreID, storeID)
-	}
-	if cat.Generation != ptr.Generation {
-		return nil, fmt.Errorf("%w: catalog generation %d != pointer generation %d", ErrArchiveCorrupt, cat.Generation, ptr.Generation)
-	}
-	if cat.SegmentFormat != ArchiveSegmentFormat {
-		return nil, fmt.Errorf("%w: unsupported segment format %q", ErrArchiveCorrupt, cat.SegmentFormat)
+	if cat.Version != ptr.Version {
+		return nil, fmt.Errorf("%w: catalog version %d != pointer version %d", ErrArchiveCorrupt, cat.Version, ptr.Version)
 	}
 	if cat.PublishedAt != ptr.PublishedAt || cat.ExpiresAt != ptr.ExpiresAt {
 		return nil, fmt.Errorf("%w: catalog timestamps mismatch pointer", ErrArchiveCorrupt)
@@ -597,18 +637,47 @@ func OpenArchiveCatalog(ctx context.Context, store objstore.Store, storeID strin
 	if cat.ExpiresAt > 0 && now.UnixNano() >= cat.ExpiresAt {
 		return nil, fmt.Errorf("%w: generation %d expired", ErrArchiveExpired, cat.Generation)
 	}
+	return &cat, nil
+}
+
+func validateArchiveCatalog(cat *ArchiveCatalog, storeID string, gen uint64) error {
+	wantVersion := uint32(ArchiveCatalogVersion)
+	if cat.Summary != nil {
+		wantVersion = ArchiveCatalogSummaryVersion
+	}
+	if cat.Version != wantVersion {
+		return fmt.Errorf("%w: unsupported catalog version %d", ErrArchiveCorrupt, cat.Version)
+	}
+	if cat.StoreID != storeID {
+		return fmt.Errorf("%w: catalog store_id %q != %q", ErrArchiveCorrupt, cat.StoreID, storeID)
+	}
+	if cat.Generation != gen {
+		return fmt.Errorf("%w: catalog generation %d != expected generation %d", ErrArchiveCorrupt, cat.Generation, gen)
+	}
+	if cat.SegmentFormat != ArchiveSegmentFormat {
+		return fmt.Errorf("%w: unsupported segment format %q", ErrArchiveCorrupt, cat.SegmentFormat)
+	}
 	for i, seg := range cat.Segments {
 		if seg.ObjectKey == "" {
-			return nil, fmt.Errorf("%w: segment %d missing object_key", ErrArchiveCorrupt, seg.ID)
+			return fmt.Errorf("%w: segment %d missing object_key", ErrArchiveCorrupt, seg.ID)
 		}
 		if seg.Format != ArchiveSegmentFormat {
-			return nil, fmt.Errorf("%w: segment %d unsupported format %q", ErrArchiveCorrupt, seg.ID, seg.Format)
+			return fmt.Errorf("%w: segment %d unsupported format %q", ErrArchiveCorrupt, seg.ID, seg.Format)
 		}
 		if i > 0 && seg.ID <= cat.Segments[i-1].ID {
-			return nil, fmt.Errorf("%w: segments not strictly sorted by id", ErrArchiveCorrupt)
+			return fmt.Errorf("%w: segments not strictly sorted by id", ErrArchiveCorrupt)
 		}
 	}
-	return &cat, nil
+	if cat.Summary != nil {
+		wantSummaryKey := ArchiveSummaryVersionKey(storeID, gen)
+		if cat.Summary.SummaryKey != wantSummaryKey {
+			return fmt.Errorf("%w: catalog summary_key %q != %q", ErrArchiveCorrupt, cat.Summary.SummaryKey, wantSummaryKey)
+		}
+		if cat.Summary.WindowStart > cat.Summary.WindowEnd {
+			return fmt.Errorf("%w: invalid summary window [%d, %d]", ErrArchiveCorrupt, cat.Summary.WindowStart, cat.Summary.WindowEnd)
+		}
+	}
+	return nil
 }
 
 func OpenColdSegmentReader(store objstore.Store, cat *ArchiveCatalog, seg ArchiveSegment, now func() time.Time) *ColdSegmentReader {

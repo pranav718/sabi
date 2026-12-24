@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 )
 
 type LocalStore struct {
@@ -49,6 +50,36 @@ func NewReadOnlyLocalStore(root string) (*LocalStore, error) {
 		return nil, err
 	}
 	return &LocalStore{root: resolved, readOnly: true}, nil
+}
+
+func (l *LocalStore) Root() string {
+	return l.root
+}
+
+// LockFile acquires an exclusive advisory file lock for key inside a writable LocalStore.
+func (l *LocalStore) LockFile(key string) (func(), error) {
+	if l.readOnly {
+		return nil, ErrReadOnly
+	}
+	full, err := l.resolve(key)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		return nil, fmt.Errorf("create archive lock dir: %w", err)
+	}
+	f, err := os.OpenFile(full, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open archive lock file: %w", err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("lock archive file: %w", err)
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
 }
 
 func (l *LocalStore) resolve(key string) (string, error) {

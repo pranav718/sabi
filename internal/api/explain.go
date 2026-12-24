@@ -114,6 +114,11 @@ func (s *Server) automaticBaseline(ctx context.Context, target *trace.TraceTree)
 	if root.ServiceName == "" || root.Name == "" || root.StartTime <= 0 {
 		return nil, nil, []string{"cannot compare without a root service, operation and start time"}
 	}
+	if sum, ok, err := s.engine.ArchiveSummaryDataContext(ctx); err != nil {
+		return nil, nil, []string{"baseline lookup failed: " + err.Error()}
+	} else if ok && sum.DroppedTraces > 0 {
+		return nil, nil, []string{"baseline comparison skipped on summarized archive: routine requests omitted"}
+	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	since := max(0, root.StartTime-int64(15*time.Minute))

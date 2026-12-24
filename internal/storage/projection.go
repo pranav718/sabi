@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"time"
 
 	"github.com/pranav718/sabi/internal/encoding"
 	"github.com/pranav718/sabi/internal/index"
@@ -57,6 +58,19 @@ func (e *Engine) ServiceNamesContext(ctx context.Context, start, end int64) ([]s
 	if err := e.projectSpans(ctx, start, end, nil, &p); err != nil {
 		return nil, err
 	}
+	if e.archiveSummary != nil && e.archiveSummary.DroppedTraces > 0 {
+		for i := range e.archiveSummary.Buckets {
+			b := &e.archiveSummary.Buckets[i]
+			if b.Service == "" || b.SpanCount == 0 {
+				continue
+			}
+			bStart := max(b.MinuteNS, e.archiveSummary.WindowStart)
+			bEnd := min(b.MinuteNS+int64(time.Minute)-1, e.archiveSummary.WindowEnd)
+			if (start == 0 || bEnd >= start) && (end == 0 || bStart <= end) {
+				p.services[b.Service] = struct{}{}
+			}
+		}
+	}
 	names := make([]string, 0, len(p.services))
 	for name := range p.services {
 		names = append(names, name)
@@ -66,6 +80,10 @@ func (e *Engine) ServiceNamesContext(ctx context.Context, start, end int64) ([]s
 }
 
 func (e *Engine) TopologySpansContext(ctx context.Context, start, end int64) ([]model.Span, error) {
+	if e.archiveSummary != nil && e.archiveSummary.DroppedTraces > 0 &&
+		(start == 0 || start <= e.archiveSummary.WindowEnd) && (end == 0 || end >= e.archiveSummary.WindowStart) {
+		return nil, ErrSummaryQueryUnsupported
+	}
 	p := projectedSpans{kind: projectTopology}
 	if err := e.projectSpans(ctx, start, end, nil, &p); err != nil {
 		return nil, err

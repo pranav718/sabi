@@ -372,9 +372,12 @@ func runQuery(ctx context.Context, out io.Writer, client apiClient, q, metric st
 		Join   *wire.LogJoin   `json:"join"`
 		Spans  []wire.SpanData `json:"spans"`
 		Groups []struct {
-			Group string `json:"group"`
-			Count int    `json:"count"`
-			Value any    `json:"value"`
+			Group       string  `json:"group"`
+			Count       int     `json:"count"`
+			Value       any     `json:"value"`
+			Low         any     `json:"low"`
+			High        any     `json:"high"`
+			MaxRelError float64 `json:"max_rel_error"`
 		} `json:"groups"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -391,21 +394,47 @@ func runQuery(ctx context.Context, out io.Writer, client apiClient, q, metric st
 	}
 	tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
 	if resp.Groups != nil {
-		if _, err := fmt.Fprintf(out, "matched=%d groups=%d\n", resp.Matched, len(resp.Groups)); err != nil {
+		header := fmt.Sprintf("matched=%d groups=%d", resp.Matched, len(resp.Groups))
+		if resp.Summarized {
+			header += " summarized=true"
+		}
+		if resp.Approximate {
+			header += " approximate=true"
+		}
+		if _, err := fmt.Fprintln(out, header); err != nil {
 			return err
 		}
-		fmt.Fprintln(tw, "GROUP\tCOUNT\tVALUE")
+		hasBounds := false
+		for _, g := range resp.Groups {
+			if g.Low != nil && g.High != nil {
+				hasBounds = true
+				break
+			}
+		}
+		if hasBounds {
+			fmt.Fprintln(tw, "GROUP\tCOUNT\tVALUE\tLOW\tHIGH\tMAX_REL_ERR")
+		} else {
+			fmt.Fprintln(tw, "GROUP\tCOUNT\tVALUE")
+		}
 		for _, g := range resp.Groups {
 			name := g.Group
 			if name == "" {
 				name = "*"
 			}
-			fmt.Fprintf(tw, "%s\t%d\t%v\n", name, g.Count, g.Value)
+			if hasBounds {
+				fmt.Fprintf(tw, "%s\t%d\t%v\t%v\t%v\t%g\n", name, g.Count, g.Value, g.Low, g.High, g.MaxRelError)
+			} else {
+				fmt.Fprintf(tw, "%s\t%d\t%v\n", name, g.Count, g.Value)
+			}
 		}
 		return tw.Flush()
 	}
 
-	if _, err := fmt.Fprintf(out, "matched=%d showing=%d\n", resp.Matched, len(resp.Spans)); err != nil {
+	header := fmt.Sprintf("matched=%d showing=%d", resp.Matched, len(resp.Spans))
+	if resp.Summarized {
+		header += " summarized=true"
+	}
+	if _, err := fmt.Fprintln(out, header); err != nil {
 		return err
 	}
 	fmt.Fprintln(tw, "TRACE_ID\tSERVICE\tNAME\tSTATUS\tDURATION")
