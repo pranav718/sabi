@@ -152,21 +152,20 @@ func (c apiClient) fetch(ctx context.Context, pathAndQuery string) ([]byte, erro
 }
 
 func formatDurationNS(ns int64) string {
-	abs := float64(ns)
-	if ns < 0 && ns != math.MinInt64 {
-		abs = float64(-ns)
-	} else if ns == math.MinInt64 {
-		abs = -float64(ns)
-	}
+	return formatDurationValue(float64(ns))
+}
+
+func formatDurationValue(ns float64) string {
+	abs := math.Abs(ns)
 	switch {
 	case abs >= 1e9:
-		return fmt.Sprintf("%.2fs", float64(ns)/1e9)
+		return fmt.Sprintf("%.2fs", ns/1e9)
 	case abs >= 1e6:
-		return fmt.Sprintf("%.2fms", float64(ns)/1e6)
+		return fmt.Sprintf("%.2fms", ns/1e6)
 	case abs >= 1e3:
-		return fmt.Sprintf("%.1fus", float64(ns)/1e3)
+		return fmt.Sprintf("%.1fus", ns/1e3)
 	default:
-		return fmt.Sprintf("%dns", ns)
+		return strconv.FormatFloat(ns, 'f', -1, 64) + "ns"
 	}
 }
 
@@ -276,7 +275,9 @@ func newQueryCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "query [SabiQL]",
 		Short: "Execute a SabiQL search or aggregation query",
-		Args:  cobra.MaximumNArgs(1),
+		Example: `  sabi query 'status=error | bucket(1m) count() by service' --since 1h
+  sabi query '| bucket(30s) p95(duration)' --since 15m --json`,
+		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			q := ""
 			if len(args) == 1 {
@@ -287,7 +288,7 @@ func newQueryCmd() *cobra.Command {
 	}
 	addClientFlags(cmd)
 	cmd.Flags().DurationVar(&since, "since", 0, "Look back duration from now (e.g. 15m, 1h)")
-	cmd.Flags().IntVar(&limit, "limit", 0, "Maximum spans to return (0 uses server/query limit)")
+	cmd.Flags().IntVar(&limit, "limit", 0, "Maximum spans, groups or series to return (0 uses server/query limit)")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Print raw JSON response")
 	return cmd
 }
@@ -319,9 +320,9 @@ func runQuery(ctx context.Context, out io.Writer, client apiClient, q string, si
 	}
 
 	var resp struct {
-		Matched int             `json:"matched"`
-		Spans   []wire.SpanData `json:"spans"`
-		Groups  []struct {
+		wire.TimeSeries
+		Spans  []wire.SpanData `json:"spans"`
+		Groups []struct {
 			Group string `json:"group"`
 			Count int    `json:"count"`
 			Value any    `json:"value"`
@@ -333,6 +334,9 @@ func runQuery(ctx context.Context, out io.Writer, client apiClient, q string, si
 		return err
 	}
 
+	if resp.Series != nil {
+		return writeTimeSeries(out, resp.TimeSeries)
+	}
 	tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
 	if resp.Groups != nil {
 		if _, err := fmt.Fprintf(out, "matched=%d groups=%d\n", resp.Matched, len(resp.Groups)); err != nil {
