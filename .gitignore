@@ -18,11 +18,6 @@ coverage.html
 /data/
 *.wal
 
-# Web frontend build artifacts
-web/node_modules/
-web/.next/
-web/out/
-
 # Editor and OS files
 .DS_Store
 .idea/

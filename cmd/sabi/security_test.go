@@ -189,9 +189,8 @@ func TestServeAuthAndTLS(t *testing.T) {
 			t.Errorf("%s: got %s, challenge %q, want %d", path, res.Status, res.Header.Get("WWW-Authenticate"), want)
 		}
 	}
-	for _, path := range []string{"/healthz", "/", "/app.js", "/styles.css", "/assets/app.js"} {
-		checkHTTP(t, "GET", addr.api, path, "", 200)
-	}
+	checkHTTP(t, "GET", addr.api, "/healthz", "", 200)
+	checkHTTP(t, "GET", addr.api, "/", "", 404)
 	for _, tc := range []struct {
 		name, header string
 		httpStatus   int
