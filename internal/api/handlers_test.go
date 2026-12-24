@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -861,5 +862,156 @@ func TestSearchJoinLogs(t *testing.T) {
 	get(t, s, path+"&limit=1", 200, &result)
 	if result.Matched != 3 || !result.Join.SpansTruncated || result.Join.SelectedSpans != 1 {
 		t.Fatal(result)
+	}
+}
+
+func TestSummarizedArchiveAPI(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Minute)
+	base := now.Add(-2 * time.Hour)
+
+	srcStore, err := objstore.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dstStore, err := objstore.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := storage.Open(t.TempDir(), storage.Options{
+		SyncMode:                    wal.SyncOff,
+		FlushBytes:                  1 << 20,
+		FlushInterval:               time.Hour,
+		ColdTierAfter:               time.Hour,
+		ObjStore:                    srcStore,
+		Now:                         func() time.Time { return now },
+		DisableBackgroundCompaction: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var spans []model.Span
+	droppedTID := model.TraceID{0xaa, 0x01}
+	errTID := model.TraceID{0xbb, 0x01}
+	for i := range 15 {
+		tid := model.TraceID{0xaa, byte(i + 1)}
+		ts := base.Add(time.Duration(i) * time.Second).UnixNano()
+		spans = append(spans, model.Span{
+			TraceID: tid, SpanID: model.SpanID{1}, ServiceName: "web", Name: "GET /home",
+			StartTime: ts, EndTime: ts + int64((10+i)*int(time.Millisecond)), Status: model.StatusOk,
+			Attributes: []model.Attribute{model.IntAttr("tenant.id", int64(i))},
+		})
+	}
+	spans = append(spans, model.Span{
+		TraceID: errTID, SpanID: model.SpanID{1}, ServiceName: "web", Name: "GET /home",
+		StartTime: base.Add(30 * time.Second).UnixNano(), EndTime: base.Add(30*time.Second + 80*time.Millisecond).UnixNano(),
+		Status: model.StatusError,
+	})
+	if err := eng.WriteSpans(ctx, spans); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.WriteLogs(ctx, []model.LogRecord{
+		{
+			Timestamp: base.Add(15 * time.Second).UnixNano(), TraceID: droppedTID, SpanID: model.SpanID{1},
+			ServiceName: "web", Body: "dropped log in window",
+		},
+		{
+			Timestamp: base.Add(35 * time.Second).UnixNano(), TraceID: model.TraceID{0xaa, 0x02}, SpanID: model.SpanID{1},
+			ServiceName: "web", Body: "retained log after window",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.TierColdSegments(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.PublishArchiveCatalog(ctx); err != nil {
+		t.Fatal(err)
+	}
+	storeID := eng.StoreID()
+	_ = eng.Close()
+
+	if _, err := storage.BuildSummarizedArchive(ctx, storage.SummaryArchiveConfig{
+		SourceStore: srcStore, SourceStoreID: storeID, TargetStore: dstStore,
+		Now: func() time.Time { return now },
+	}); err != nil {
+		t.Fatalf("BuildSummarizedArchive: %v", err)
+	}
+	arch, err := storage.OpenArchive(ctx, dstStore, storage.ArchiveOptions{StoreID: storeID, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := New(arch, 4)
+	t.Cleanup(func() {
+		s.Close()
+		_ = arch.Close()
+	})
+
+	// Exact count reports summarized=true, approximate omitted.
+	var cntResp map[string]any
+	get(t, s, "/api/search?q="+url.QueryEscape("| count()"), 200, &cntResp)
+	if cntResp["summarized"] != true || cntResp["approximate"] != nil || cntResp["matched"] != float64(16) {
+		t.Fatalf("unexpected exact count response: %+v", cntResp)
+	}
+
+	// Percentile reports summarized=true, approximate=true, summary_window, and low/high/max_rel_error bounds.
+	var pctResp struct {
+		Matched       int       `json:"matched"`
+		Summarized    bool      `json:"summarized"`
+		Approximate   bool      `json:"approximate"`
+		SummaryWindow *[2]int64 `json:"summary_window"`
+		Groups        []struct {
+			Value       float64 `json:"value"`
+			Low         float64 `json:"low"`
+			High        float64 `json:"high"`
+			MaxRelError float64 `json:"max_rel_error"`
+		} `json:"groups"`
+	}
+	get(t, s, "/api/search?q="+url.QueryEscape("| p95(duration)"), 200, &pctResp)
+	if !pctResp.Summarized || !pctResp.Approximate || pctResp.SummaryWindow == nil || len(pctResp.Groups) != 1 ||
+		pctResp.Groups[0].Low <= 0 || pctResp.Groups[0].High < pctResp.Groups[0].Low || pctResp.Groups[0].MaxRelError != 0.05 {
+		t.Fatalf("unexpected percentile response: %+v", pctResp)
+	}
+
+	// Bucketed percentile includes summarized/approximate flags and point bounds.
+	var tsResp wire.TimeSeries
+	get(t, s, "/api/search?start="+url.QueryEscape(strconv.FormatInt(base.UnixNano(), 10))+
+		"&end="+url.QueryEscape(strconv.FormatInt(base.Add(2*time.Minute).UnixNano(), 10))+
+		"&q="+url.QueryEscape("| bucket(1m) p95(duration)"), 200, &tsResp)
+	if !tsResp.Summarized || !tsResp.Approximate || tsResp.MaxRelError != 0.05 ||
+		len(tsResp.Series) != 1 || tsResp.Series[0].Points[0].Low == nil || tsResp.Series[0].Points[0].High == nil {
+		t.Fatalf("unexpected bucketed percentile response: %+v", tsResp)
+	}
+
+	// Protected trace succeeds (200); dropped routine trace/logs return 410 Gone; never-written returns 404; guarded endpoints return 422; services reconciles & flags summarized.
+	get(t, s, "/api/traces/"+errTID.String(), 200, nil)
+	get(t, s, "/api/traces/"+droppedTID.String(), 410, nil)
+	get(t, s, "/api/traces/"+droppedTID.String()+"/logs", 410, nil)
+	get(t, s, "/api/traces/"+model.TraceID{0xfe, 0xed}.String(), 404, nil)
+	get(t, s, "/api/search?q="+url.QueryEscape("trace_id="+droppedTID.String()), 410, nil)
+	get(t, s, "/api/search?q="+url.QueryEscape("tenant.id=1 | count()"), 422, nil)
+	get(t, s, "/api/search?q="+url.QueryEscape("service=web | join logs on trace_id"), 422, nil)
+	get(t, s, "/api/logs", 422, nil)
+	var afterLogResp map[string]any
+	get(t, s, "/api/logs?start="+strconv.FormatInt(base.Add(34*time.Second).UnixNano(), 10)+
+		"&end="+strconv.FormatInt(base.Add(36*time.Second).UnixNano(), 10), 200, &afterLogResp)
+	if afterLogResp["matched"] != float64(1) {
+		t.Fatalf("expected 1 retained outside-window log, got %+v", afterLogResp)
+	}
+	get(t, s, "/api/topology", 422, nil)
+	get(t, s, "/api/changes?window=3h", 422, nil)
+
+	var svcResp map[string]any
+	get(t, s, "/api/services", 200, &svcResp)
+	if svcResp["summarized"] != true {
+		t.Fatalf("expected summarized=true on /api/services: %+v", svcResp)
+	}
+	var explainResp map[string]any
+	get(t, s, "/api/traces/"+errTID.String()+"/explain", 200, &explainResp)
+	if explainResp["baseline"] != nil {
+		t.Fatalf("expected baseline skipped on summarized archive explain: %+v", explainResp)
 	}
 }
