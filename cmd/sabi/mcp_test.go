@@ -75,7 +75,7 @@ func TestMCPCheckout(t *testing.T) {
 	}
 	defer session.Close()
 	tools, err := session.ListTools(ctx, nil)
-	if err != nil || len(tools.Tools) != 3 {
+	if err != nil || len(tools.Tools) != 4 {
 		t.Fatal(tools, err)
 	}
 	call := func(name string, args any, out any) {
@@ -107,6 +107,36 @@ func TestMCPCheckout(t *testing.T) {
 	if exp.Baseline == nil || exp.Baseline.Samples != 7 || len(exp.LogRefs) != 1 {
 		t.Fatal(exp)
 	}
+	now := time.Now()
+	for i := range 20 {
+		ts := now.Add(-20 * time.Minute).UnixNano()
+		duration := 20 * time.Millisecond
+		version := "private v1"
+		if i >= 10 {
+			ts = now.Add(-5 * time.Minute).UnixNano()
+			duration = 100 * time.Millisecond
+			version = "private v2"
+		}
+		s := model.Span{TraceID: model.TraceID{byte(i + 20)}, SpanID: model.SpanID{1}, ServiceName: "cart", Name: "POST /cart", StartTime: ts, EndTime: ts + int64(duration),
+			Attributes: []model.Attribute{model.StringAttr("service.version", version)}}
+		if i >= 17 {
+			s.Status = model.StatusError
+			s.StatusMsg = "private timeout"
+		}
+		if err := srv.WriteSpans(ctx, []model.Span{s}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var changes mcpChangesOutput
+	call("recent_changes", mcpChangesInput{}, &changes)
+	if len(changes.Changes) != 2 || changes.Changes[0].Kind != "new_error" || changes.Changes[1].Kind != "slower" || changes.Changes[0].After != 3 {
+		t.Fatal(changes)
+	}
+	text, err := runCLICmd(ctx, "changes", "--addr", api.URL, "--auth-token", testToken, "--limit", "1")
+	if err != nil || !strings.Contains(text, "changes=2 showing=1") || !strings.Contains(text, "sabi explain "+changes.Changes[0].Example) || !strings.Contains(text, "private timeout") {
+		t.Fatalf("changes: %v\n%s", err, text)
+	}
+
 	for _, op := range exp.Operations {
 		if op.Change == "more_calls" && op.ReferenceCalls == 1 && op.Calls == 12 && len(op.SpanIDs) == 12 {
 			return
