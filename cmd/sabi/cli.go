@@ -270,12 +270,20 @@ func runTail(ctx context.Context, out io.Writer, client apiClient, queryStr stri
 
 func newQueryCmd() *cobra.Command {
 	var since time.Duration
+	var metric string
 	var limit int
 	var jsonOut bool
 	cmd := &cobra.Command{
 		Use:   "query [SabiQL]",
-		Short: "Execute a SabiQL search or aggregation query",
+		Short: "Execute a SabiQL query",
+		Long: `Search spans, aggregate results, or join logs on trace_id.
+
+For a log join, --since and --limit select spans. Sabi looks up logs from
+the entire trace for up to 100 distinct traces among the first 1,000 selected
+spans. Results include up to 1,000 logs in total. Metric context uses the
+selected services and the --since window.`,
 		Example: `  sabi query 'status=error | bucket(1m) count() by service' --since 1h
+  sabi query 'status=error | join logs on trace_id' --since 15m --context-metric db.pool
   sabi query '| bucket(30s) p95(duration)' --since 15m --json`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -283,17 +291,18 @@ func newQueryCmd() *cobra.Command {
 			if len(args) == 1 {
 				q = args[0]
 			}
-			return runQuery(cmd.Context(), cmd.OutOrStdout(), clientFor(cmd), q, since, limit, jsonOut)
+			return runQuery(cmd.Context(), cmd.OutOrStdout(), clientFor(cmd), q, metric, since, limit, jsonOut)
 		},
 	}
 	addClientFlags(cmd)
 	cmd.Flags().DurationVar(&since, "since", 0, "Look back duration from now (e.g. 15m, 1h)")
+	cmd.Flags().StringVar(&metric, "context-metric", "", "Include a metric for the matched services and --since window in a log join")
 	cmd.Flags().IntVar(&limit, "limit", 0, "Maximum spans, groups or series to return (0 uses server/query limit)")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Print raw JSON response")
 	return cmd
 }
 
-func runQuery(ctx context.Context, out io.Writer, client apiClient, q string, since time.Duration, limit int, jsonOut bool) error {
+func runQuery(ctx context.Context, out io.Writer, client apiClient, q, metric string, since time.Duration, limit int, jsonOut bool) error {
 	if since < 0 {
 		return errors.New("--since must not be negative")
 	}
@@ -303,6 +312,9 @@ func runQuery(ctx context.Context, out io.Writer, client apiClient, q string, si
 	params := url.Values{}
 	if q != "" {
 		params.Set("q", q)
+	}
+	if metric != "" {
+		params.Set("context_metric", metric)
 	}
 	if limit > 0 {
 		params.Set("limit", strconv.Itoa(limit))
@@ -321,6 +333,7 @@ func runQuery(ctx context.Context, out io.Writer, client apiClient, q string, si
 
 	var resp struct {
 		wire.TimeSeries
+		Join   *wire.LogJoin   `json:"join"`
 		Spans  []wire.SpanData `json:"spans"`
 		Groups []struct {
 			Group string `json:"group"`
@@ -334,6 +347,9 @@ func runQuery(ctx context.Context, out io.Writer, client apiClient, q string, si
 		return err
 	}
 
+	if resp.Join != nil {
+		return writeLogJoin(out, resp.Matched, resp.Join)
+	}
 	if resp.Series != nil {
 		return writeTimeSeries(out, resp.TimeSeries)
 	}
