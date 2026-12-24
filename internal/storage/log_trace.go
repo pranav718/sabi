@@ -56,6 +56,9 @@ func (cr *ColdSegmentReader) FindLogsByTraceID(ctx context.Context, traceID mode
 		return nil, err
 	}
 	if cr.manifestSeg.LogCount == 0 || traceID.IsZero() {
+		if cr.manifestSeg.LogCount == 0 {
+			return nil, cr.verifyArchiveMeta(ctx)
+		}
 		return nil, nil
 	}
 	if err := ctx.Err(); err != nil {

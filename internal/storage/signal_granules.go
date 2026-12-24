@@ -118,7 +118,7 @@ func (cr *ColdSegmentReader) ReadLogs(ctx context.Context) ([]model.LogRecord, e
 		return nil, err
 	}
 	if cr.manifestSeg.LogCount == 0 {
-		return nil, nil
+		return nil, cr.verifyArchiveMeta(ctx)
 	}
 	meta, err := cr.loadMeta(ctx)
 	if err != nil {
@@ -133,7 +133,7 @@ func (cr *ColdSegmentReader) ReadLogGranule(ctx context.Context, g int, dst []mo
 		return nil, err
 	}
 	if cr.manifestSeg.LogCount == 0 {
-		return nil, nil
+		return nil, cr.verifyArchiveMeta(ctx)
 	}
 	meta, err := cr.loadMeta(ctx)
 	if err != nil {
@@ -158,7 +158,7 @@ func (cr *ColdSegmentReader) ReadMetrics(ctx context.Context) ([]model.MetricPoi
 		return nil, err
 	}
 	if cr.manifestSeg.MetricCount == 0 {
-		return nil, nil
+		return nil, cr.verifyArchiveMeta(ctx)
 	}
 	meta, err := cr.loadMeta(ctx)
 	if err != nil {
@@ -173,7 +173,7 @@ func (cr *ColdSegmentReader) ReadMetricGranule(ctx context.Context, g int, dst [
 		return nil, err
 	}
 	if cr.manifestSeg.MetricCount == 0 {
-		return nil, nil
+		return nil, cr.verifyArchiveMeta(ctx)
 	}
 	meta, err := cr.loadMeta(ctx)
 	if err != nil {

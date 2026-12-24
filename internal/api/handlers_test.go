@@ -72,6 +72,101 @@ func get(t *testing.T, s *Server, path string, code int, dst any) {
 	}
 }
 
+func TestArchiveAPIErrors(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	objDir := t.TempDir()
+	rwStore, err := objstore.NewLocalStore(objDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := storage.Open(t.TempDir(), storage.Options{
+		SyncMode:                    wal.SyncOff,
+		FlushBytes:                  1 << 20,
+		FlushInterval:               time.Hour,
+		ColdTierAfter:               time.Hour,
+		ObjStore:                    rwStore,
+		CatalogTTL:                  time.Minute,
+		Now:                         func() time.Time { return now },
+		DisableBackgroundCompaction: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tid := model.TraceID{0x11, 0x22, 0x33}
+	ts := now.Add(-2 * time.Hour).UnixNano()
+	if err := eng.WriteSpans(ctx, []model.Span{{
+		TraceID: tid, SpanID: model.SpanID{1}, ServiceName: "web", Name: "GET", StartTime: ts, EndTime: ts + 1000,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.WriteLogs(ctx, []model.LogRecord{{
+		Timestamp: ts, ObservedTime: ts, TraceID: tid, ServiceName: "web", SeverityText: "INFO", Body: "ok",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.WriteMetrics(ctx, []model.MetricPoint{{
+		Timestamp: ts, Name: "req.count", ServiceName: "web", Type: model.MetricGauge, Value: 1,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.TierColdSegments(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.PublishArchiveCatalog(ctx); err != nil {
+		t.Fatal(err)
+	}
+	storeID := eng.StoreID()
+	if err := eng.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	cur := now
+	roStore, err := objstore.NewReadOnlyLocalStore(objDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	arch, err := storage.OpenArchive(ctx, roStore, storage.ArchiveOptions{
+		StoreID: storeID,
+		Now:     func() time.Time { return cur },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := New(arch, 4)
+	t.Cleanup(func() {
+		s.Close()
+		_ = arch.Close()
+	})
+
+	get(t, s, "/healthz", 200, nil)
+	get(t, s, "/api/stats", 200, nil)
+	get(t, s, "/api/search?q=service%3Dweb", 200, nil)
+	get(t, s, "/api/traces/"+tid.String(), 200, nil)
+	get(t, s, "/api/logs?service=web", 200, nil)
+	get(t, s, "/api/metrics?name=req.count", 200, nil)
+
+	cur = now.Add(2 * time.Minute)
+	for _, path := range []string{
+		"/api/search?q=service%3Dweb",
+		"/api/traces/" + tid.String(),
+		"/api/traces/" + tid.String() + "/logs",
+		"/api/logs?service=web",
+		"/api/metrics?name=req.count",
+		"/api/services",
+		"/api/topology",
+	} {
+		var body map[string]string
+		get(t, s, path, 500, &body)
+		if !strings.Contains(body["error"], storage.ErrArchiveExpired.Error()) {
+			t.Fatalf("GET %s error = %q, want %q", path, body["error"], storage.ErrArchiveExpired.Error())
+		}
+	}
+}
+
 func TestSearchHandler(t *testing.T) {
 	s := fixture(t)
 	var rows struct {

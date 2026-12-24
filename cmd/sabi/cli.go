@@ -58,6 +58,7 @@ type apiClient struct {
 	noRedirect bool
 	addr       string
 	token      string
+	handler    http.Handler
 }
 
 func addClientFlags(cmd *cobra.Command) {
@@ -106,6 +107,23 @@ func (c apiClient) redact(msg string) string {
 }
 
 func (c apiClient) fetchAllowStatus(ctx context.Context, pathAndQuery string) (int, []byte, error) {
+	if c.handler != nil {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://archive.local"+pathAndQuery, nil)
+		if err != nil {
+			return 0, nil, err
+		}
+		var rw archiveResponseWriter
+		c.handler.ServeHTTP(&rw, req)
+		status := rw.code
+		if status == 0 {
+			status = http.StatusOK
+		}
+		if rw.overflow || rw.body.Len() > maxAPIResponseBytes {
+			return status, nil, fmt.Errorf("response exceeds %d MiB limit", maxAPIResponseBytes>>20)
+		}
+		return status, rw.body.Bytes(), nil
+	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, normalizeBaseURL(c.addr)+pathAndQuery, nil)
 	if err != nil {
 		return 0, nil, err
@@ -284,6 +302,7 @@ func newQueryCmd() *cobra.Command {
 	var metric string
 	var limit int
 	var jsonOut bool
+	var af archiveFlags
 	cmd := &cobra.Command{
 		Use:   "query [SabiQL]",
 		Short: "Execute a SabiQL query",
@@ -302,10 +321,16 @@ selected services and the --since window.`,
 			if len(args) == 1 {
 				q = args[0]
 			}
-			return runQuery(cmd.Context(), cmd.OutOrStdout(), clientFor(cmd), q, metric, since, limit, jsonOut)
+			client, cleanup, err := resolveCommandClient(cmd.Context(), cmd, af)
+			if err != nil {
+				return err
+			}
+			defer cleanup()
+			return runQuery(cmd.Context(), cmd.OutOrStdout(), client, q, metric, since, limit, jsonOut)
 		},
 	}
 	addClientFlags(cmd)
+	addArchiveFlags(cmd, &af)
 	cmd.Flags().DurationVar(&since, "since", 0, "Look back duration from now (e.g. 15m, 1h)")
 	cmd.Flags().StringVar(&metric, "context-metric", "", "Include a metric for the matched services and --since window in a log join")
 	cmd.Flags().IntVar(&limit, "limit", 0, "Maximum spans, groups or series to return (0 uses server/query limit)")
@@ -410,15 +435,22 @@ func flattenCLITraceNodes(nodes []cliTraceNode, out *[]cliTraceNode) {
 
 func newTraceCmd() *cobra.Command {
 	var includeLogs, jsonOut bool
+	var af archiveFlags
 	cmd := &cobra.Command{
 		Use:   "trace <trace-id>",
 		Short: "Inspect a trace waterfall and optional correlated logs",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runTrace(cmd.Context(), cmd.OutOrStdout(), clientFor(cmd), args[0], includeLogs, jsonOut)
+			client, cleanup, err := resolveCommandClient(cmd.Context(), cmd, af)
+			if err != nil {
+				return err
+			}
+			defer cleanup()
+			return runTrace(cmd.Context(), cmd.OutOrStdout(), client, args[0], includeLogs, jsonOut)
 		},
 	}
 	addClientFlags(cmd)
+	addArchiveFlags(cmd, &af)
 	cmd.Flags().BoolVar(&includeLogs, "logs", false, "Include trace-correlated logs")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Print raw JSON response")
 	return cmd
@@ -839,17 +871,24 @@ func newLogsCmd() *cobra.Command {
 		since                            time.Duration
 		limit                            int
 		jsonOut                          bool
+		af                               archiveFlags
 	)
 	cmd := &cobra.Command{
 		Use:   "logs",
 		Short: "Query logs stored in sabi",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runLogs(cmd.Context(), cmd.OutOrStdout(), clientFor(cmd), service, severity, body, traceID, since, limit, jsonOut)
+			client, cleanup, err := resolveCommandClient(cmd.Context(), cmd, af)
+			if err != nil {
+				return err
+			}
+			defer cleanup()
+			return runLogs(cmd.Context(), cmd.OutOrStdout(), client, service, severity, body, traceID, since, limit, jsonOut)
 		},
 	}
 	f := cmd.Flags()
 	addClientFlags(cmd)
+	addArchiveFlags(cmd, &af)
 	f.StringVar(&service, "service", "", "Filter by service name")
 	f.StringVar(&severity, "severity", "", "Filter by severity (trace, debug, info, warn, error, fatal)")
 	f.StringVarP(&body, "q", "q", "", "Filter by log body substring")
@@ -941,17 +980,24 @@ func newMetricsCmd() *cobra.Command {
 		since         time.Duration
 		limit         int
 		jsonOut       bool
+		af            archiveFlags
 	)
 	cmd := &cobra.Command{
 		Use:   "metrics",
 		Short: "Query metrics stored in sabi",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runMetrics(cmd.Context(), cmd.OutOrStdout(), clientFor(cmd), name, service, since, limit, jsonOut)
+			client, cleanup, err := resolveCommandClient(cmd.Context(), cmd, af)
+			if err != nil {
+				return err
+			}
+			defer cleanup()
+			return runMetrics(cmd.Context(), cmd.OutOrStdout(), client, name, service, since, limit, jsonOut)
 		},
 	}
 	f := cmd.Flags()
 	addClientFlags(cmd)
+	addArchiveFlags(cmd, &af)
 	f.StringVar(&name, "name", "", "Filter by exact metric name")
 	f.StringVar(&service, "service", "", "Filter by service name")
 	f.DurationVar(&since, "since", 0, "Lookback window ending now (e.g. 15m, 1h)")

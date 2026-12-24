@@ -80,12 +80,14 @@ type engineError struct {
 }
 
 type Engine struct {
-	dir         string
-	walDir      string
-	segmentsDir string
-	storeID     string
-	opts        Options
-	wal         *wal.WAL
+	dir            string
+	walDir         string
+	segmentsDir    string
+	storeID        string
+	readOnly       bool
+	archiveCatalog *ArchiveCatalog
+	opts           Options
+	wal            *wal.WAL
 
 	writeMu          sync.Mutex
 	closeMu          sync.Mutex
@@ -438,14 +440,23 @@ func writeEncodedChunks[T any](e *Engine, chunks []encodedChunk[T], insert func(
 }
 
 func (e *Engine) WriteSpans(ctx context.Context, spans []model.Span) error {
+	if e.readOnly {
+		return ErrArchiveReadOnly
+	}
 	return writeItems(e, ctx, spans, 128, encodeSpanBatch, (*Memtable).InsertSpans)
 }
 
 func (e *Engine) WriteLogs(ctx context.Context, logs []model.LogRecord) error {
+	if e.readOnly {
+		return ErrArchiveReadOnly
+	}
 	return writeItems(e, ctx, logs, 128, encodeLogBatch, (*Memtable).InsertLogs)
 }
 
 func (e *Engine) WriteMetrics(ctx context.Context, metrics []model.MetricPoint) error {
+	if e.readOnly {
+		return ErrArchiveReadOnly
+	}
 	return writeItems(e, ctx, metrics, 96, encodeMetricBatch, (*Memtable).InsertMetrics)
 }
 
@@ -520,6 +531,9 @@ func writeItems[T any](
 }
 
 func (e *Engine) Flush() error {
+	if e.readOnly {
+		return ErrArchiveReadOnly
+	}
 	for {
 		e.writeMu.Lock()
 		e.mu.Lock()
@@ -720,7 +734,10 @@ func (e *Engine) QuerySpansContext(ctx context.Context, minTime, maxTime int64, 
 		if flushing != nil {
 			out = append(out, flushing.snapshot().spans...)
 		}
-		return append(out, active.snapshot().spans...), ctx.Err()
+		if active != nil {
+			out = append(out, active.snapshot().spans...)
+		}
+		return out, ctx.Err()
 	}
 	matchMem := func(s model.Span) bool {
 		if spanInTimeRange(&s, minTime, maxTime) && (expr == nil || index.MatchSpan(&s, *expr)) {
@@ -731,7 +748,9 @@ func (e *Engine) QuerySpansContext(ctx context.Context, minTime, maxTime int64, 
 	if flushing != nil {
 		flushing.ScanSpans(matchMem)
 	}
-	active.ScanSpans(matchMem)
+	if active != nil {
+		active.ScanSpans(matchMem)
+	}
 	return out, ctx.Err()
 }
 
@@ -779,7 +798,9 @@ func (e *Engine) ScanSpans(fn func(model.Span) bool) error {
 	if stopped {
 		return nil
 	}
-	active.ScanSpans(fn)
+	if active != nil {
+		active.ScanSpans(fn)
+	}
 	return nil
 }
 
@@ -827,7 +848,9 @@ func (e *Engine) ScanLogs(fn func(model.LogRecord) bool) error {
 	if stopped {
 		return nil
 	}
-	active.ScanLogs(fn)
+	if active != nil {
+		active.ScanLogs(fn)
+	}
 	return nil
 }
 
@@ -875,7 +898,9 @@ func (e *Engine) ScanMetrics(fn func(model.MetricPoint) bool) error {
 	if stopped {
 		return nil
 	}
-	active.ScanMetrics(fn)
+	if active != nil {
+		active.ScanMetrics(fn)
+	}
 	return nil
 }
 
@@ -896,7 +921,13 @@ func (e *Engine) ColdSegmentCount() int {
 }
 
 func (e *Engine) Stats() EngineStats {
-	walErr := e.wal.Err()
+	var walErr error
+	var walSyncs, walErrs uint64
+	if e.wal != nil {
+		walErr = e.wal.Err()
+		walSyncs = e.wal.SyncCount()
+		walErrs = e.wal.ErrCount()
+	}
 	e.mu.RLock()
 	var localBytes int64
 	for _, sr := range e.segments {
@@ -924,8 +955,8 @@ func (e *Engine) Stats() EngineStats {
 		Compactions:      e.compactions.Load(),
 		ExpiredSegments:  e.expiredSegments.Load(),
 		TieredSegments:   e.tieredSegments.Load(),
-		WALSyncs:         e.wal.SyncCount(),
-		WALErrors:        e.wal.ErrCount() + e.walPruneErrors.Load(),
+		WALSyncs:         walSyncs,
+		WALErrors:        walErrs + e.walPruneErrors.Load(),
 		FlushErrors:      e.flushErrors.Load(),
 		CompactionErrors: e.compactionErrors.Load(),
 		TierErrors:       e.tierErrors.Load(),
@@ -938,6 +969,20 @@ func (e *Engine) Stats() EngineStats {
 func (e *Engine) Close() error {
 	e.closeMu.Lock()
 	defer e.closeMu.Unlock()
+
+	if e.readOnly {
+		e.mu.Lock()
+		if e.closed {
+			e.mu.Unlock()
+			return nil
+		}
+		e.closed = true
+		coldSegs := e.coldSegments
+		e.coldSegments = nil
+		e.mu.Unlock()
+		releaseColdSegments(coldSegs)
+		return nil
+	}
 
 	e.writeMu.Lock()
 	e.mu.Lock()
@@ -1246,6 +1291,9 @@ func (e *Engine) acquireReadView() ([]*SegmentReader, []*ColdSegmentReader, *Mem
 	defer e.mu.RUnlock()
 	if e.closed {
 		return nil, nil, nil, nil, ErrEngineClosed
+	}
+	if e.archiveCatalog != nil && e.archiveCatalog.ExpiresAt > 0 && e.opts.Now().UnixNano() >= e.archiveCatalog.ExpiresAt {
+		return nil, nil, nil, nil, fmt.Errorf("%w: generation %d expired", ErrArchiveExpired, e.archiveCatalog.Generation)
 	}
 	segs := make([]*SegmentReader, 0, len(e.segments))
 	for _, sr := range e.segments {

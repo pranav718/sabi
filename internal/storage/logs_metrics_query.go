@@ -53,6 +53,9 @@ func (cr *ColdSegmentReader) ReadLogsByRows(ctx context.Context, rows []uint32) 
 		return nil, err
 	}
 	if cr.manifestSeg.LogCount == 0 || len(rows) == 0 {
+		if cr.manifestSeg.LogCount == 0 {
+			return nil, cr.verifyArchiveMeta(ctx)
+		}
 		return nil, nil
 	}
 	meta, err := cr.loadMeta(ctx)
@@ -238,6 +241,11 @@ func (cr *ColdSegmentReader) QueryLogsLimit(ctx context.Context, q LogQuery, exp
 		return nil, 0, err
 	}
 	m := cr.manifestSeg
+	if m.LogCount == 0 {
+		if err := cr.verifyArchiveMeta(ctx); err != nil {
+			return nil, 0, err
+		}
+	}
 	if outsideTimeWindow(m.LogCount, m.MinTime, m.MaxTime, q.MinTime, q.MaxTime) {
 		return nil, 0, nil
 	}
@@ -511,15 +519,25 @@ func (cr *ColdSegmentReader) QueryMetricsLimit(ctx context.Context, q MetricQuer
 		return nil, 0, err
 	}
 	m := cr.manifestSeg
+	if m.MetricCount == 0 {
+		if err := cr.verifyArchiveMeta(ctx); err != nil {
+			return nil, 0, err
+		}
+	}
 	if outsideTimeWindow(m.MetricCount, m.MinTime, m.MaxTime, q.MinTime, q.MaxTime) {
 		return nil, 0, nil
 	}
 	if limit == 0 && q.Services == nil && q.MinTime == 0 && q.MaxTime == 0 && strings.TrimSpace(q.Name) == "" && index.NormalizeTerm(q.Service) == "" {
-		return nil, int(m.MetricCount), nil
+		if _, isArchive := cr.store.(*archiveCatalogStore); !isArchive {
+			return nil, int(m.MetricCount), nil
+		}
 	}
 	meta, err := cr.loadMeta(ctx)
 	if err != nil {
 		return nil, 0, err
+	}
+	if limit == 0 && q.Services == nil && q.MinTime == 0 && q.MaxTime == 0 && strings.TrimSpace(q.Name) == "" && index.NormalizeTerm(q.Service) == "" {
+		return nil, int(meta.MetricCount), nil
 	}
 	return querySegmentMetrics(ctx, metricReader(meta, cr.columnReader, maxColdReadWorkers), q, limit)
 }

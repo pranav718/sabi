@@ -31,6 +31,19 @@ func fail(w http.ResponseWriter, code int, msg string) {
 	respond(w, code, map[string]string{"error": msg})
 }
 
+func (s *Server) failStorage(w http.ResponseWriter, err error, fallback string) {
+	if errors.Is(err, storage.ErrArchiveNotFound) ||
+		errors.Is(err, storage.ErrArchiveExpired) ||
+		errors.Is(err, storage.ErrArchiveStale) ||
+		errors.Is(err, storage.ErrArchiveIncomplete) ||
+		errors.Is(err, storage.ErrArchiveCorrupt) ||
+		(s.engine != nil && s.engine.ArchiveCatalog() != nil && errors.Is(err, storage.ErrCorruptSegment)) {
+		fail(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	fail(w, http.StatusInternalServerError, fallback)
+}
+
 func window(w http.ResponseWriter, r *http.Request) (int64, int64, bool) {
 	params := r.URL.Query()
 	var bounds [2]int64
@@ -106,7 +119,7 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		fail(w, 500, "search failed")
+		s.failStorage(w, err, "search failed")
 		return
 	}
 	if r.Context().Err() != nil {
@@ -158,7 +171,7 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 func (s *Server) lookup(w http.ResponseWriter, r *http.Request, id model.TraceID) []model.Span {
 	spans, err := s.engine.FindTraceContext(r.Context(), id)
 	if err != nil {
-		fail(w, 500, "trace lookup failed")
+		s.failStorage(w, err, "trace lookup failed")
 		return nil
 	}
 	if len(spans) == 0 {
@@ -202,7 +215,7 @@ func (s *Server) getTrace(w http.ResponseWriter, r *http.Request) {
 	if wantsTraceLogs(r) {
 		logs, err := s.engine.FindTraceLogsContext(r.Context(), id)
 		if err != nil {
-			fail(w, 500, "trace logs lookup failed")
+			s.failStorage(w, err, "trace logs lookup failed")
 			return
 		}
 		out["logs"] = wire.Logs(logs)
@@ -217,7 +230,7 @@ func (s *Server) getTraceLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	logs, err := s.engine.FindTraceLogsContext(r.Context(), id)
 	if err != nil {
-		fail(w, 500, "trace logs lookup failed")
+		s.failStorage(w, err, "trace logs lookup failed")
 		return
 	}
 	respond(w, 200, map[string]any{
@@ -266,7 +279,7 @@ func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
 		if r.Context().Err() != nil {
 			return
 		}
-		fail(w, 500, "log lookup failed")
+		s.failStorage(w, err, "log lookup failed")
 		return
 	}
 	respond(w, 200, map[string]any{
@@ -297,7 +310,7 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 		if r.Context().Err() != nil {
 			return
 		}
-		fail(w, 500, "metric lookup failed")
+		s.failStorage(w, err, "metric lookup failed")
 		return
 	}
 	respond(w, 200, map[string]any{
@@ -336,7 +349,7 @@ func (s *Server) topology(w http.ResponseWriter, r *http.Request) {
 	}
 	spans, err := s.engine.TopologySpansContext(r.Context(), start, end)
 	if err != nil {
-		fail(w, 500, "topology lookup failed")
+		s.failStorage(w, err, "topology lookup failed")
 		return
 	}
 	respond(w, 200, topology.BuildWindow(spans, start, end))
@@ -349,7 +362,7 @@ func (s *Server) services(w http.ResponseWriter, r *http.Request) {
 	}
 	services, err := s.engine.ServiceNamesContext(r.Context(), start, end)
 	if err != nil {
-		fail(w, 500, "service lookup failed")
+		s.failStorage(w, err, "service lookup failed")
 		return
 	}
 	respond(w, 200, map[string]any{"services": services})
