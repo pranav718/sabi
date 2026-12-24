@@ -71,6 +71,9 @@ type Manifest struct {
 	MaxLSN             uint64            `json:"max_lsn"`
 	Segments           []ManifestSegment `json:"segments"`
 	PendingColdDeletes []string          `json:"pending_cold_deletes,omitempty"`
+	NextCatalogGen     uint64            `json:"next_catalog_gen,omitempty"`
+	CatalogGeneration  uint64            `json:"catalog_generation,omitempty"`
+	CatalogDirty       bool              `json:"catalog_dirty,omitempty"`
 }
 
 func newStoreID() (string, error) {
@@ -95,11 +98,14 @@ func newManifest() (*Manifest, error) {
 
 func (m *Manifest) clone() *Manifest {
 	out := &Manifest{
-		Version:   m.Version,
-		StoreID:   m.StoreID,
-		NextSegID: m.NextSegID,
-		MaxLSN:    m.MaxLSN,
-		Segments:  make([]ManifestSegment, len(m.Segments)),
+		Version:           m.Version,
+		StoreID:           m.StoreID,
+		NextSegID:         m.NextSegID,
+		MaxLSN:            m.MaxLSN,
+		Segments:          make([]ManifestSegment, len(m.Segments)),
+		NextCatalogGen:    m.NextCatalogGen,
+		CatalogGeneration: m.CatalogGeneration,
+		CatalogDirty:      m.CatalogDirty,
 	}
 	copy(out.Segments, m.Segments)
 	if len(m.PendingColdDeletes) > 0 {

@@ -116,6 +116,9 @@ func (sr *SegmentReader) QuerySpansLimit(minTime, maxTime int64, expr *index.Exp
 }
 
 func (cr *ColdSegmentReader) QuerySpansLimit(ctx context.Context, minTime, maxTime int64, expr *index.Expr, limit int) ([]model.Span, int, error) {
+	if err := cr.checkAccess(); err != nil {
+		return nil, 0, err
+	}
 	return querySegmentSpans(spanQueryTarget{
 		spanCount: cr.manifestSeg.SpanCount,
 		minTime:   cr.manifestSeg.MinTime,

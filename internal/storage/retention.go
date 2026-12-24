@@ -125,6 +125,7 @@ func (e *Engine) TierColdSegments(ctx context.Context, now time.Time) (int, erro
 			e.releaseCompactingRef(sr)
 			continue
 		}
+		candidate.CatalogDirty = true
 		syncErr := saveManifest(e.dir, candidate)
 		if syncErr != nil && !isManifestSyncError(syncErr) {
 			e.manifestMu.Unlock()
@@ -154,6 +155,7 @@ func (e *Engine) TierColdSegments(ctx context.Context, now time.Time) (int, erro
 		delete(e.segLevels, id)
 		delete(e.compacting, id)
 		e.tieredSegments.Add(1)
+		e.coldStateSeq.Add(1)
 		if syncErr == nil && isManifestSyncError(e.flushErr) {
 			e.flushErr = nil
 		}
@@ -216,7 +218,14 @@ func (e *Engine) drainPendingColdDeletesLocked() ([]string, error) {
 	return pending, nil
 }
 
+func (e *Engine) catalogActiveLocked() bool {
+	return e.opts.ObjStore != nil && (e.opts.PublishCatalog || e.manifest.CatalogGeneration > 0 || e.manifest.NextCatalogGen > 0)
+}
+
 func (e *Engine) EnforceRetention(now time.Time) (int, error) {
+	e.catalogMu.Lock()
+	defer e.catalogMu.Unlock()
+
 	if e.opts.RetentionDuration <= 0 && e.opts.MaxDiskBytes <= 0 {
 		e.manifestMu.Lock()
 		e.mu.RLock()
@@ -226,6 +235,8 @@ func (e *Engine) EnforceRetention(now time.Time) (int, error) {
 			e.manifestMu.Unlock()
 			return 0, ErrEngineClosed
 		}
+		catalogActive := e.catalogActiveLocked()
+		activeGen := e.manifest.CatalogGeneration
 		pending, err := e.drainPendingColdDeletesLocked()
 		e.manifestMu.Unlock()
 		if err != nil {
@@ -233,7 +244,7 @@ func (e *Engine) EnforceRetention(now time.Time) (int, error) {
 			e.recordError("manifest_sync", err)
 			return 0, err
 		}
-		return 0, e.deleteColdObjects(pending)
+		return 0, e.finalizeColdRetentionLocked(now, catalogActive, activeGen, pending, nil)
 	}
 
 	e.manifestMu.Lock()
@@ -299,6 +310,8 @@ func (e *Engine) EnforceRetention(now time.Time) (int, error) {
 
 	if len(dropLocal) == 0 && len(dropCold) == 0 {
 		e.mu.Unlock()
+		catalogActive := e.catalogActiveLocked()
+		activeGen := e.manifest.CatalogGeneration
 		pending, err := e.drainPendingColdDeletesLocked()
 		e.manifestMu.Unlock()
 		if err != nil {
@@ -306,7 +319,7 @@ func (e *Engine) EnforceRetention(now time.Time) (int, error) {
 			e.recordError("manifest_sync", err)
 			return 0, err
 		}
-		return 0, e.deleteColdObjects(pending)
+		return 0, e.finalizeColdRetentionLocked(now, catalogActive, activeGen, pending, nil)
 	}
 
 	for id := range dropLocal {
@@ -329,6 +342,9 @@ func (e *Engine) EnforceRetention(now time.Time) (int, error) {
 		keptMeta = append(keptMeta, ms)
 	}
 	candidate.Segments = keptMeta
+	if len(dropCold) > 0 {
+		candidate.CatalogDirty = true
+	}
 
 	syncErr := saveManifest(e.dir, candidate)
 	if syncErr != nil && !isManifestSyncError(syncErr) {
@@ -343,6 +359,9 @@ func (e *Engine) EnforceRetention(now time.Time) (int, error) {
 	e.manifestDirDirty.Store(syncErr != nil)
 
 	e.manifest = candidate
+	catalogActive := e.catalogActiveLocked()
+	activeGen := e.manifest.CatalogGeneration
+
 	e.mu.Lock()
 	nextLocal := make([]*SegmentReader, 0, len(e.segments))
 	for _, sr := range e.segments {
@@ -356,9 +375,9 @@ func (e *Engine) EnforceRetention(now time.Time) (int, error) {
 	}
 	e.segments = nextLocal
 
-	var coldKeys []string
+	var pending []string
 	if syncErr == nil {
-		coldKeys = e.pendingColdDeletes
+		pending = e.pendingColdDeletes
 		e.pendingColdDeletes = nil
 	}
 	var droppedCold []*ColdSegmentReader
@@ -374,6 +393,9 @@ func (e *Engine) EnforceRetention(now time.Time) (int, error) {
 
 	removedCount := len(dropLocal) + len(dropCold)
 	e.expiredSegments.Add(uint64(removedCount))
+	if len(dropCold) > 0 {
+		e.coldStateSeq.Add(1)
+	}
 	if syncErr == nil && isManifestSyncError(e.flushErr) {
 		e.flushErr = nil
 	}
@@ -386,26 +408,72 @@ func (e *Engine) EnforceRetention(now time.Time) (int, error) {
 		}
 		_ = sr.Close()
 	}
+	if syncErr != nil {
+		e.deferColdDeletes(droppedCold)
+		e.retentionErrors.Add(1)
+		e.recordError("manifest_sync", syncErr)
+		return removedCount, syncErr
+	}
+	return removedCount, e.finalizeColdRetentionLocked(now, catalogActive, activeGen, pending, droppedCold)
+}
+
+func (e *Engine) deferColdDeletes(droppedCold []*ColdSegmentReader) {
 	for _, cr := range droppedCold {
 		key := cr.manifestSeg.ObjectKey
 		if key == "" {
 			cr.DecRef()
 			continue
 		}
-		if syncErr == nil {
-			if cr.ReleaseForDelete(func() { e.enqueueAsyncColdDelete(key) }) {
-				coldKeys = append(coldKeys, key)
-			}
-		} else if cr.ReleaseForDelete(func() { e.queuePendingColdDelete(key) }) {
+		if cr.ReleaseForDelete(func() { e.queuePendingColdDelete(key) }) {
 			e.queuePendingColdDelete(key)
 		}
 	}
-	if syncErr != nil {
-		e.retentionErrors.Add(1)
-		e.recordError("manifest_sync", syncErr)
-		return removedCount, syncErr
+}
+
+func (e *Engine) finalizeColdRetentionLocked(now time.Time, catalogActive bool, activeGen uint64, pending []string, droppedCold []*ColdSegmentReader) error {
+	ctx := e.stopCtx
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	return removedCount, e.deleteColdObjects(coldKeys)
+	if catalogActive && (len(droppedCold) > 0 || len(pending) > 0) {
+		cat, err := e.publishArchiveCatalogLocked(ctx, now)
+		if err != nil {
+			e.requeuePendingColdDeletes(pending)
+			e.deferColdDeletes(droppedCold)
+			return err
+		}
+		activeGen = cat.Generation
+	}
+
+	coldKeys := pending
+	for _, cr := range droppedCold {
+		key := cr.manifestSeg.ObjectKey
+		if key == "" {
+			cr.DecRef()
+			continue
+		}
+		if cr.ReleaseForDelete(func() { e.enqueueAsyncColdDelete(key) }) {
+			coldKeys = append(coldKeys, key)
+		}
+	}
+
+	delErr := e.deleteColdObjects(coldKeys)
+	if catalogActive {
+		pruneErr := e.pruneArchiveCatalogVersionsLocked(ctx, now, activeGen)
+		if delErr == nil && pruneErr != nil {
+			return pruneErr
+		}
+	}
+	return delErr
+}
+
+func (e *Engine) requeuePendingColdDeletes(keys []string) {
+	if len(keys) == 0 {
+		return
+	}
+	e.mu.Lock()
+	e.pendingColdDeletes = normalizePendingColdDeletes(append(e.pendingColdDeletes, keys...))
+	e.mu.Unlock()
 }
 
 func (e *Engine) enqueueAsyncColdDelete(key string) {
