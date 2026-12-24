@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pranav718/sabi/internal/run"
 	"github.com/spf13/cobra"
@@ -34,6 +35,9 @@ func newRunCmd() *cobra.Command {
 			}
 			if opts.out == "" {
 				return errors.New("--out is required")
+			}
+			if !utf8.ValidString(opts.workload) || !utf8.ValidString(opts.revision) {
+				return errors.New("workload and revision must be valid UTF-8")
 			}
 			if len(opts.workload) > 128 || len(opts.revision) > 128 {
 				return errors.New("workload and revision must be at most 128 bytes")
@@ -67,7 +71,7 @@ func captureRun(cmd *cobra.Command, opts runOptions, args []string) error {
 	if err := unix.Access(dir, unix.W_OK|unix.X_OK); err != nil {
 		return fmt.Errorf("cannot write summary in %q: %w", dir, err)
 	}
-	if opts.workload == "" {
+	if strings.TrimSpace(opts.workload) == "" {
 		sum := sha256.Sum256([]byte(strings.Join(args, "\x00")))
 		opts.workload = fmt.Sprintf("%x", sum[:16])
 	}

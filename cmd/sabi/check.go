@@ -89,7 +89,7 @@ func writeCheck(out io.Writer, c run.Comparison, failures []string, jsonOut bool
 	var b strings.Builder
 	fmt.Fprintf(&b, "workload=%s roots=%d spans=%d->%d\n", terminalText(c.Workload), c.Roots, c.BeforeSpans, c.AfterSpans)
 	if c.BeforeRevision != "" || c.AfterRevision != "" {
-		fmt.Fprintf(&b, "revision=%s->%s\n", terminalText(c.BeforeRevision), terminalText(c.AfterRevision))
+		fmt.Fprintf(&b, "revision=%q->%q\n", c.BeforeRevision, c.AfterRevision)
 	}
 	fmt.Fprintf(&b, "%d extra calls, %d new errors, %d missing operations\n", c.ExtraCalls, c.NewErrors, c.Missing)
 	for _, d := range c.Changes {
