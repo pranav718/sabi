@@ -40,3 +40,25 @@ func Logs(logs []model.LogRecord) []LogData {
 	}
 	return out
 }
+
+type LogJoin struct {
+	SelectedSpans   int            `json:"selected_spans"`
+	SpansTruncated  bool           `json:"spans_truncated"`
+	TracesTruncated bool           `json:"traces_truncated"`
+	MatchedLogs     int            `json:"matched_logs"`
+	LogsTruncated   bool           `json:"logs_truncated"`
+	Traces          []TraceLogs    `json:"traces"`
+	MetricContext   *MetricContext `json:"metric_context,omitempty"`
+}
+
+type TraceLogs struct {
+	TraceID string    `json:"trace_id"`
+	Spans   int       `json:"spans"`
+	Logs    []LogData `json:"logs"`
+}
+
+type MetricContext struct {
+	Matched   int          `json:"matched"`
+	Truncated bool         `json:"truncated"`
+	Points    []MetricData `json:"points"`
+}

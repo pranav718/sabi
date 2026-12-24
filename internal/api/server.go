@@ -122,3 +122,7 @@ func (s requestStore) SpanDurations(start, end int64, expr *index.Expr) ([]float
 func (s requestStore) QuerySpansLimit(start, end int64, expr *index.Expr, limit int) ([]model.Span, int, error) {
 	return s.engine.QuerySpansLimitContext(s.ctx, start, end, expr, limit)
 }
+
+func (s requestStore) QueryTraceLogs(ids []model.TraceID, limit int) ([]model.LogRecord, int, error) {
+	return s.engine.QueryTraceLogsContext(s.ctx, ids, limit)
+}
