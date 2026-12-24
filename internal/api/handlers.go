@@ -32,6 +32,18 @@ func fail(w http.ResponseWriter, code int, msg string) {
 }
 
 func (s *Server) failStorage(w http.ResponseWriter, err error, fallback string) {
+	if errors.Is(err, storage.ErrTraceSummarized) {
+		fail(w, http.StatusGone, err.Error())
+		return
+	}
+	if errors.Is(err, storage.ErrTraceUncertainInSummary) {
+		fail(w, http.StatusNotFound, err.Error())
+		return
+	}
+	if errors.Is(err, storage.ErrSummaryQueryUnsupported) {
+		fail(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
 	if errors.Is(err, storage.ErrArchiveNotFound) ||
 		errors.Is(err, storage.ErrArchiveExpired) ||
 		errors.Is(err, storage.ErrArchiveStale) ||
@@ -114,7 +126,7 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		q.Limit = limit
 	}
 	result, err := query.NewExecutor(requestStore{r.Context(), s.engine}).ExecutePlan(query.Plan(q), query.ExecOptions{MinTime: start, MaxTime: end})
-	if errors.Is(err, query.ErrGroupLimitExceeded) || errors.Is(err, query.ErrBucketLimit) {
+	if errors.Is(err, query.ErrGroupLimitExceeded) || errors.Is(err, query.ErrBucketLimit) || errors.Is(err, query.ErrSummaryQueryUnsupported) {
 		fail(w, 422, err.Error())
 		return
 	}
@@ -133,7 +145,9 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		out := wire.TimeSeries{
 			Matched: result.Matched, StartNS: result.BucketStart, BucketNS: int64(q.Bucket), BucketCount: result.BucketCount,
 			Aggregate: q.Agg.Func.String(), Field: q.Agg.Field, GroupBy: q.Agg.GroupBy, Truncated: result.Truncated,
-			Series: make([]wire.Series, len(result.Series)),
+			Summarized: result.Summarized, Approximate: result.Approximate, SummaryWindow: result.SummaryWindow,
+			MaxRelError: result.ApproxRelError,
+			Series:      make([]wire.Series, len(result.Series)),
 		}
 		for i, series := range result.Series {
 			points := make([]wire.Point, len(series.Points))
@@ -141,6 +155,10 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 				points[j].Count = p.Count
 				if p.Valid {
 					points[j].Value = wire.Number(p.Value)
+					if p.HasBounds {
+						points[j].Low = wire.Number(p.ApproxLow)
+						points[j].High = wire.Number(p.ApproxHigh)
+					}
 				}
 			}
 			out.Series[i] = wire.Series{Group: series.Group, Points: points}
@@ -150,22 +168,48 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 	}
 	if q.Agg != nil {
 		type group struct {
-			Group string `json:"group"`
-			Count int    `json:"count"`
-			Value any    `json:"value"`
+			Group       string  `json:"group"`
+			Count       int     `json:"count"`
+			Value       any     `json:"value"`
+			Low         any     `json:"low,omitempty"`
+			High        any     `json:"high,omitempty"`
+			MaxRelError float64 `json:"max_rel_error,omitempty"`
 		}
 		groups := make([]group, len(result.Groups))
 		for i, g := range result.Groups {
-			groups[i] = group{g.Group, g.Count, wire.Number(g.Value)}
+			gr := group{Group: g.Group, Count: g.Count, Value: wire.Number(g.Value)}
+			if g.HasBounds {
+				gr.Low = wire.Number(g.ApproxLow)
+				gr.High = wire.Number(g.ApproxHigh)
+				gr.MaxRelError = g.ApproxRelError
+			}
+			groups[i] = gr
 		}
-		respond(w, 200, map[string]any{"matched": result.Matched, "groups": groups})
+		resp := map[string]any{"matched": result.Matched, "groups": groups}
+		if result.Summarized {
+			resp["summarized"] = true
+		}
+		if result.Approximate {
+			resp["approximate"] = true
+		}
+		if result.SummaryWindow != nil {
+			resp["summary_window"] = result.SummaryWindow
+		}
+		respond(w, 200, resp)
 		return
 	}
 	spans := make([]wire.SpanData, len(result.Spans))
 	for i, v := range result.Spans {
 		spans[i] = wire.Span(v)
 	}
-	respond(w, 200, map[string]any{"matched": result.Matched, "spans": spans})
+	resp := map[string]any{"matched": result.Matched, "spans": spans}
+	if result.Summarized {
+		resp["summarized"] = true
+	}
+	if result.SummaryWindow != nil {
+		resp["summary_window"] = result.SummaryWindow
+	}
+	respond(w, 200, resp)
 }
 
 func (s *Server) lookup(w http.ResponseWriter, r *http.Request, id model.TraceID) []model.Span {
@@ -256,6 +300,13 @@ func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(body) > 8192 {
 		fail(w, 400, "query exceeds 8192 bytes")
+		return
+	}
+	if sum, ok, err := s.engine.ArchiveSummaryDataContext(r.Context()); err != nil {
+		s.failStorage(w, err, "log lookup failed")
+		return
+	} else if ok && sum.HasDroppedLogs && (start == 0 || start <= sum.WindowEnd) && (end == 0 || end >= sum.WindowStart) {
+		fail(w, http.StatusUnprocessableEntity, storage.ErrSummaryQueryUnsupported.Error())
 		return
 	}
 	q := storage.LogQuery{
@@ -365,7 +416,13 @@ func (s *Server) services(w http.ResponseWriter, r *http.Request) {
 		s.failStorage(w, err, "service lookup failed")
 		return
 	}
-	respond(w, 200, map[string]any{"services": services})
+	resp := map[string]any{"services": services}
+	if sum, ok, err := s.engine.ArchiveSummaryDataContext(r.Context()); err == nil && ok && sum.DroppedTraces > 0 &&
+		(start == 0 || start <= sum.WindowEnd) && (end == 0 || end >= sum.WindowStart) {
+		resp["summarized"] = true
+		resp["summary_window"] = [2]int64{sum.WindowStart, sum.WindowEnd}
+	}
+	respond(w, 200, resp)
 }
 
 type statsResponse struct {

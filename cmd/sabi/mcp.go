@@ -188,9 +188,11 @@ type mcpSpan struct {
 }
 
 type mcpSearchOutput struct {
-	Matched   int       `json:"matched"`
-	Truncated bool      `json:"truncated,omitempty"`
-	Spans     []mcpSpan `json:"spans"`
+	Matched       int       `json:"matched"`
+	Truncated     bool      `json:"truncated,omitempty"`
+	Summarized    bool      `json:"summarized,omitempty"`
+	SummaryWindow *[2]int64 `json:"summary_window,omitempty"`
+	Spans         []mcpSpan `json:"spans"`
 }
 
 func (h mcpHandler) searchSpans(ctx context.Context, _ *mcp.CallToolRequest, in mcpSearchInput) (*mcp.CallToolResult, mcpSearchOutput, error) {

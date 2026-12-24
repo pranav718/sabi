@@ -17,6 +17,11 @@ func Read(ctx context.Context, engine *storage.Engine, now time.Time, width time
 	if err != nil {
 		return Report{}, err
 	}
+	if sum, ok, err := engine.ArchiveSummaryDataContext(ctx); err != nil {
+		return Report{}, err
+	} else if ok && sum.DroppedTraces > 0 && w.EndNS > sum.WindowStart && w.StartNS <= sum.WindowEnd {
+		return Report{}, storage.ErrSummaryQueryUnsupported
+	}
 	spans, matched, err := engine.QuerySpansLimitContext(ctx, w.StartNS, w.EndNS-1, nil, maxSpans)
 	if err != nil {
 		return Report{}, err

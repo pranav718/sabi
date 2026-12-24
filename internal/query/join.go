@@ -30,6 +30,15 @@ func (e *Executor) joinLogs(plan *ExecutionPlan, opts ExecOptions) (*Result, err
 	if !ok {
 		return nil, errors.New("query: store does not support log joins")
 	}
+	if plan.TraceID == nil {
+		summary, ok, err := e.activeSummary()
+		if err != nil {
+			return nil, err
+		}
+		if ok && summary.DroppedTraces > 0 && summaryOverlapsSpanQuery(&summary, opts.MinTime, opts.MaxTime) {
+			return nil, ErrSummaryQueryUnsupported
+		}
+	}
 	input, q := *plan, *plan.Query
 	if q.Limit == 0 || q.Limit > 1000 {
 		q.Limit = 1000

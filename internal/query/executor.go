@@ -22,14 +22,19 @@ const (
 )
 
 var (
-	ErrGroupLimitExceeded = errors.New("query: group by cardinality limit exceeded")
-	ErrBucketLimit        = errors.New("query: bucket limit exceeded")
-	ErrBucketWindow       = errors.New("query: invalid bucket time window")
+	ErrGroupLimitExceeded      = errors.New("query: group by cardinality limit exceeded")
+	ErrBucketLimit             = errors.New("query: bucket limit exceeded")
+	ErrBucketWindow            = errors.New("query: invalid bucket time window")
+	ErrSummaryQueryUnsupported = errors.New("query: exact aggregation over uncovered attribute is guarded on summarized windows")
 )
 
 type SpanStore interface {
 	FindTrace(traceID model.TraceID) ([]model.Span, error)
 	QuerySpans(minTime, maxTime int64, expr *index.Expr) ([]model.Span, error)
+}
+
+type spanSummaryReader interface {
+	ArchiveSummaryData() (model.SummaryData, bool, error)
 }
 
 type spanCounter interface {
@@ -51,15 +56,22 @@ type ExecOptions struct {
 }
 
 type GroupResult struct {
-	Group string
-	Value float64
-	Count int
+	Group          string
+	Value          float64
+	Count          int
+	ApproxLow      float64
+	ApproxHigh     float64
+	ApproxRelError float64
+	HasBounds      bool
 }
 
 type Point struct {
-	Count int
-	Value float64
-	Valid bool
+	Count      int
+	Value      float64
+	Valid      bool
+	ApproxLow  float64
+	ApproxHigh float64
+	HasBounds  bool
 }
 
 type Series struct {
@@ -68,14 +80,18 @@ type Series struct {
 }
 
 type Result struct {
-	Spans       []model.Span
-	Join        *LogJoin
-	Groups      []GroupResult
-	Matched     int
-	BucketStart int64
-	BucketCount int
-	Series      []Series
-	Truncated   bool
+	Spans          []model.Span
+	Join           *LogJoin
+	Groups         []GroupResult
+	Matched        int
+	BucketStart    int64
+	BucketCount    int
+	Series         []Series
+	Truncated      bool
+	Summarized     bool
+	Approximate    bool
+	SummaryWindow  *[2]int64
+	ApproxRelError float64
 }
 
 type Executor struct {
@@ -114,6 +130,25 @@ func (e *Executor) executeSpans(plan *ExecutionPlan, opts ExecOptions) (*Result,
 	}
 
 	agg := plan.Query.Agg
+	if plan.TraceID == nil {
+		summary, ok, err := e.activeSummary()
+		if err != nil {
+			return nil, err
+		}
+		if ok && summaryOverlapsSpanQuery(&summary, opts.MinTime, opts.MaxTime) {
+			if agg != nil {
+				return e.executeSummarizedAgg(plan, opts, &summary, maxGroups)
+			}
+			res, err := e.scanSpans(plan, opts, 0, true)
+			if err != nil {
+				return nil, err
+			}
+			res.Summarized = true
+			res.SummaryWindow = &[2]int64{summary.WindowStart, summary.WindowEnd}
+			return res, nil
+		}
+	}
+
 	ungrouped := agg != nil && index.NormalizeTerm(agg.GroupBy) == ""
 	countOnly := ungrouped && agg.Func == AggCount
 	if ungrouped && plan.TraceID == nil && !plan.NeedsPostFilter {
@@ -136,6 +171,9 @@ func (e *Executor) executeSpans(plan *ExecutionPlan, opts ExecOptions) (*Result,
 
 	var spans []model.Span
 	var err error
+	if plan.TraceID == nil && agg == nil {
+		return e.scanSpans(plan, opts, plan.Query.Limit, false)
+	}
 
 	if plan.TraceID != nil {
 		spans, err = e.store.FindTrace(*plan.TraceID)
@@ -145,18 +183,6 @@ func (e *Executor) executeSpans(plan *ExecutionPlan, opts ExecOptions) (*Result,
 		if opts.MinTime != 0 || opts.MaxTime != 0 {
 			spans = filterTime(spans, opts.MinTime, opts.MaxTime)
 		}
-	} else if agg == nil && !plan.NeedsPostFilter && plan.Query.Limit > 0 {
-		if l, ok := e.store.(spanLimitReader); ok {
-			limited, matched, err := l.QuerySpansLimit(opts.MinTime, opts.MaxTime, plan.IndexExpr, plan.Query.Limit)
-			if err != nil {
-				return nil, err
-			}
-			return &Result{Spans: limited, Matched: matched}, nil
-		}
-		spans, err = e.store.QuerySpans(opts.MinTime, opts.MaxTime, plan.IndexExpr)
-		if err != nil {
-			return nil, err
-		}
 	} else {
 		spans, err = e.store.QuerySpans(opts.MinTime, opts.MaxTime, plan.IndexExpr)
 		if err != nil {
@@ -164,10 +190,67 @@ func (e *Executor) executeSpans(plan *ExecutionPlan, opts ExecOptions) (*Result,
 		}
 	}
 
-	keep := len(spans)
+	matched := len(spans)
+	if plan.NeedsPostFilter && plan.Query.Filter != nil {
+		match := PrepareFilter(plan.Query.Filter)
+		keep := len(spans)
+		if countOnly {
+			keep = 0
+		}
+		matched = 0
+		for i := range spans {
+			if !match(&spans[i]) {
+				continue
+			}
+			if matched < keep && matched != i {
+				spans[matched] = spans[i]
+			}
+			matched++
+		}
+		spans = spans[:min(keep, matched)]
+	}
 	if countOnly {
-		keep = 0
-	} else if agg == nil && plan.Query.Limit > 0 {
+		return countResult(matched), nil
+	}
+	if agg == nil {
+		if plan.Query.Limit > 0 && len(spans) > plan.Query.Limit {
+			spans = spans[:plan.Query.Limit]
+		}
+		if len(spans) < cap(spans)/2 {
+			spans = slices.Clone(spans)
+		}
+		return &Result{Spans: spans, Matched: matched}, nil
+	}
+
+	groups, err := computeAgg(spans, agg, maxGroups, plan.Query.Limit)
+	if err != nil {
+		return nil, err
+	}
+	if plan.Query.Limit > 0 && len(groups) > plan.Query.Limit {
+		groups = groups[:plan.Query.Limit]
+	}
+	return &Result{
+		Groups:  groups,
+		Matched: matched,
+	}, nil
+}
+
+func (e *Executor) scanSpans(plan *ExecutionPlan, opts ExecOptions, _ int, _ bool) (*Result, error) {
+	if !plan.NeedsPostFilter && plan.Query.Limit > 0 {
+		if l, ok := e.store.(spanLimitReader); ok {
+			limited, matched, err := l.QuerySpansLimit(opts.MinTime, opts.MaxTime, plan.IndexExpr, plan.Query.Limit)
+			if err != nil {
+				return nil, err
+			}
+			return &Result{Spans: limited, Matched: matched}, nil
+		}
+	}
+	spans, err := e.store.QuerySpans(opts.MinTime, opts.MaxTime, plan.IndexExpr)
+	if err != nil {
+		return nil, err
+	}
+	keep := len(spans)
+	if plan.Query.Limit > 0 {
 		keep = min(keep, plan.Query.Limit)
 	}
 	matched := len(spans)
@@ -184,31 +267,11 @@ func (e *Executor) executeSpans(plan *ExecutionPlan, opts ExecOptions) (*Result,
 			matched++
 		}
 	}
-	if countOnly {
-		return countResult(matched), nil
-	}
 	spans = spans[:min(keep, matched)]
-	if agg == nil {
-		if len(spans) < cap(spans)/2 {
-			spans = slices.Clone(spans)
-		}
-		return &Result{
-			Spans:   spans,
-			Matched: matched,
-		}, nil
+	if len(spans) < cap(spans)/2 {
+		spans = slices.Clone(spans)
 	}
-
-	groups, err := computeAgg(spans, agg, maxGroups, plan.Query.Limit)
-	if err != nil {
-		return nil, err
-	}
-	if plan.Query.Limit > 0 && len(groups) > plan.Query.Limit {
-		groups = groups[:plan.Query.Limit]
-	}
-	return &Result{
-		Groups:  groups,
-		Matched: matched,
-	}, nil
+	return &Result{Spans: spans, Matched: matched}, nil
 }
 
 func countResult(n int) *Result {
@@ -292,6 +355,15 @@ func (e *Executor) executeBucketed(plan *ExecutionPlan, opts ExecOptions) (*Resu
 	last := (opts.MaxTime - 1) / step
 	if last-first >= maxBuckets {
 		return nil, ErrBucketLimit
+	}
+	if plan.TraceID == nil {
+		summary, ok, err := e.activeSummary()
+		if err != nil {
+			return nil, err
+		}
+		if ok && summaryOverlapsBucketQuery(&summary, opts.MinTime, opts.MaxTime) {
+			return e.executeSummarizedBucketed(plan, opts, &summary, first, int(last-first)+1)
+		}
 	}
 	n := int(last-first) + 1
 	out := &Result{BucketStart: first * step, BucketCount: n}
