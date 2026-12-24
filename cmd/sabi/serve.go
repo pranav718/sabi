@@ -234,6 +234,8 @@ func buildStorageOptions(opts serveOptions, logErr func(string, error)) (storage
 		MaxDiskBytes:                opts.maxDiskBytes,
 		ColdTierAfter:               opts.coldTierAfter,
 		ObjStore:                    store,
+		PublishCatalog:              store != nil && opts.coldTierAfter > 0,
+		CatalogRetainVersions:       16,
 		OnError:                     logErr,
 	}, nil
 }
