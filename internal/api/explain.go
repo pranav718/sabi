@@ -43,7 +43,7 @@ func (s *Server) explainTrace(w http.ResponseWriter, r *http.Request) {
 		case ctx.Err() != nil:
 			fail(w, 504, "trace lookup timed out")
 		case err != nil:
-			fail(w, 500, "trace lookup failed")
+			s.failStorage(w, err, "trace lookup failed")
 		case len(spans) == 0:
 			fail(w, 404, "trace not found")
 		default:

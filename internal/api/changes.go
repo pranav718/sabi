@@ -50,7 +50,7 @@ func (s *Server) recentChanges(w http.ResponseWriter, r *http.Request) {
 		fail(w, 422, "change detection limit exceeded, try a shorter window")
 		return
 	case err != nil:
-		fail(w, 500, "could not read changes")
+		s.failStorage(w, err, "could not read changes")
 		return
 	}
 	respond(w, 200, rankChanges(report, limit))

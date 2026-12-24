@@ -55,7 +55,7 @@ func (s *Server) writeLogJoin(w http.ResponseWriter, r *http.Request, result *qu
 				MinTime: start, MaxTime: end, Name: metric, Services: join.Services, Limit: limit,
 			})
 			if err != nil {
-				fail(w, 500, "metric context lookup failed")
+				s.failStorage(w, err, "metric context lookup failed")
 				return
 			}
 			metrics.Matched = matched
