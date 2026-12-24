@@ -16,6 +16,7 @@ func (e *SyntaxError) Error() string {
 
 type Query struct {
 	Filter FilterNode
+	Bucket time.Duration
 	Agg    *AggStage
 	Limit  int
 }

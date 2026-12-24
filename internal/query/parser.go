@@ -257,7 +257,7 @@ func (p *parser) parseValue() (Value, error) {
 func (p *parser) parsePipeStage(q *Query) error {
 	tok := p.cur()
 	if tok.Kind != TokenIdent {
-		return &SyntaxError{Pos: tok.Pos, Msg: "expected pipe stage (aggregation or limit)"}
+		return &SyntaxError{Pos: tok.Pos, Msg: "expected pipe stage (bucket, aggregation, or limit)"}
 	}
 
 	if strings.EqualFold(tok.Text, "limit") {
@@ -285,8 +285,31 @@ func (p *parser) parsePipeStage(q *Query) error {
 		return &SyntaxError{Pos: tok.Pos, Msg: "multiple aggregation stages are not supported"}
 	}
 
+	if strings.EqualFold(tok.Text, "bucket") {
+		p.advance()
+		if p.cur().Kind != TokenLParen {
+			return &SyntaxError{Pos: p.cur().Pos, Msg: "expected '(' after bucket"}
+		}
+		p.advance()
+
+		pos := p.cur().Pos
+		interval, err := p.parseValue()
+		if err != nil || interval.Duration <= 0 {
+			return &SyntaxError{Pos: pos, Msg: "bucket interval must be a positive duration"}
+		}
+		if p.cur().Kind != TokenRParen {
+			return &SyntaxError{Pos: p.cur().Pos, Msg: "expected ')' after bucket interval"}
+		}
+		p.advance()
+		q.Bucket = interval.Duration
+		tok = p.cur()
+	}
+
 	fn, ok := parseAggFunc(tok.Text)
-	if !ok {
+	if !ok || tok.Kind != TokenIdent {
+		if q.Bucket > 0 {
+			return &SyntaxError{Pos: tok.Pos, Msg: fmt.Sprintf("expected aggregation after bucket, got %q", tok.Text)}
+		}
 		return &SyntaxError{Pos: tok.Pos, Msg: fmt.Sprintf("unknown pipe stage %q", tok.Text)}
 	}
 	p.advance()
