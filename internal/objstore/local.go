@@ -13,7 +13,8 @@ import (
 )
 
 type LocalStore struct {
-	root string
+	root     string
+	readOnly bool
 }
 
 func NewLocalStore(root string) (*LocalStore, error) {
@@ -29,6 +30,25 @@ func NewLocalStore(root string) (*LocalStore, error) {
 		return nil, err
 	}
 	return &LocalStore{root: resolved}, nil
+}
+
+func NewReadOnlyLocalStore(root string) (*LocalStore, error) {
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
+	st, err := os.Stat(abs)
+	if err != nil {
+		return nil, err
+	}
+	if !st.IsDir() {
+		return nil, fmt.Errorf("objstore: %s is not a directory", root)
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return nil, err
+	}
+	return &LocalStore{root: resolved, readOnly: true}, nil
 }
 
 func (l *LocalStore) resolve(key string) (string, error) {
@@ -59,6 +79,9 @@ func (l *LocalStore) resolve(key string) (string, error) {
 }
 
 func (l *LocalStore) Put(ctx context.Context, key string, r io.Reader, size int64) error {
+	if l.readOnly {
+		return ErrReadOnly
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -176,6 +199,9 @@ func (l *LocalStore) GetRange(ctx context.Context, key string, offset, length in
 }
 
 func (l *LocalStore) Delete(ctx context.Context, key string) error {
+	if l.readOnly {
+		return ErrReadOnly
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}

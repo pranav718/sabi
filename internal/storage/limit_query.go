@@ -119,6 +119,11 @@ func (cr *ColdSegmentReader) QuerySpansLimit(ctx context.Context, minTime, maxTi
 	if err := cr.checkAccess(); err != nil {
 		return nil, 0, err
 	}
+	if cr.manifestSeg.SpanCount == 0 || !outsideTimeWindow(cr.manifestSeg.SpanCount, cr.manifestSeg.MinTime, cr.manifestSeg.MaxTime, minTime, maxTime) {
+		if err := cr.verifyArchiveMeta(ctx); err != nil {
+			return nil, 0, err
+		}
+	}
 	return querySegmentSpans(spanQueryTarget{
 		spanCount: cr.manifestSeg.SpanCount,
 		minTime:   cr.manifestSeg.MinTime,

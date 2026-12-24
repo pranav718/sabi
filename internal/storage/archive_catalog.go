@@ -209,6 +209,9 @@ func (e *Engine) isClosed() bool {
 }
 
 func (e *Engine) PublishArchiveCatalog(ctx context.Context) (*ArchiveCatalog, error) {
+	if e.readOnly {
+		return nil, ErrArchiveReadOnly
+	}
 	pubCtx, cancel := e.withStopCancel(ctx)
 	defer cancel()
 

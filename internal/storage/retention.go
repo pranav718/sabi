@@ -35,6 +35,9 @@ func coldObjectKey(storeID string, segID uint64) string {
 }
 
 func (e *Engine) TierColdSegments(ctx context.Context, now time.Time) (int, error) {
+	if e.readOnly {
+		return 0, ErrArchiveReadOnly
+	}
 	if e.opts.ObjStore == nil || e.opts.ColdTierAfter <= 0 {
 		return 0, nil
 	}
@@ -223,6 +226,9 @@ func (e *Engine) catalogActiveLocked() bool {
 }
 
 func (e *Engine) EnforceRetention(now time.Time) (int, error) {
+	if e.readOnly {
+		return 0, ErrArchiveReadOnly
+	}
 	e.catalogMu.Lock()
 	defer e.catalogMu.Unlock()
 

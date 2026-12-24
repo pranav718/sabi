@@ -137,6 +137,12 @@ func (e *Engine) projectSpans(ctx context.Context, start, end int64, expr *index
 	var activeCold []*ColdSegmentReader
 	for _, cr := range cold {
 		ms := cr.manifestSeg
+		if ms.SpanCount == 0 {
+			if err := cr.verifyArchiveMeta(ctx); err != nil {
+				return err
+			}
+			continue
+		}
 		if !outsideTimeWindow(ms.SpanCount, ms.MinTime, ms.MaxTime, start, end) {
 			activeCold = append(activeCold, cr)
 		}

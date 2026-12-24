@@ -67,6 +67,12 @@ func (e *Engine) RecentTraceIDsContext(ctx context.Context, root model.Span, sin
 	}
 	for _, cr := range cold {
 		m := cr.manifestSeg
+		if m.SpanCount == 0 {
+			if err := cr.verifyArchiveMeta(ctx); err != nil {
+				return nil, false, err
+			}
+			continue
+		}
 		if m.SpanCount > 0 && m.MinTime < root.StartTime && m.MaxTime >= since {
 			sources = append(sources, source{id: m.ID, maxTime: m.MaxTime, cold: cr, open: cr.columnReader})
 		}

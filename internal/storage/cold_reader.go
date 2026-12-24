@@ -85,6 +85,14 @@ func (cr *ColdSegmentReader) checkAccess() error {
 	return nil
 }
 
+func (cr *ColdSegmentReader) verifyArchiveMeta(ctx context.Context) error {
+	if _, isArchive := cr.store.(*archiveCatalogStore); isArchive {
+		_, err := cr.loadMeta(ctx)
+		return err
+	}
+	return nil
+}
+
 func (cr *ColdSegmentReader) SizeBytes() int64 {
 	return cr.manifestSeg.SizeBytes
 }
@@ -151,6 +159,12 @@ func (cr *ColdSegmentReader) loadMeta(ctx context.Context) (*SegmentMeta, error)
 	if msg := validateSegmentBlocks(&meta, footerStart); msg != "" {
 		return nil, fmt.Errorf("%w: cold %s", ErrCorruptSegment, msg)
 	}
+	if _, isArchive := cr.store.(*archiveCatalogStore); isArchive {
+		if meta.SpanCount != cr.manifestSeg.SpanCount || meta.LogCount != cr.manifestSeg.LogCount || meta.MetricCount != cr.manifestSeg.MetricCount {
+			return nil, fmt.Errorf("%w: catalog/footer count mismatch (spans %d!=%d, logs %d!=%d, metrics %d!=%d)",
+				ErrCorruptSegment, cr.manifestSeg.SpanCount, meta.SpanCount, cr.manifestSeg.LogCount, meta.LogCount, cr.manifestSeg.MetricCount, meta.MetricCount)
+		}
+	}
 
 	cr.mu.Lock()
 	if cr.meta == nil {
@@ -213,7 +227,7 @@ func (cr *ColdSegmentReader) loadIndex(ctx context.Context, count uint32, blockN
 		return nil, err
 	}
 	if count == 0 {
-		return nil, nil
+		return nil, cr.verifyArchiveMeta(ctx)
 	}
 	cr.mu.Lock()
 	if *loaded {
@@ -302,7 +316,7 @@ func (cr *ColdSegmentReader) findSpansByTraceID(ctx context.Context, traceID mod
 		return nil, err
 	}
 	if cr.manifestSeg.SpanCount == 0 {
-		return nil, nil
+		return nil, cr.verifyArchiveMeta(ctx)
 	}
 	idx, err := cr.SpanIndex(ctx)
 	if err != nil {
@@ -380,6 +394,9 @@ func (cr *ColdSegmentReader) ReadSpansByRows(ctx context.Context, rows []uint32)
 		return nil, err
 	}
 	if cr.manifestSeg.SpanCount == 0 || len(rows) == 0 {
+		if cr.manifestSeg.SpanCount == 0 {
+			return nil, cr.verifyArchiveMeta(ctx)
+		}
 		return nil, nil
 	}
 	meta, err := cr.loadMeta(ctx)
@@ -522,7 +539,7 @@ func (cr *ColdSegmentReader) ReadSpans(ctx context.Context) ([]model.Span, error
 		return nil, err
 	}
 	if cr.manifestSeg.SpanCount == 0 {
-		return nil, nil
+		return nil, cr.verifyArchiveMeta(ctx)
 	}
 	meta, err := cr.loadMeta(ctx)
 	if err != nil {

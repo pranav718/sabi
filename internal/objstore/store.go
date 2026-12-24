@@ -12,6 +12,7 @@ import (
 var (
 	ErrNotFound   = errors.New("objstore: object not found")
 	ErrInvalidKey = errors.New("objstore: invalid object key")
+	ErrReadOnly   = errors.New("objstore: store is read-only")
 )
 
 type ObjectInfo struct {

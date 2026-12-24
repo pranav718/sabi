@@ -352,6 +352,9 @@ func (e *Engine) writeCompaction(plan *compactionPlan, minLSN, maxLSN uint64) (s
 }
 
 func (e *Engine) CompactOnce() (bool, error) {
+	if e.readOnly {
+		return false, ErrArchiveReadOnly
+	}
 	plan, err := e.pickCompactionPlan()
 	if err != nil || plan == nil {
 		return false, err
