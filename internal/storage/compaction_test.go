@@ -27,6 +27,7 @@ type countingStore struct {
 	rngCalls  atomic.Int64
 	rngBytes  atomic.Int64
 	delCalls  atomic.Int64
+	listCalls atomic.Int64
 	statCalls atomic.Int64
 }
 
@@ -53,6 +54,7 @@ func (c *countingStore) Delete(ctx context.Context, key string) error {
 }
 
 func (c *countingStore) List(ctx context.Context, prefix string) ([]objstore.ObjectInfo, error) {
+	c.listCalls.Add(1)
 	return c.inner.List(ctx, prefix)
 }
 
