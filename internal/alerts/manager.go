@@ -12,9 +12,11 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/pranav718/sabi/internal/changes"
 	"github.com/pranav718/sabi/internal/index"
 	"github.com/pranav718/sabi/internal/model"
 	"github.com/pranav718/sabi/internal/query"
@@ -28,11 +30,14 @@ const (
 	StateOK      State = "ok"
 	StatePending State = "pending"
 	StateFiring  State = "firing"
+
+	maxChangeGroups = 16
 )
 
 type RuleStatus struct {
 	Name             string            `json:"name"`
 	Query            string            `json:"query"`
+	Change           string            `json:"change,omitempty"`
 	State            State             `json:"state"`
 	LastValue        any               `json:"last_value"`
 	MatchingGroup    string            `json:"matching_group,omitempty"`
@@ -49,6 +54,7 @@ type WebhookPayload struct {
 	Rule      string            `json:"rule"`
 	Status    string            `json:"status"`
 	Query     string            `json:"query"`
+	Change    string            `json:"change,omitempty"`
 	Value     any               `json:"value"`
 	Threshold float64           `json:"threshold"`
 	Condition Operator          `json:"condition"`
@@ -82,12 +88,16 @@ type Manager struct {
 func NewManager(engine *storage.Engine, rules []Rule) *Manager {
 	entries := make([]*ruleEntry, len(rules))
 	for i, r := range rules {
-		if r.Window <= 0 {
-			r.Window = Duration(DefaultWindow)
-		}
 		var planErr error
-		if r.plan == nil {
-			r.plan, planErr = alertPlan(r.Query)
+		if r.Change != "" {
+			planErr = r.prepareChange()
+		} else {
+			if r.Window <= 0 {
+				r.Window = Duration(DefaultWindow)
+			}
+			if r.plan == nil {
+				r.plan, planErr = alertPlan(r.Query)
+			}
 		}
 		entries[i] = &ruleEntry{
 			rule:    r,
@@ -95,7 +105,8 @@ func NewManager(engine *storage.Engine, rules []Rule) *Manager {
 			groups:  make(map[string]*groupState),
 			status: RuleStatus{
 				Name:      r.Name,
-				Query:     r.Query,
+				Query:     ruleQueryLabel(r),
+				Change:    r.Change,
 				State:     StateOK,
 				LastValue: 0.0,
 				Labels:    cloneMap(r.Labels),
@@ -170,25 +181,32 @@ func (m *Manager) evalEntry(ctx context.Context, entry *ruleEntry, now time.Time
 	defer entry.evalMu.Unlock()
 
 	r := entry.rule
-	var res *query.Result
-	err := entry.planErr
-	if err == nil {
-		minTS := max(int64(0), now.Add(-r.Window.Duration()).UnixNano())
-		maxTS := now.UnixNano()
-		res, err = query.NewExecutor(alertStore{ctx: ctx, engine: m.engine}).ExecutePlan(r.plan, query.ExecOptions{
-			MinTime: minTS,
-			MaxTime: maxTS,
-		})
-	}
-	if err != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
-		return
-	}
-
 	var evals []groupEval
 	var summaryVal float64
 	var summaryGroup string
+	err := entry.planErr
 	if err == nil {
-		evals, summaryVal, summaryGroup = evaluateResult(r, res)
+		if r.Change != "" {
+			var report changes.Report
+			report, err = changes.Read(ctx, m.engine, now, r.Window.Duration())
+			if err == nil {
+				evals = evaluateChanges(r, report)
+			}
+		} else {
+			minTS := max(int64(0), now.Add(-r.Window.Duration()).UnixNano())
+			maxTS := now.UnixNano()
+			var res *query.Result
+			res, err = query.NewExecutor(alertStore{ctx: ctx, engine: m.engine}).ExecutePlan(r.plan, query.ExecOptions{
+				MinTime: minTS,
+				MaxTime: maxTS,
+			})
+			if err == nil {
+				evals, summaryVal, summaryGroup = evaluateResult(r, res)
+			}
+		}
+	}
+	if ctx.Err() != nil {
+		return
 	}
 
 	var hookPayloads []*WebhookPayload
@@ -206,9 +224,32 @@ func (m *Manager) evalEntry(ctx context.Context, entry *ruleEntry, now time.Time
 	seenGroups := make(map[string]struct{}, len(evals))
 	for _, ev := range evals {
 		seenGroups[ev.group] = struct{}{}
+	}
+
+	// Resolve and clear any previously tracked groups absent from this window.
+	var staleGroups []string
+	for grp := range entry.groups {
+		if _, ok := seenGroups[grp]; !ok {
+			staleGroups = append(staleGroups, grp)
+		}
+	}
+	slices.Sort(staleGroups)
+	for _, grp := range staleGroups {
+		gs := entry.groups[grp]
+		if gs.state == StateFiring && r.WebhookURL != "" {
+			hookPayloads = append(hookPayloads, buildPayload(r, "resolved", 0, grp, ts))
+		}
+		delete(entry.groups, grp)
+	}
+
+	for _, ev := range evals {
 		gs := entry.groups[ev.group]
 		if ev.matched {
 			if gs == nil {
+				if r.Change != "" && len(entry.groups) >= maxChangeGroups {
+					entry.status.LastError = "change alert path limit reached"
+					continue
+				}
 				gs = &groupState{state: StateOK}
 				entry.groups[ev.group] = gs
 			}
@@ -243,22 +284,6 @@ func (m *Manager) evalEntry(ctx context.Context, entry *ruleEntry, now time.Time
 			}
 			delete(entry.groups, ev.group)
 		}
-	}
-
-	// Resolve and clear any previously tracked groups absent from this window.
-	var staleGroups []string
-	for grp := range entry.groups {
-		if _, ok := seenGroups[grp]; !ok {
-			staleGroups = append(staleGroups, grp)
-		}
-	}
-	slices.Sort(staleGroups)
-	for _, grp := range staleGroups {
-		gs := entry.groups[grp]
-		if gs.state == StateFiring && r.WebhookURL != "" {
-			hookPayloads = append(hookPayloads, buildPayload(r, "resolved", 0, grp, ts))
-		}
-		delete(entry.groups, grp)
 	}
 
 	// Derive aggregate rule status from highest-severity active group.
@@ -405,11 +430,47 @@ func evaluateResult(r Rule, res *query.Result) ([]groupEval, float64, string) {
 	return []groupEval{{group: "", value: val, matched: Compare(val, r.Condition, r.Threshold)}}, val, ""
 }
 
+func evaluateChanges(r Rule, report changes.Report) []groupEval {
+	var evals []groupEval
+	for _, c := range report.Changes {
+		if c.Kind != r.Change {
+			continue
+		}
+		var path strings.Builder
+		for i, op := range c.Path {
+			if i > 0 {
+				path.WriteString(" > ")
+			}
+			fmt.Fprintf(&path, "%q:%q", op.Service, op.Name)
+		}
+		group := path.String()
+		value := float64(c.After)
+		if c.Kind == "new_error" {
+			// The detector orders patterns by path. Count patterns because one request can hit several.
+			if n := len(evals); n > 0 && evals[n-1].group == group {
+				evals[n-1].value++
+				continue
+			}
+			value = 1
+		}
+		evals = append(evals, groupEval{group: group, value: value, matched: true})
+	}
+	return evals
+}
+
+func ruleQueryLabel(r Rule) string {
+	if r.Change != "" {
+		return "change:" + r.Change
+	}
+	return r.Query
+}
+
 func buildPayload(r Rule, status string, val float64, group string, ts time.Time) *WebhookPayload {
 	return &WebhookPayload{
 		Rule:      r.Name,
 		Status:    status,
-		Query:     r.Query,
+		Query:     ruleQueryLabel(r),
+		Change:    r.Change,
 		Value:     wire.Number(val),
 		Threshold: r.Threshold,
 		Condition: r.Condition,

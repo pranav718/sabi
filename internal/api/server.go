@@ -40,6 +40,7 @@ func NewWithAuth(engine *storage.Engine, capacity int, bearer auth.Bearer) *Serv
 	private := http.NewServeMux()
 	private.HandleFunc("GET /api/stats", s.stats)
 	private.HandleFunc("GET /api/search", s.search)
+	private.HandleFunc("GET /api/changes", s.recentChanges)
 	private.HandleFunc("GET /api/traces/{id}", s.getTrace)
 	private.HandleFunc("GET /api/traces/{id}/explain", s.explainTrace)
 	private.HandleFunc("GET /api/traces/{id}/logs", s.getTraceLogs)

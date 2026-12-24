@@ -20,6 +20,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/pranav718/sabi/internal/query"
 	"github.com/pranav718/sabi/internal/trace"
+	"github.com/pranav718/sabi/internal/wire"
 	"github.com/spf13/cobra"
 )
 
@@ -72,6 +73,10 @@ func newMCPServer(client apiClient) (*mcp.Server, error) {
 		Name: "explain_trace", Annotations: ro,
 		Description: "Compare call counts and timings with a healthy baseline or a specific trace. Includes evidence IDs and log references.",
 	}, h.explainTrace)
+	mcp.AddTool(srv, &mcp.Tool{
+		Name: "recent_changes", Annotations: ro,
+		Description: "Compare two completed windows for slower requests, new calls, repeated calls and new errors. Includes example trace IDs and sample counts. Omits error text and versions.",
+	}, h.recentChanges)
 	return srv, nil
 }
 
@@ -90,6 +95,55 @@ func (h mcpHandler) fetch(ctx context.Context, path string, out any) error {
 		return errors.New("invalid response from Sabi API")
 	}
 	return nil
+}
+
+type mcpChangesInput struct {
+	Window string `json:"window,omitempty" jsonschema:"Length of each window from 1m to 24h (default 15m)"`
+	Limit  int    `json:"limit,omitempty" jsonschema:"Maximum changes to return (default 20, max 100)"`
+}
+
+type mcpChangesOutput struct {
+	wire.ChangeWindow
+	Changes []wire.ChangeSummary `json:"changes"`
+}
+
+func (h mcpHandler) recentChanges(ctx context.Context, _ *mcp.CallToolRequest, in mcpChangesInput) (*mcp.CallToolResult, mcpChangesOutput, error) {
+	var out mcpChangesOutput
+	width, err := time.ParseDuration(cmp.Or(in.Window, "15m"))
+	if err != nil {
+		return nil, out, errors.New("invalid window duration")
+	}
+	limit := cmp.Or(in.Limit, 20)
+	path, err := changesPath(width, limit)
+	if err != nil {
+		return nil, out, err
+	}
+	if err := h.fetch(ctx, path, &out); err != nil {
+		return nil, mcpChangesOutput{}, err
+	}
+	if out.Changes == nil || out.Total < len(out.Changes) {
+		return nil, mcpChangesOutput{}, errors.New("invalid changes response")
+	}
+	out.Changes = out.Changes[:min(len(out.Changes), limit)]
+	out.Truncated = out.Truncated || len(out.Changes) < out.Total
+	for i := range out.Changes {
+		row := &out.Changes[i]
+		id, err := parseNonzeroTraceID(row.Example, "example trace ID")
+		if err != nil || len(row.Path) == 0 {
+			return nil, mcpChangesOutput{}, errors.New("invalid change")
+		}
+		row.Example = id.String()
+		for j := range row.Path {
+			op := &row.Path[j]
+			op.Service, op.Name = mcpText(op.Service), mcpText(op.Name)
+		}
+		if data, _ := json.Marshal(row.Path); len(data) > 18<<10 {
+			row.Path = []trace.Operation{row.Path[0], {Name: "..."}, row.Path[len(row.Path)-1]}
+			out.Truncated = true
+		}
+	}
+	err = boundMCPResult(&out, &out.Changes, &out.Truncated)
+	return nil, out, err
 }
 
 type mcpSearchInput struct {

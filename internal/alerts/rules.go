@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pranav718/sabi/internal/changes"
 	"github.com/pranav718/sabi/internal/query"
 )
 
@@ -59,20 +60,26 @@ func (d *Duration) UnmarshalJSON(data []byte) error {
 
 type Rule struct {
 	Name       string            `json:"name"`
-	Query      string            `json:"query"`
+	Query      string            `json:"query,omitempty"`
+	Change     string            `json:"change,omitempty"`
 	Window     Duration          `json:"window"`
 	Interval   Duration          `json:"interval"`
 	For        Duration          `json:"for,omitempty"`
-	Condition  Operator          `json:"condition"`
-	Threshold  float64           `json:"threshold"`
+	Condition  Operator          `json:"condition,omitempty"`
+	Threshold  float64           `json:"threshold,omitempty"`
 	WebhookURL string            `json:"webhook_url,omitempty"`
 	Labels     map[string]string `json:"labels,omitempty"`
 
 	plan *query.ExecutionPlan
 }
 
+type configRule struct {
+	Rule
+	Threshold *float64 `json:"threshold"`
+}
+
 type configFile struct {
-	Rules []Rule `json:"rules"`
+	Rules []configRule `json:"rules"`
 }
 
 func LoadConfig(path string) ([]Rule, error) {
@@ -102,6 +109,25 @@ func alertPlan(raw string) (*query.ExecutionPlan, error) {
 	return query.Plan(q), nil
 }
 
+func (r *Rule) prepareChange() error {
+	r.Change = strings.TrimSpace(r.Change)
+	if r.Window == 0 {
+		r.Window = Duration(changes.DefaultWindow)
+	}
+	switch r.Change {
+	case "slower", "more_calls", "new_call", "new_error":
+	default:
+		return fmt.Errorf("unsupported change %q", r.Change)
+	}
+	if r.Query != "" || r.Condition != "" || r.Threshold != 0 {
+		return errors.New("change rules cannot set query, condition or threshold")
+	}
+	if w := r.Window.Duration(); w < time.Minute || w > 24*time.Hour {
+		return errors.New("change window must be between 1m and 24h")
+	}
+	return nil
+}
+
 func ParseConfig(data []byte) ([]Rule, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
@@ -115,9 +141,11 @@ func ParseConfig(data []byte) ([]Rule, error) {
 		return nil, errors.New("parse alerts config: trailing tokens")
 	}
 
+	rules := make([]Rule, len(cfg.Rules))
 	seen := make(map[string]struct{}, len(cfg.Rules))
-	for i := range cfg.Rules {
-		r := &cfg.Rules[i]
+	for i, cr := range cfg.Rules {
+		r := &rules[i]
+		*r = cr.Rule
 		r.Name = strings.TrimSpace(r.Name)
 		if r.Name == "" {
 			return nil, fmt.Errorf("alert rule %d: name must not be empty", i)
@@ -127,17 +155,8 @@ func ParseConfig(data []byte) ([]Rule, error) {
 		}
 		seen[r.Name] = struct{}{}
 
-		plan, err := alertPlan(r.Query)
-		if err != nil {
-			return nil, fmt.Errorf("alert rule %q invalid query: %w", r.Name, err)
-		}
-		r.plan = plan
-
 		if r.Window < 0 {
 			return nil, fmt.Errorf("alert rule %q: window must not be negative", r.Name)
-		}
-		if r.Window == 0 {
-			r.Window = Duration(DefaultWindow)
 		}
 		if r.Interval < 0 {
 			return nil, fmt.Errorf("alert rule %q: interval must not be negative", r.Name)
@@ -149,14 +168,34 @@ func ParseConfig(data []byte) ([]Rule, error) {
 			return nil, fmt.Errorf("alert rule %q: for must not be negative", r.Name)
 		}
 
-		switch r.Condition {
-		case OpGT, OpGTE, OpLT, OpLTE, OpEQ, OpNEQ:
-		default:
-			return nil, fmt.Errorf("alert rule %q: invalid condition %q", r.Name, r.Condition)
-		}
+		if cr.Change != "" {
+			if cr.Threshold != nil {
+				return nil, fmt.Errorf("alert rule %q: change rule must not set threshold", r.Name)
+			}
+			if err := r.prepareChange(); err != nil {
+				return nil, fmt.Errorf("alert rule %q: %w", r.Name, err)
+			}
+		} else {
+			plan, err := alertPlan(r.Query)
+			if err != nil {
+				return nil, fmt.Errorf("alert rule %q invalid query: %w", r.Name, err)
+			}
+			r.plan = plan
 
-		if math.IsNaN(r.Threshold) || math.IsInf(r.Threshold, 0) {
-			return nil, fmt.Errorf("alert rule %q: threshold must be finite", r.Name)
+			if r.Window == 0 {
+				r.Window = Duration(DefaultWindow)
+			}
+			switch r.Condition {
+			case OpGT, OpGTE, OpLT, OpLTE, OpEQ, OpNEQ:
+			default:
+				return nil, fmt.Errorf("alert rule %q: invalid condition %q", r.Name, r.Condition)
+			}
+			if cr.Threshold != nil {
+				r.Threshold = *cr.Threshold
+			}
+			if math.IsNaN(r.Threshold) || math.IsInf(r.Threshold, 0) {
+				return nil, fmt.Errorf("alert rule %q: threshold must be finite", r.Name)
+			}
 		}
 
 		if r.WebhookURL != "" {
@@ -166,7 +205,7 @@ func ParseConfig(data []byte) ([]Rule, error) {
 			}
 		}
 	}
-	return cfg.Rules, nil
+	return rules, nil
 }
 
 func Compare(value float64, op Operator, threshold float64) bool {

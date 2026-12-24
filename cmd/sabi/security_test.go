@@ -201,7 +201,7 @@ func TestServeAuthAndTLS(t *testing.T) {
 		{"valid", "Bearer " + testToken, 200, codes.OK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, path := range []string{"/api/stats", "/api/search", "/api/logs", "/api/metrics", "/api/services", "/api/topology", "/api/alerts", "/metrics"} {
+			for _, path := range []string{"/api/stats", "/api/search", "/api/changes", "/api/logs", "/api/metrics", "/api/services", "/api/topology", "/api/alerts", "/metrics"} {
 				checkHTTP(t, "GET", addr.api, path, tc.header, tc.httpStatus)
 			}
 			if tc.httpStatus == 401 {
