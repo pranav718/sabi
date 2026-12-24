@@ -85,6 +85,10 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, err.Error())
 		return
 	}
+	if q.Bucket > 0 && (!params.Has("start") || !params.Has("end") || start >= end) {
+		fail(w, 400, "bucket queries require start < end (use --since in the CLI or choose a time window)")
+		return
+	}
 	if q.Limit > 0 && !params.Has("limit") {
 		limit = 10000
 	}
@@ -92,7 +96,7 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		q.Limit = limit
 	}
 	result, err := query.NewExecutor(requestStore{r.Context(), s.engine}).ExecutePlan(query.Plan(q), query.ExecOptions{MinTime: start, MaxTime: end})
-	if errors.Is(err, query.ErrGroupLimitExceeded) {
+	if errors.Is(err, query.ErrGroupLimitExceeded) || errors.Is(err, query.ErrBucketLimit) {
 		fail(w, 422, err.Error())
 		return
 	}
@@ -101,6 +105,25 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Context().Err() != nil {
+		return
+	}
+	if q.Bucket > 0 {
+		out := wire.TimeSeries{
+			Matched: result.Matched, StartNS: result.BucketStart, BucketNS: int64(q.Bucket), BucketCount: result.BucketCount,
+			Aggregate: q.Agg.Func.String(), Field: q.Agg.Field, GroupBy: q.Agg.GroupBy, Truncated: result.Truncated,
+			Series: make([]wire.Series, len(result.Series)),
+		}
+		for i, series := range result.Series {
+			points := make([]wire.Point, len(series.Points))
+			for j, p := range series.Points {
+				points[j].Count = p.Count
+				if p.Valid {
+					points[j].Value = wire.Number(p.Value)
+				}
+			}
+			out.Series[i] = wire.Series{Group: series.Group, Points: points}
+		}
+		respond(w, 200, out)
 		return
 	}
 	if q.Agg != nil {

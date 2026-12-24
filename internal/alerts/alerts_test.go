@@ -45,6 +45,7 @@ func TestParseConfigValidation(t *testing.T) {
 	}
 
 	badConfigs := []string{
+		`{"rules":[{"name":"a","query":"| bucket(1m) count()","condition":"gt","threshold":0}]}`,
 		`{"unknown": 1}`,
 		`{"rules":[{"name":"","query":"status=error","condition":"gt","threshold":1}]}`,
 		`{"rules":[{"name":"a","query":"status=error","condition":"gt","threshold":1},{"name":"a","query":"status=error","condition":"gt","threshold":1}]}`,

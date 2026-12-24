@@ -91,6 +91,17 @@ func LoadConfig(path string) ([]Rule, error) {
 	return ParseConfig(data)
 }
 
+func alertPlan(raw string) (*query.ExecutionPlan, error) {
+	q, err := query.Parse(raw)
+	if err != nil {
+		return nil, err
+	}
+	if q.Bucket > 0 {
+		return nil, errors.New("alert rules require one value per group")
+	}
+	return query.Plan(q), nil
+}
+
 func ParseConfig(data []byte) ([]Rule, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
@@ -116,11 +127,11 @@ func ParseConfig(data []byte) ([]Rule, error) {
 		}
 		seen[r.Name] = struct{}{}
 
-		parsed, err := query.Parse(r.Query)
+		plan, err := alertPlan(r.Query)
 		if err != nil {
 			return nil, fmt.Errorf("alert rule %q invalid query: %w", r.Name, err)
 		}
-		r.plan = query.Plan(parsed)
+		r.plan = plan
 
 		if r.Window < 0 {
 			return nil, fmt.Errorf("alert rule %q: window must not be negative", r.Name)

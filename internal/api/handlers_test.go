@@ -117,6 +117,23 @@ func TestSearchHandler(t *testing.T) {
 	}
 }
 
+func TestSearchTimeBuckets(t *testing.T) {
+	s := fixture(t)
+	path := "/api/search?q=" + url.QueryEscape("| bucket(50ns) p95(duration) by service")
+	get(t, s, path+"&end=201", 400, nil)
+	get(t, s, path+"&start=101&end=999999", 422, nil)
+	var result wire.TimeSeries
+	get(t, s, path+"&start=101&end=201&limit=1", 200, &result)
+	if result.Matched != 2 || result.StartNS != 100 || result.BucketNS != 50 || !result.Truncated ||
+		len(result.Series) != 1 || result.Series[0].Group != "db" {
+		t.Fatal(result)
+	}
+	points := result.Series[0].Points
+	if len(points) != 3 || points[0].Value != float64(15) || points[1].Value != nil || points[2].Value != nil {
+		t.Fatal(points)
+	}
+}
+
 func TestTraceHandlerNotFound(t *testing.T) {
 	s := fixture(t)
 	get(t, s, "/api/traces/"+model.TraceID{9}.String(), 404, nil)
