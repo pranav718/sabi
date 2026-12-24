@@ -82,7 +82,7 @@ func TestRunEmptyFailure(t *testing.T) {
 	cmd := newRootCmd()
 	cmd.SetErr(&stderr)
 	cmd.SetArgs([]string{"run", "--out", out, "--", "sh", "-c", `test -z "$(ls -A)" && exit 27`})
-	if err := cmd.ExecuteContext(t.Context()); err != childExit(27) || !strings.Contains(stderr.String(), "no telemetry received") {
+	if err := cmd.ExecuteContext(t.Context()); err != exitStatus(27) || !strings.Contains(stderr.String(), "no telemetry received") {
 		t.Fatalf("exit %v: %s", err, stderr.String())
 	}
 	var s run.Summary

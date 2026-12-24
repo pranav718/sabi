@@ -50,10 +50,6 @@ func newRunCmd() *cobra.Command {
 	return cmd
 }
 
-type childExit int
-
-func (e childExit) Error() string { return fmt.Sprintf("command exited with status %d", e) }
-
 func captureRun(cmd *cobra.Command, opts runOptions, args []string) error {
 	ctx := cmd.Context()
 	if err := ctx.Err(); err != nil {
@@ -112,7 +108,7 @@ func captureRun(cmd *cobra.Command, opts runOptions, args []string) error {
 			fmt.Fprintln(cmd.ErrOrStderr(), "sabi:", err)
 		}
 		cmd.SilenceErrors = true
-		return childExit(code)
+		return exitStatus(code)
 	}
 	return err
 }
