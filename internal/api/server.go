@@ -13,7 +13,6 @@ import (
 	"github.com/pranav718/sabi/internal/model"
 	"github.com/pranav718/sabi/internal/pubsub"
 	"github.com/pranav718/sabi/internal/storage"
-	"github.com/pranav718/sabi/internal/ui"
 )
 
 type Server struct {
@@ -58,17 +57,6 @@ func NewWithAuth(engine *storage.Engine, capacity int, bearer auth.Bearer) *Serv
 	s.mux.Handle("/api/", protected)
 	s.mux.Handle("GET /metrics", bearer.Protect(http.HandlerFunc(s.promMetrics)))
 	s.mux.Handle("GET /ws/tail", bearer.Protect(s.tail))
-
-	uiHandler := ui.Handler()
-	s.mux.Handle("GET /assets/", http.StripPrefix("/assets", uiHandler))
-	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			w.Header().Set("Allow", "GET, HEAD")
-			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		uiHandler.ServeHTTP(w, r)
-	})
 	return s
 }
 

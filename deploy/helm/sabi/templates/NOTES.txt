@@ -1,6 +1,6 @@
-Sabi UI and HTTP API:
+Sabi HTTP API:
   kubectl port-forward svc/{{ include "sabi.fullname" . }} 8080:{{ .Values.service.apiPort }}
-  Open http://127.0.0.1:8080
+  curl http://127.0.0.1:8080/healthz
 
 OTLP ingestion endpoints inside the cluster:
   gRPC: {{ include "sabi.fullname" . }}:{{ .Values.service.otlpGrpcPort }}
