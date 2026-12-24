@@ -152,6 +152,22 @@ func NewS3Store(cfg S3Config) (*S3Store, error) {
 	}, nil
 }
 
+func (s *S3Store) Identity() (endpoint, bucket, prefix string) {
+	scheme := strings.ToLower(s.endpoint.Scheme)
+	host := strings.ToLower(s.endpoint.Hostname())
+	port := s.endpoint.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	authority := host
+	if port != "" {
+		authority = host + ":" + port
+	}
+	path := strings.TrimRight(s.endpoint.Path, "/")
+	ep := scheme + "://" + authority + path
+	return ep, s.bucket, strings.Trim(s.prefix, "/")
+}
+
 func (s *S3Store) fullKey(key string) (string, error) {
 	cleaned, err := cleanKey(key)
 	if err != nil {
