@@ -114,6 +114,9 @@ func (sr *SegmentReader) ReadLogGranule(g int, dst []model.LogRecord) ([]model.L
 }
 
 func (cr *ColdSegmentReader) ReadLogs(ctx context.Context) ([]model.LogRecord, error) {
+	if err := cr.checkAccess(); err != nil {
+		return nil, err
+	}
 	if cr.manifestSeg.LogCount == 0 {
 		return nil, nil
 	}
@@ -126,6 +129,9 @@ func (cr *ColdSegmentReader) ReadLogs(ctx context.Context) ([]model.LogRecord, e
 }
 
 func (cr *ColdSegmentReader) ReadLogGranule(ctx context.Context, g int, dst []model.LogRecord) ([]model.LogRecord, error) {
+	if err := cr.checkAccess(); err != nil {
+		return nil, err
+	}
 	if cr.manifestSeg.LogCount == 0 {
 		return nil, nil
 	}
@@ -148,6 +154,9 @@ func (sr *SegmentReader) ReadMetricGranule(g int, dst []model.MetricPoint) ([]mo
 }
 
 func (cr *ColdSegmentReader) ReadMetrics(ctx context.Context) ([]model.MetricPoint, error) {
+	if err := cr.checkAccess(); err != nil {
+		return nil, err
+	}
 	if cr.manifestSeg.MetricCount == 0 {
 		return nil, nil
 	}
@@ -160,6 +169,9 @@ func (cr *ColdSegmentReader) ReadMetrics(ctx context.Context) ([]model.MetricPoi
 }
 
 func (cr *ColdSegmentReader) ReadMetricGranule(ctx context.Context, g int, dst []model.MetricPoint) ([]model.MetricPoint, error) {
+	if err := cr.checkAccess(); err != nil {
+		return nil, err
+	}
 	if cr.manifestSeg.MetricCount == 0 {
 		return nil, nil
 	}

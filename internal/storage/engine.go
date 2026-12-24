@@ -49,6 +49,9 @@ type Options struct {
 	MaxDiskBytes                int64
 	ColdTierAfter               time.Duration
 	ObjStore                    objstore.Store
+	CatalogTTL                  time.Duration
+	CatalogRetainVersions       int
+	PublishCatalog              bool
 	Now                         func() time.Time
 	OnError                     func(op string, err error)
 }
@@ -85,9 +88,15 @@ type Engine struct {
 	wal         *wal.WAL
 
 	writeMu          sync.Mutex
+	closeMu          sync.Mutex
+	catalogMu        sync.Mutex
 	manifestMu       sync.Mutex
 	manifest         *Manifest
 	manifestDirDirty atomic.Bool
+	coldStateSeq     atomic.Uint64
+	publishedColdSeq atomic.Uint64
+	catalogExpiresAt atomic.Int64
+	catalogReconcile atomic.Bool
 
 	mu                 sync.RWMutex
 	flushCond          *sync.Cond
@@ -310,6 +319,7 @@ func Open(dir string, opts Options) (*Engine, error) {
 		stopCtx:            stopCtx,
 		stopCancel:         stopCancel,
 	}
+	e.catalogReconcile.Store(opts.ObjStore != nil && opts.PublishCatalog)
 	e.flushCond = sync.NewCond(&e.mu)
 	if opts.OnError != nil {
 		e.errCh = make(chan engineError, 64)
@@ -869,6 +879,10 @@ func (e *Engine) ScanMetrics(fn func(model.MetricPoint) bool) error {
 	return nil
 }
 
+func (e *Engine) StoreID() string {
+	return e.storeID
+}
+
 func (e *Engine) SegmentCount() int {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
@@ -922,6 +936,9 @@ func (e *Engine) Stats() EngineStats {
 }
 
 func (e *Engine) Close() error {
+	e.closeMu.Lock()
+	defer e.closeMu.Unlock()
+
 	e.writeMu.Lock()
 	e.mu.Lock()
 	if e.closed {
@@ -937,6 +954,10 @@ func (e *Engine) Close() error {
 	e.stopCancel()
 	close(e.stopCh)
 	e.wg.Wait()
+
+	// Wait for any in-flight manual PublishArchiveCatalog to finish after stopCancel.
+	e.catalogMu.Lock()
+	e.catalogMu.Unlock()
 
 	var firstErr error
 	if err := e.wal.Close(); err != nil {
@@ -1069,9 +1090,15 @@ func (e *Engine) maintenanceLoop() {
 				e.recordError("compact", err)
 			}
 			now := e.opts.Now()
-			if _, err := e.TierColdSegments(e.stopCtx, now); err != nil && !errors.Is(err, ErrEngineClosed) && !errors.Is(err, context.Canceled) && !isManifestSyncError(err) {
+			tiered, err := e.TierColdSegments(e.stopCtx, now)
+			if err != nil && !errors.Is(err, ErrEngineClosed) && !errors.Is(err, context.Canceled) && !isManifestSyncError(err) {
 				e.tierErrors.Add(1)
 				e.recordError("tier", err)
+			}
+			if e.opts.ObjStore != nil && e.opts.PublishCatalog && e.shouldPublishCatalog(tiered, now) {
+				if _, err := e.PublishArchiveCatalog(e.stopCtx); err != nil && !errors.Is(err, ErrEngineClosed) && !errors.Is(err, context.Canceled) && !isManifestSyncError(err) {
+					e.recordError("catalog", err)
+				}
 			}
 			if _, err := e.EnforceRetention(now); err != nil && !errors.Is(err, ErrEngineClosed) && !errors.Is(err, context.Canceled) && !isManifestSyncError(err) && !isColdDeleteError(err) {
 				e.retentionErrors.Add(1)

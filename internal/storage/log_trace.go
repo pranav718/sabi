@@ -52,6 +52,9 @@ func (sr *SegmentReader) FindLogsByTraceID(traceID model.TraceID) ([]model.LogRe
 }
 
 func (cr *ColdSegmentReader) FindLogsByTraceID(ctx context.Context, traceID model.TraceID) ([]model.LogRecord, error) {
+	if err := cr.checkAccess(); err != nil {
+		return nil, err
+	}
 	if cr.manifestSeg.LogCount == 0 || traceID.IsZero() {
 		return nil, nil
 	}

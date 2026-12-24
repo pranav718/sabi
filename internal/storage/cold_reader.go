@@ -78,11 +78,21 @@ func (cr *ColdSegmentReader) ReleaseForDelete(fn func()) bool {
 	return true
 }
 
+func (cr *ColdSegmentReader) checkAccess() error {
+	if checker, ok := cr.store.(storeAccessChecker); ok {
+		return checker.checkAccess()
+	}
+	return nil
+}
+
 func (cr *ColdSegmentReader) SizeBytes() int64 {
 	return cr.manifestSeg.SizeBytes
 }
 
 func (cr *ColdSegmentReader) loadMeta(ctx context.Context) (*SegmentMeta, error) {
+	if err := cr.checkAccess(); err != nil {
+		return nil, err
+	}
 	cr.mu.Lock()
 	if cr.meta != nil {
 		m := cr.meta
@@ -199,6 +209,9 @@ func (cr *ColdSegmentReader) LogIndex(ctx context.Context) (*index.SegmentIndex,
 }
 
 func (cr *ColdSegmentReader) loadIndex(ctx context.Context, count uint32, blockName string, metaCount func(*SegmentMeta) uint32, loaded *bool, dst **index.SegmentIndex) (*index.SegmentIndex, error) {
+	if err := cr.checkAccess(); err != nil {
+		return nil, err
+	}
 	if count == 0 {
 		return nil, nil
 	}
@@ -285,6 +298,9 @@ func (cr *ColdSegmentReader) FindSpansByTraceID(ctx context.Context, traceID mod
 }
 
 func (cr *ColdSegmentReader) findSpansByTraceID(ctx context.Context, traceID model.TraceID, remaining *atomic.Int64) ([]model.Span, error) {
+	if err := cr.checkAccess(); err != nil {
+		return nil, err
+	}
 	if cr.manifestSeg.SpanCount == 0 {
 		return nil, nil
 	}
@@ -360,6 +376,9 @@ func (cr *ColdSegmentReader) QuerySpans(ctx context.Context, minTime, maxTime in
 }
 
 func (cr *ColdSegmentReader) ReadSpansByRows(ctx context.Context, rows []uint32) ([]model.Span, error) {
+	if err := cr.checkAccess(); err != nil {
+		return nil, err
+	}
 	if cr.manifestSeg.SpanCount == 0 || len(rows) == 0 {
 		return nil, nil
 	}
@@ -499,6 +518,9 @@ func (cr *ColdSegmentReader) readSpanGranuleRows(ctx context.Context, meta *Segm
 }
 
 func (cr *ColdSegmentReader) ReadSpans(ctx context.Context) ([]model.Span, error) {
+	if err := cr.checkAccess(); err != nil {
+		return nil, err
+	}
 	if cr.manifestSeg.SpanCount == 0 {
 		return nil, nil
 	}

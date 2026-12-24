@@ -49,6 +49,9 @@ func (sr *SegmentReader) ReadLogsByRows(rows []uint32) ([]model.LogRecord, error
 }
 
 func (cr *ColdSegmentReader) ReadLogsByRows(ctx context.Context, rows []uint32) ([]model.LogRecord, error) {
+	if err := cr.checkAccess(); err != nil {
+		return nil, err
+	}
 	if cr.manifestSeg.LogCount == 0 || len(rows) == 0 {
 		return nil, nil
 	}
@@ -231,6 +234,9 @@ func (sr *SegmentReader) queryLogsLimit(ctx context.Context, q LogQuery, expr *i
 }
 
 func (cr *ColdSegmentReader) QueryLogsLimit(ctx context.Context, q LogQuery, expr *index.Expr, limit int) ([]model.LogRecord, int, error) {
+	if err := cr.checkAccess(); err != nil {
+		return nil, 0, err
+	}
 	m := cr.manifestSeg
 	if outsideTimeWindow(m.LogCount, m.MinTime, m.MaxTime, q.MinTime, q.MaxTime) {
 		return nil, 0, nil
@@ -501,6 +507,9 @@ func (sr *SegmentReader) QueryMetricsLimit(q MetricQuery, limit int) ([]model.Me
 }
 
 func (cr *ColdSegmentReader) QueryMetricsLimit(ctx context.Context, q MetricQuery, limit int) ([]model.MetricPoint, int, error) {
+	if err := cr.checkAccess(); err != nil {
+		return nil, 0, err
+	}
 	m := cr.manifestSeg
 	if outsideTimeWindow(m.MetricCount, m.MinTime, m.MaxTime, q.MinTime, q.MaxTime) {
 		return nil, 0, nil
