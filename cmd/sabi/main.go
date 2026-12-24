@@ -20,8 +20,7 @@ func newRootCmd() *cobra.Command {
 		SilenceUsage: true,
 	}
 
-	root.AddCommand(newVersionCmd(), newServeCmd(), newRunCmd(), newTailCmd(), newQueryCmd(), newTraceCmd(), newStatusCmd(), newAlertsCmd(), newDiffCmd(), newExplainCmd(), newServicesCmd(), newLogsCmd(), newMetricsCmd(), newTopologyCmd())
-	root.AddCommand(newMCPCmd())
+	root.AddCommand(newVersionCmd(), newServeCmd(), newRunCmd(), newCheckCmd(), newMCPCmd(), newTailCmd(), newQueryCmd(), newTraceCmd(), newStatusCmd(), newAlertsCmd(), newDiffCmd(), newExplainCmd(), newServicesCmd(), newLogsCmd(), newMetricsCmd(), newTopologyCmd())
 	return root
 }
 
@@ -50,9 +49,13 @@ func newVersionCmd() *cobra.Command {
 	}
 }
 
+type exitStatus int
+
+func (e exitStatus) Error() string { return fmt.Sprintf("command exited with status %d", e) }
+
 func main() {
 	if err := newRootCmd().Execute(); err != nil {
-		if code, ok := err.(childExit); ok {
+		if code, ok := err.(exitStatus); ok {
 			os.Exit(int(code))
 		}
 		os.Exit(1)
