@@ -55,8 +55,9 @@ func wsEndpoint(baseURL, pathAndQuery string) string {
 }
 
 type apiClient struct {
-	addr  string
-	token string
+	noRedirect bool
+	addr       string
+	token      string
 }
 
 func addClientFlags(cmd *cobra.Command) {
@@ -79,7 +80,9 @@ func (c apiClient) headers() http.Header {
 
 func (c apiClient) httpClient() *http.Client {
 	client := &http.Client{}
-	if c.token != "" {
+	if c.noRedirect {
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	} else if c.token != "" {
 		// Never forward credentials to another origin, including a different port.
 		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 			origin := via[0].URL
