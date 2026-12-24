@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash/crc32"
+	"maps"
 	"sync"
 	"sync/atomic"
 
@@ -23,6 +24,7 @@ type ColdSegmentReader struct {
 	mu            sync.Mutex
 	onRelease     func()
 	meta          *SegmentMeta
+	footerBytes   int64
 	spanIdx       *index.SegmentIndex
 	spanIdxLoaded bool
 	logIdx        *index.SegmentIndex
@@ -97,6 +99,26 @@ func (cr *ColdSegmentReader) SizeBytes() int64 {
 	return cr.manifestSeg.SizeBytes
 }
 
+func (cr *ColdSegmentReader) Meta(ctx context.Context) (SegmentMeta, error) {
+	m, err := cr.loadMeta(ctx)
+	if err != nil {
+		return SegmentMeta{}, err
+	}
+	cp := *m
+	cp.Blocks = maps.Clone(m.Blocks)
+	return cp, nil
+}
+
+func (cr *ColdSegmentReader) FooterBytes(ctx context.Context) (int64, error) {
+	if _, err := cr.loadMeta(ctx); err != nil {
+		return 0, err
+	}
+	cr.mu.Lock()
+	n := cr.footerBytes
+	cr.mu.Unlock()
+	return n, nil
+}
+
 func (cr *ColdSegmentReader) loadMeta(ctx context.Context) (*SegmentMeta, error) {
 	if err := cr.checkAccess(); err != nil {
 		return nil, err
@@ -169,6 +191,7 @@ func (cr *ColdSegmentReader) loadMeta(ctx context.Context) (*SegmentMeta, error)
 	cr.mu.Lock()
 	if cr.meta == nil {
 		cr.meta = &meta
+		cr.footerBytes = int64(footerLen) + segmentTrailerSize
 	}
 	m := cr.meta
 	cr.mu.Unlock()
