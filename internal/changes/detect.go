@@ -41,6 +41,7 @@ type Report struct {
 type Change struct {
 	Kind                             string
 	Path                             []trace.Operation
+	Pattern                          string
 	PreviousRequests, RecentRequests int
 	Before, After                    int64
 	Example                          model.TraceID
@@ -53,8 +54,9 @@ type sample struct {
 }
 
 type key struct {
-	parent *series
-	op     trace.Operation
+	parent  *series
+	op      trace.Operation
+	pattern string
 }
 
 type series struct {
@@ -78,7 +80,10 @@ func (all seriesSet) get(k key) (*series, error) {
 	s.root = s
 	if k.parent != nil {
 		s.root = k.parent.root
-		s.depth = k.parent.depth + 1
+		s.depth = k.parent.depth
+		if k.pattern == "" {
+			s.depth++
+		}
 		if s.depth > 64 {
 			return nil, ErrLimit
 		}
@@ -88,6 +93,9 @@ func (all seriesSet) get(k key) (*series, error) {
 }
 
 func (w Windows) Detect(traces [][]model.Span) (Report, error) {
+	if w.StartNS >= w.SplitNS || w.SplitNS >= w.EndNS || w.SplitNS-w.StartNS != w.EndNS-w.SplitNS {
+		return Report{}, errors.New("change detection requires two equal consecutive windows")
+	}
 	report := Report{Windows: w}
 	seen := make(map[model.TraceID]bool)
 	all := make(seriesSet)
@@ -123,7 +131,7 @@ func (w Windows) Detect(traces [][]model.Span) (Report, error) {
 		order := slices.CompareFunc(a.Path, b.Path, func(a, b trace.Operation) int {
 			return cmp.Or(strings.Compare(a.Service, b.Service), strings.Compare(a.Name, b.Name))
 		})
-		return cmp.Or(order, strings.Compare(a.Kind, b.Kind))
+		return cmp.Or(order, strings.Compare(a.Kind, b.Kind), strings.Compare(a.Pattern, b.Pattern))
 	})
 	return report, nil
 }
@@ -151,22 +159,32 @@ func (all seriesSet) record(root *model.Span, calls []trace.Call, side int) erro
 			}
 		}
 		s.samples[side] = append(s.samples[side], sample{value, root.TraceID})
-
+		for _, failed := range call.Errors {
+			group, err := all.get(key{parent: s, pattern: errorPattern(failed)})
+			if err != nil {
+				return err
+			}
+			samples := group.samples[side]
+			if len(samples) == 0 || samples[len(samples)-1].id != root.TraceID {
+				group.samples[side] = append(samples, sample{1, root.TraceID})
+			}
+		}
 	}
 	return nil
 }
 
 func serviceVersion(root *model.Span) string {
-	for _, a := range root.Attributes {
-		if a.Key == "service.version" && a.Type == model.AttrString && len(a.StrVal) <= 128 {
-			return strings.TrimSpace(a.StrVal)
-		}
+	a, ok := model.FindAttr(root.Attributes, "service.version")
+	if !ok || a.Type != model.AttrString || len(a.StrVal) > 128 {
+		return ""
 	}
-	return ""
+	return strings.TrimSpace(a.StrVal)
 }
 
 // Requests missing a path contribute zero calls without storing a sample.
-func median(samples []sample, requests int) sample {
+func (s *series) typical(side int) sample {
+	samples := s.samples[side]
+	requests := len(s.root.samples[side])
 	i := (requests-1)/2 - (requests - len(samples))
 	if i < 0 {
 		return sample{}
@@ -174,6 +192,10 @@ func median(samples []sample, requests int) sample {
 	slices.SortFunc(samples, func(a, b sample) int {
 		return cmp.Or(cmp.Compare(a.value, b.value), bytes.Compare(a.id[:], b.id[:]))
 	})
+	if s == s.root && requests%2 == 0 {
+		lo, hi := samples[i], samples[i+1]
+		return sample{lo.value + (hi.value-lo.value)/2, hi.id}
+	}
 	return samples[i]
 }
 
@@ -182,22 +204,34 @@ func (s *series) compare() (Change, bool) {
 	if prev < minRequests || recent < minRequests || len(s.samples[1]) == 0 {
 		return Change{}, false
 	}
-	c := Change{PreviousRequests: prev, RecentRequests: recent}
+	c := Change{PreviousRequests: prev, RecentRequests: recent, Pattern: s.pattern}
 	path := s
-	before, after := median(s.samples[0], prev), median(s.samples[1], recent)
-	c.Before, c.After, c.Example = before.value, after.value, after.id
-	switch {
-	case s == s.root:
-		if c.After-c.Before < max(int64(10*time.Millisecond), c.Before/2) {
+	if s.pattern != "" {
+		n := len(s.samples[1])
+		if len(s.samples[0]) != 0 || n < 3 || n*10 < recent {
 			return Change{}, false
 		}
-		c.Kind = "slower"
-	case len(s.samples[0]) == 0 && c.After > 0:
-		c.Kind = "new_call"
-	case c.After >= c.Before*3 && c.After-c.Before >= 3:
-		c.Kind = "more_calls"
-	default:
-		return Change{}, false
+		c.Kind, c.After = "new_error", int64(n)
+		c.Example = slices.MinFunc(s.samples[1], func(a, b sample) int {
+			return bytes.Compare(a.id[:], b.id[:])
+		}).id
+		path = s.parent
+	} else {
+		before, after := s.typical(0), s.typical(1)
+		c.Before, c.After, c.Example = before.value, after.value, after.id
+		switch {
+		case s == s.root:
+			if c.After-c.Before < max(int64(10*time.Millisecond), c.Before/2) {
+				return Change{}, false
+			}
+			c.Kind = "slower"
+		case len(s.samples[0]) == 0 && c.After > 0:
+			c.Kind = "new_call"
+		case c.After >= c.Before*3 && c.After-c.Before >= 3:
+			c.Kind = "more_calls"
+		default:
+			return Change{}, false
+		}
 	}
 	for ; path != nil; path = path.parent {
 		c.Path = append(c.Path, path.op)
