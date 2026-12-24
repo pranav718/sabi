@@ -49,11 +49,9 @@ func TestListeners(t *testing.T) {
 	for _, protocol := range []string{"http", "grpc"} {
 		for _, mode := range []string{"always", "batch", "off"} {
 			t.Run(protocol+"/"+mode, func(t *testing.T) {
-				r := Ingest{Protocol: protocol, Sync: mode}
-				if err := r.receive(t.Context(), t.TempDir(), Workload{Rows: 1004, StartNS: 1700000000000000000}); err != nil {
-					t.Fatal(err)
-				}
-				if r.Accepted != 1004 || r.Rejected != 0 || r.ProtobufBytes <= 0 || r.DurationNS <= 0 {
+				r := Run(t.Context(), Workload{Rows: 1004, StartNS: 1700000000000000000}, protocol, mode)
+				if !r.Valid || r.Accepted != 1004 || r.Verified != 1004 || r.Rejected != 0 ||
+					r.Compression <= 0 || r.DiskBytes < r.SegmentBytes || r.SpansPerSecond <= 0 || len(r.Queries) != 9 {
 					t.Fatalf("%+v", r)
 				}
 			})
