@@ -4,16 +4,28 @@ import (
 	"bytes"
 	"cmp"
 	"errors"
+	"maps"
 	"math"
 	"slices"
+	"strings"
 
 	"github.com/pranav718/sabi/internal/index"
 	"github.com/pranav718/sabi/internal/model"
 )
 
-const DefaultMaxGroups = 10000
+const (
+	DefaultMaxGroups = 10000
 
-var ErrGroupLimitExceeded = errors.New("query: group by cardinality limit exceeded")
+	maxBuckets      = 2048
+	maxBucketSeries = 100
+	maxBucketCells  = 65536
+)
+
+var (
+	ErrGroupLimitExceeded = errors.New("query: group by cardinality limit exceeded")
+	ErrBucketLimit        = errors.New("query: bucket limit exceeded")
+	ErrBucketWindow       = errors.New("query: invalid bucket time window")
+)
 
 type SpanStore interface {
 	FindTrace(traceID model.TraceID) ([]model.Span, error)
@@ -44,10 +56,25 @@ type GroupResult struct {
 	Count int
 }
 
+type Point struct {
+	Count int
+	Value float64
+	Valid bool
+}
+
+type Series struct {
+	Group  string
+	Points []Point
+}
+
 type Result struct {
-	Spans   []model.Span
-	Groups  []GroupResult
-	Matched int
+	Spans       []model.Span
+	Groups      []GroupResult
+	Matched     int
+	BucketStart int64
+	BucketCount int
+	Series      []Series
+	Truncated   bool
 }
 
 type Executor struct {
@@ -69,6 +96,9 @@ func (e *Executor) Execute(rawQuery string, opts ExecOptions) (*Result, error) {
 func (e *Executor) ExecutePlan(plan *ExecutionPlan, opts ExecOptions) (*Result, error) {
 	if plan == nil || plan.Query == nil {
 		return &Result{}, nil
+	}
+	if plan.Query.Bucket != 0 {
+		return e.executeBucketed(plan, opts)
 	}
 	maxGroups := opts.MaxGroups
 	if maxGroups <= 0 {
@@ -195,6 +225,9 @@ type aggBucket struct {
 
 func (b *aggBucket) add(s *model.Span, fn AggFunc, field string) {
 	b.count++
+	if fn == AggCount {
+		return
+	}
 	v, ok := spanNumericField(s, field)
 	if !ok {
 		return
@@ -223,6 +256,8 @@ func (b *aggBucket) add(s *model.Span, fn AggFunc, field string) {
 func (b *aggBucket) result(fn AggFunc, key string) GroupResult {
 	v := b.value
 	switch fn {
+	case AggCount:
+		v = float64(b.count)
 	case AggAvg:
 		if b.numeric > 0 {
 			v /= float64(b.numeric)
@@ -237,6 +272,95 @@ func (b *aggBucket) result(fn AggFunc, key string) GroupResult {
 		v = percentileInPlace(b.vals, 99)
 	}
 	return GroupResult{Group: key, Value: v, Count: b.count}
+}
+
+func (e *Executor) executeBucketed(plan *ExecutionPlan, opts ExecOptions) (*Result, error) {
+	q := plan.Query
+	step := int64(q.Bucket)
+	if step <= 0 || q.Agg == nil || opts.MinTime < 0 || opts.MaxTime <= opts.MinTime {
+		return nil, ErrBucketWindow
+	}
+	first := opts.MinTime / step
+	last := (opts.MaxTime - 1) / step
+	if last-first >= maxBuckets {
+		return nil, ErrBucketLimit
+	}
+	n := int(last-first) + 1
+	out := &Result{BucketStart: first * step, BucketCount: n}
+	var spans []model.Span
+	var err error
+	if plan.TraceID != nil {
+		spans, err = e.store.FindTrace(*plan.TraceID)
+	} else {
+		spans, err = e.store.QuerySpans(opts.MinTime, opts.MaxTime, plan.IndexExpr)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	var match func(*model.Span) bool
+	if plan.NeedsPostFilter && q.Filter != nil {
+		match = PrepareFilter(q.Filter)
+	}
+	groupBy := index.NormalizeTerm(q.Agg.GroupBy)
+	field := index.NormalizeTerm(q.Agg.Field)
+	type group struct {
+		name    string
+		count   int
+		buckets []aggBucket
+	}
+	groups := make(map[string]*group)
+	labelBytes := 0
+	if groupBy == "" {
+		groups[""] = &group{buckets: make([]aggBucket, n)}
+	}
+	for i := range spans {
+		sp := &spans[i]
+		if sp.StartTime < opts.MinTime || sp.StartTime >= opts.MaxTime || (match != nil && !match(sp)) {
+			continue
+		}
+		var key string
+		if groupBy != "" {
+			key, _ = spanStringField(sp, groupBy)
+		}
+		g := groups[key]
+		if g == nil {
+			if len(groups) >= maxBucketSeries || (opts.MaxGroups > 0 && len(groups) >= opts.MaxGroups) {
+				return nil, ErrGroupLimitExceeded
+			}
+			labelBytes += len(key)
+			if (len(groups)+1)*n > maxBucketCells || labelBytes > 1<<20 {
+				return nil, ErrBucketLimit
+			}
+			g = &group{name: key, buckets: make([]aggBucket, n)}
+			groups[key] = g
+		}
+		g.buckets[sp.StartTime/step-first].add(sp, q.Agg.Func, field)
+		g.count++
+		out.Matched++
+	}
+
+	ordered := slices.SortedFunc(maps.Values(groups), func(a, b *group) int {
+		return cmp.Or(cmp.Compare(b.count, a.count), strings.Compare(a.name, b.name))
+	})
+	if q.Limit > 0 && len(ordered) > q.Limit {
+		out.Truncated = true
+		ordered = ordered[:q.Limit]
+	}
+	out.Series = make([]Series, len(ordered))
+	for i, g := range ordered {
+		points := make([]Point, n)
+		for j := range g.buckets {
+			b := &g.buckets[j]
+			points[j].Count = b.count
+			if b.numeric > 0 || (q.Agg.Func == AggCount && b.count > 0) {
+				points[j].Value = b.result(q.Agg.Func, "").Value
+				points[j].Valid = true
+			}
+		}
+		out.Series[i] = Series{Group: g.name, Points: points}
+	}
+	return out, nil
 }
 
 func computeAgg(spans []model.Span, agg *AggStage, maxGroups, limit int) ([]GroupResult, error) {

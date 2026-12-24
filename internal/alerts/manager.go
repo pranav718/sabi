@@ -87,11 +87,7 @@ func NewManager(engine *storage.Engine, rules []Rule) *Manager {
 		}
 		var planErr error
 		if r.plan == nil {
-			if parsed, err := query.Parse(r.Query); err != nil {
-				planErr = err
-			} else {
-				r.plan = query.Plan(parsed)
-			}
+			r.plan, planErr = alertPlan(r.Query)
 		}
 		entries[i] = &ruleEntry{
 			rule:    r,
