@@ -3,6 +3,7 @@ package query
 import (
 	"errors"
 
+	"github.com/pranav718/sabi/internal/index"
 	"github.com/pranav718/sabi/internal/model"
 )
 
@@ -59,8 +60,8 @@ func (e *Executor) joinLogs(plan *ExecutionPlan, opts ExecOptions) (*Result, err
 			join.Groups = append(join.Groups, TraceLogs{TraceID: id})
 		}
 		join.Groups[i].Spans++
-		if span.ServiceName != "" {
-			join.Services[span.ServiceName] = true
+		if service := index.NormalizeTerm(span.ServiceName); service != "" {
+			join.Services[service] = true
 		}
 	}
 	result.Spans = nil
