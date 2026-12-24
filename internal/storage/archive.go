@@ -88,6 +88,14 @@ func OpenArchive(ctx context.Context, store objstore.Store, opts ArchiveOptions)
 		return nil, err
 	}
 
+	var summary *ArchiveSummary
+	if cat.Summary != nil {
+		summary, err = loadArchiveSummary(ctx, store, cat)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	coldSegments := make([]*ColdSegmentReader, len(cat.Segments))
 	for i, seg := range cat.Segments {
 		coldSegments[i] = OpenColdSegmentReader(store, cat, seg, opts.Now)
@@ -97,6 +105,7 @@ func OpenArchive(ctx context.Context, store objstore.Store, opts ArchiveOptions)
 		storeID:        cat.StoreID,
 		readOnly:       true,
 		archiveCatalog: cat,
+		archiveSummary: summary,
 		opts: Options{
 			ObjStore: store,
 			Now:      opts.Now,
@@ -107,4 +116,40 @@ func OpenArchive(ctx context.Context, store objstore.Store, opts ArchiveOptions)
 
 func (e *Engine) ArchiveCatalog() *ArchiveCatalog {
 	return e.archiveCatalog
+}
+
+func (e *Engine) ArchiveSummary() *ArchiveSummary {
+	return e.archiveSummary
+}
+
+func (e *Engine) ArchiveSummaryData() (SummaryData, bool, error) {
+	return e.ArchiveSummaryDataContext(context.Background())
+}
+
+func (e *Engine) ArchiveSummaryDataContext(ctx context.Context) (SummaryData, bool, error) {
+	if e == nil {
+		return SummaryData{}, false, nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return SummaryData{}, false, err
+		}
+	}
+	segs, coldSegs, _, _, err := e.acquireReadView()
+	if err != nil {
+		return SummaryData{}, false, err
+	}
+	releaseSegments(segs)
+	releaseColdSegments(coldSegs)
+	if e.archiveSummary == nil {
+		return SummaryData{}, false, nil
+	}
+	return SummaryData{
+		WindowStart:    e.archiveSummary.WindowStart,
+		WindowEnd:      e.archiveSummary.WindowEnd,
+		RelError:       e.archiveSummary.RelError,
+		DroppedTraces:  e.archiveSummary.DroppedTraces,
+		HasDroppedLogs: e.archiveSummary.HasDroppedLogs,
+		Buckets:        e.archiveSummary.Buckets,
+	}, true, nil
 }

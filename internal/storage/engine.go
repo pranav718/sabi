@@ -29,9 +29,10 @@ const (
 )
 
 var (
-	ErrTraceLimit   = errors.New("storage: trace exceeds span limit")
-	ErrEngineClosed = errors.New("storage: engine closed")
-	ErrCorruptWAL   = errors.New("storage: corrupt wal batch")
+	ErrTraceLimit      = errors.New("storage: trace exceeds span limit")
+	ErrTraceSummarized = errors.New("storage: trace omitted by archive summarization")
+	ErrEngineClosed    = errors.New("storage: engine closed")
+	ErrCorruptWAL      = errors.New("storage: corrupt wal batch")
 )
 
 type Options struct {
@@ -86,6 +87,7 @@ type Engine struct {
 	storeID        string
 	readOnly       bool
 	archiveCatalog *ArchiveCatalog
+	archiveSummary *ArchiveSummary
 	opts           Options
 	wal            *wal.WAL
 
@@ -677,7 +679,17 @@ func (e *Engine) FindTraceLimitContext(ctx context.Context, traceID model.TraceI
 			return nil, err
 		}
 	}
-	return out, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(out) == 0 && e.archiveSummary != nil && !traceID.IsZero() {
+		if omitted, uncertain := e.archiveSummary.TraceStatus(traceID); omitted {
+			return nil, ErrTraceSummarized
+		} else if uncertain {
+			return nil, ErrTraceUncertainInSummary
+		}
+	}
+	return out, nil
 }
 
 func (e *Engine) QuerySpans(minTime, maxTime int64, expr *index.Expr) ([]model.Span, error) {
