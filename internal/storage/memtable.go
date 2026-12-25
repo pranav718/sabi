@@ -1,6 +1,9 @@
 package storage
 
 import (
+	"context"
+	"hash/maphash"
+	"slices"
 	"sync"
 
 	"github.com/pranav718/sabi/internal/model"
@@ -21,6 +24,66 @@ type Memtable struct {
 	minLSN      uint64
 	maxLSN      uint64
 	approxBytes int64
+
+	traceMu sync.Mutex
+	traces  *memTraceIndex
+}
+
+// Only point reads build this index. Each row adds one link, even when
+// every span has a different trace ID. Zero terminates a bucket chain.
+type memTraceIndex struct {
+	seed maphash.Seed
+	head [4096]int
+	prev []int
+}
+
+func (idx *memTraceIndex) bucket(id model.TraceID) int {
+	return int(maphash.Bytes(idx.seed, id[:]) % uint64(len(idx.head)))
+}
+
+// Rows and links are append-only. Capture both slices at the same length so
+// walking a chain doesn't hold up the writer or include a later append.
+func (m *Memtable) traceSnapshot(id model.TraceID) ([]model.Span, []int, int) {
+	m.traceMu.Lock()
+	defer m.traceMu.Unlock()
+	spans := m.snapshot().spans
+	if len(spans) < 1024 {
+		return spans, nil, len(spans)
+	}
+	if m.traces == nil {
+		m.traces = &memTraceIndex{seed: maphash.MakeSeed()}
+	}
+	idx := m.traces
+	idx.prev = slices.Grow(idx.prev, len(spans)-len(idx.prev))
+	for i := len(idx.prev); i < len(spans); i++ {
+		b := idx.bucket(spans[i].TraceID)
+		idx.prev = append(idx.prev, idx.head[b])
+		idx.head[b] = i + 1
+	}
+	return spans, idx.prev, idx.head[idx.bucket(id)]
+}
+
+func (m *Memtable) appendTrace(ctx context.Context, dst []model.Span, id model.TraceID, limit int) ([]model.Span, error) {
+	spans, prev, pos := m.traceSnapshot(id)
+	start := len(dst)
+	for pos > 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		i := pos - 1
+		pos = i
+		if prev != nil {
+			pos = prev[i]
+		}
+		if spans[i].TraceID == id {
+			if limit > 0 && len(dst) == limit {
+				return nil, ErrTraceLimit
+			}
+			dst = append(dst, spans[i])
+		}
+	}
+	slices.Reverse(dst[start:])
+	return dst, nil
 }
 
 func NewMemtable() *Memtable {

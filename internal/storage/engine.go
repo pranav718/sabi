@@ -676,16 +676,7 @@ func (e *Engine) FindTraceLimitContext(ctx context.Context, traceID model.TraceI
 		if mem == nil {
 			continue
 		}
-		mem.ScanSpans(func(s model.Span) bool {
-			if s.TraceID == traceID {
-				if limit > 0 && len(out) == limit {
-					err = ErrTraceLimit
-					return false
-				}
-				out = append(out, s)
-			}
-			return ctx.Err() == nil
-		})
+		out, err = mem.appendTrace(ctx, out, traceID, limit)
 		if err != nil {
 			return nil, err
 		}
