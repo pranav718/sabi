@@ -1,0 +1,75 @@
+name: soak-and-recovery
+
+on:
+  schedule:
+    # Weekly full 200-kill recovery and 1-hour mixed-load soak run.
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      recovery_kills:
+        description: "Always-sync SIGKILL recovery iterations"
+        required: false
+        default: "200"
+      batch_kills:
+        description: "Batch-sync SIGKILL loss-window iterations"
+        required: false
+        default: "20"
+      soak_duration:
+        description: "Mixed-load soak duration (e.g. 1h, 15m)"
+        required: false
+        default: "1h"
+
+jobs:
+  recovery-200-kills:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run 200-kill recovery profile
+        env:
+          SABI_RECOVERY_PROFILE: full
+          SABI_RECOVERY_KILLS: ${{ inputs.recovery_kills || '200' }}
+          SABI_RECOVERY_BATCH_KILLS: ${{ inputs.batch_kills || '20' }}
+          SABI_RECOVERY_REPORT: /tmp/sabi-recovery-report.json
+        run: go test -v -count=1 -timeout 40m ./internal/storage -run '^TestRecoveryProfile$'
+
+      - name: Upload recovery report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: recovery-200-kill-report
+          path: /tmp/sabi-recovery-report.json
+          if-no-files-found: warn
+
+  soak-mixed-load:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run sustained mixed-load soak
+        env:
+          SABI_SOAK_DURATION: ${{ inputs.soak_duration || '1h' }}
+          SABI_SOAK_REPORT: /tmp/sabi-soak-report.json
+        run: go test -v -race -count=1 -timeout 85m ./internal/storage -run '^TestMixedLoadSoakProfile$'
+
+      - name: Upload soak report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mixed-load-soak-report
+          path: /tmp/sabi-soak-report.json
+          if-no-files-found: warn
