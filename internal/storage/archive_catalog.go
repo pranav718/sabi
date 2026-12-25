@@ -233,15 +233,44 @@ func (e *Engine) isClosed() bool {
 	return closed
 }
 
+func (e *Engine) lockCatalog(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+	}
+	select {
+	case e.catalogSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (e *Engine) unlockCatalog() {
+	<-e.catalogSem
+}
+
 func (e *Engine) PublishArchiveCatalog(ctx context.Context) (*ArchiveCatalog, error) {
 	if e.readOnly {
 		return nil, ErrArchiveReadOnly
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	pubCtx, cancel := e.withStopCancel(ctx)
 	defer cancel()
 
-	e.catalogMu.Lock()
-	defer e.catalogMu.Unlock()
+	if err := e.lockCatalog(pubCtx); err != nil {
+		if e.isClosed() && ctx.Err() == nil {
+			return nil, ErrEngineClosed
+		}
+		return nil, err
+	}
+	defer e.unlockCatalog()
 	return e.publishArchiveCatalogLocked(pubCtx, e.opts.Now())
 }
 
@@ -356,32 +385,83 @@ func (e *Engine) publishArchiveCatalogLocked(ctx context.Context, now time.Time)
 	if e.isClosed() {
 		return nil, ErrEngineClosed
 	}
-	catKey := ArchiveCatalogVersionKey(storeID, gen)
-	if err := e.opts.ObjStore.Put(ctx, catKey, bytes.NewReader(catBytes), int64(len(catBytes))); err != nil {
-		return nil, err
-	}
+	if err := func() error {
+		unlock, err := acquireTargetBuildLock(ctx, e.opts.ObjStore, storeID)
+		if err != nil {
+			return err
+		}
+		defer unlock()
 
-	ptr := ArchivePointer{
-		Version:     ArchiveCatalogVersion,
-		StoreID:     storeID,
-		Generation:  gen,
-		CatalogKey:  catKey,
-		PublishedAt: publishedAt,
-		ExpiresAt:   expiresAt,
-		CRC32:       crc32.Checksum(catBytes, segCastagnoli),
-	}
-	ptrBytes, err := json.Marshal(ptr)
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(ptrBytes)) > maxPointerUploadBytes {
-		return nil, fmt.Errorf("%w: pointer exceeds %d byte limit", ErrArchiveCorrupt, maxPointerUploadBytes)
-	}
-	if e.isClosed() {
-		return nil, ErrEngineClosed
-	}
-	curKey := ArchiveCatalogCurrentKey(storeID)
-	if err := e.opts.ObjStore.Put(ctx, curKey, bytes.NewReader(ptrBytes), int64(len(ptrBytes))); err != nil {
+		if e.isClosed() {
+			return ErrEngineClosed
+		}
+		storeNextGen, err := nextTargetGeneration(ctx, e.opts.ObjStore, storeID)
+		if err != nil {
+			return err
+		}
+		if storeNextGen > gen {
+			gen = storeNextGen
+			cat.Generation = gen
+			catBytes, err = json.Marshal(cat)
+			if err != nil {
+				return err
+			}
+			if int64(len(catBytes)) > maxCatalogUploadBytes {
+				return fmt.Errorf("%w: catalog exceeds %d byte limit", ErrArchiveCorrupt, maxCatalogUploadBytes)
+			}
+		}
+
+		catKey := ArchiveCatalogVersionKey(storeID, gen)
+		if _, statErr := e.opts.ObjStore.Stat(ctx, catKey); statErr == nil {
+			return fmt.Errorf("%w: catalog version %s already exists", ErrArchiveCorrupt, catKey)
+		} else if !errors.Is(statErr, objstore.ErrNotFound) {
+			return statErr
+		}
+		ptrVerKey := ArchiveCatalogPointerVersionKey(storeID, gen)
+		if _, statErr := e.opts.ObjStore.Stat(ctx, ptrVerKey); statErr == nil {
+			return fmt.Errorf("%w: catalog pointer %s already exists", ErrArchiveCorrupt, ptrVerKey)
+		} else if !errors.Is(statErr, objstore.ErrNotFound) {
+			return statErr
+		}
+		if err := e.opts.ObjStore.Put(ctx, catKey, bytes.NewReader(catBytes), int64(len(catBytes))); err != nil {
+			return err
+		}
+
+		ptr := ArchivePointer{
+			Version:     ArchiveCatalogVersion,
+			StoreID:     storeID,
+			Generation:  gen,
+			CatalogKey:  catKey,
+			PublishedAt: publishedAt,
+			ExpiresAt:   expiresAt,
+			CRC32:       crc32.Checksum(catBytes, segCastagnoli),
+		}
+		ptrBytes, err := json.Marshal(ptr)
+		if err != nil {
+			return err
+		}
+		if int64(len(ptrBytes)) > maxPointerUploadBytes {
+			return fmt.Errorf("%w: pointer exceeds %d byte limit", ErrArchiveCorrupt, maxPointerUploadBytes)
+		}
+		if e.isClosed() {
+			return ErrEngineClosed
+		}
+		// Persist versioned pointer metadata alongside the catalog so rollback can verify historical CRC32 checksums.
+		if err := e.opts.ObjStore.Put(ctx, ptrVerKey, bytes.NewReader(ptrBytes), int64(len(ptrBytes))); err != nil {
+			return err
+		}
+		if e.isClosed() {
+			return ErrEngineClosed
+		}
+		if err := preserveCurrentArchivePointer(ctx, e.opts.ObjStore, storeID, false); err != nil {
+			return err
+		}
+		if e.isClosed() {
+			return ErrEngineClosed
+		}
+		curKey := ArchiveCatalogCurrentKey(storeID)
+		return e.opts.ObjStore.Put(ctx, curKey, bytes.NewReader(ptrBytes), int64(len(ptrBytes)))
+	}(); err != nil {
 		return nil, err
 	}
 
@@ -439,7 +519,7 @@ func (e *Engine) pruneArchiveCatalogVersionsLocked(ctx context.Context, now time
 		return nil
 	}
 
-	unlock, err := acquireTargetBuildLock(e.opts.ObjStore, e.storeID)
+	unlock, err := acquireTargetBuildLock(ctx, e.opts.ObjStore, e.storeID)
 	if err != nil {
 		return err
 	}

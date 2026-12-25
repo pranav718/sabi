@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 )
 
 type LocalStore struct {
@@ -58,8 +59,20 @@ func (l *LocalStore) Root() string {
 
 // LockFile acquires an exclusive advisory file lock for key inside a writable LocalStore.
 func (l *LocalStore) LockFile(key string) (func(), error) {
+	return l.LockFileContext(context.Background(), key)
+}
+
+// LockFileContext acquires an exclusive advisory file lock for key inside a
+// writable LocalStore, honoring ctx cancellation while waiting for contention.
+func (l *LocalStore) LockFileContext(ctx context.Context, key string) (func(), error) {
 	if l.readOnly {
 		return nil, ErrReadOnly
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	full, err := l.resolve(key)
 	if err != nil {
@@ -72,14 +85,37 @@ func (l *LocalStore) LockFile(key string) (func(), error) {
 	if err != nil {
 		return nil, fmt.Errorf("open archive lock file: %w", err)
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("lock archive file: %w", err)
+	backoff := 2 * time.Millisecond
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return func() {
+				_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+				_ = f.Close()
+			}, nil
+		}
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+			_ = f.Close()
+			return nil, fmt.Errorf("lock archive file: %w", err)
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			_ = f.Close()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+		if backoff < 20*time.Millisecond {
+			backoff *= 2
+			if backoff > 20*time.Millisecond {
+				backoff = 20 * time.Millisecond
+			}
+		}
 	}
-	return func() {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-		_ = f.Close()
-	}, nil
 }
 
 func (l *LocalStore) resolve(key string) (string, error) {
