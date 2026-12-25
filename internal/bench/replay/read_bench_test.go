@@ -37,7 +37,8 @@ func benchmarkTraceReads(b *testing.B, workload string) {
 		batch  = 16
 	)
 	w := Workload{Rows: traces * SpansPerTrace, StartNS: 1_733_400_000_000_000_000}
-	e, err := storage.Open(b.TempDir(), storage.Options{})
+	// Isolate active reads from persisted reads even on longer runs.
+	e, err := storage.Open(b.TempDir(), storage.Options{FlushBytes: 64 << 20, FlushInterval: time.Hour})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -114,8 +115,9 @@ func benchmarkTraceReads(b *testing.B, workload string) {
 	}
 
 	latency := make([]time.Duration, b.N)
-	var seq atomic.Int64
+	var seq, completed atomic.Int64
 	ctx, cancel := context.WithCancel(b.Context())
+	reading := make(chan struct{})
 	done := make(chan struct{})
 	var written int
 	var writes []time.Duration
@@ -124,6 +126,7 @@ func benchmarkTraceReads(b *testing.B, workload string) {
 	b.ResetTimer()
 	go func() {
 		defer close(done)
+		<-reading
 		ticker := time.NewTicker(10 * time.Millisecond)
 		defer ticker.Stop()
 		for {
@@ -135,7 +138,9 @@ func benchmarkTraceReads(b *testing.B, workload string) {
 				b.Error(err)
 				return
 			}
-			writes = append(writes, time.Since(start))
+			if completed.Load() < int64(b.N) {
+				writes = append(writes, time.Since(start))
+			}
 			written += len(spans)
 			select {
 			case <-ctx.Done():
@@ -147,6 +152,9 @@ func benchmarkTraceReads(b *testing.B, workload string) {
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
 			n := int(seq.Add(1)) - 1
+			if n == 0 {
+				close(reading)
+			}
 			start := time.Now()
 			err := read(n * 317 % traces)
 			latency[n] = time.Since(start)
@@ -154,13 +162,25 @@ func benchmarkTraceReads(b *testing.B, workload string) {
 				b.Error(err)
 				return
 			}
+			completed.Add(1)
 		}
 	})
 	cancel()
 	<-done
 	b.StopTimer()
-	if written == 0 || seq.Load() != int64(b.N) {
-		b.Fatalf("read %d/%d, wrote %d spans", seq.Load(), b.N, written)
+	if completed.Load() != int64(b.N) {
+		b.Fatalf("read %d/%d", completed.Load(), b.N)
+	}
+	// Calibration iterations can finish in less than one writer tick.
+	if b.Elapsed() >= 100*time.Millisecond && len(writes) < 2 {
+		b.Fatalf("only %d writes completed during the read interval", len(writes))
+	}
+	wantSegments := 1
+	if workload == "active" {
+		wantSegments = 0
+	}
+	if stats := e.Stats(); stats.Degraded || stats.LocalSegments != wantSegments || stats.ColdSegments != 0 {
+		b.Fatalf("unexpected storage state: %+v", stats)
 	}
 	count, err := e.CountSpansContext(b.Context(), 0, 0, nil)
 	if err != nil || count != w.Rows+written {
@@ -171,6 +191,8 @@ func benchmarkTraceReads(b *testing.B, workload string) {
 	b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "reads/s")
 	b.ReportMetric(float64(latency[(b.N-1)*95/100].Microseconds()), "p95-us")
 	b.ReportMetric(float64(latency[(b.N-1)*99/100].Microseconds()), "p99-us")
-	b.ReportMetric(float64(writes[(len(writes)-1)*95/100].Microseconds()), "write-p95-us")
-	b.ReportMetric(float64(written), "spans-written")
+	if len(writes) > 0 {
+		b.ReportMetric(float64(writes[(len(writes)-1)*95/100].Microseconds()), "write-p95-us")
+	}
+	b.ReportMetric(float64(len(writes)*batch), "overlapping-spans")
 }
