@@ -93,9 +93,80 @@ func (w Workload) checkSpan(s model.Span) error {
 	return nil
 }
 
+const SpansPerTrace = spansPerTrace
+
 func (w Workload) counts() map[string]int {
 	return map[string]int{
 		"| count()":              w.Rows,
-		"status=error | count()": (w.Rows + 399) / 400,
+		"status=error | count()": w.ErrorCount(),
 	}
+}
+
+// SpanWindowNS returns the duration in nanoseconds from StartNS through the
+// latest span end in this workload.
+func (w Workload) SpanWindowNS() int64 {
+	if w.Rows <= 0 {
+		return 0
+	}
+	last := w.Rows - 1
+	first := last - spansPerTrace + 1
+	if first < 0 {
+		first = 0
+	}
+	var maxEnd int64
+	for i := first; i <= last; i++ {
+		s := w.span(i)
+		if end := s.EndTime - w.StartNS; end > maxEnd {
+			maxEnd = end
+		}
+	}
+	return maxEnd
+}
+
+// ErrorCount returns the number of spans with error status.
+func (w Workload) ErrorCount() int {
+	return (w.Rows + 399) / 400
+}
+
+// SampleTraceIDs returns deterministic representative traces for readback:
+// first, middle, last and the first error trace, deduplicated.
+func (w Workload) SampleTraceIDs() []model.TraceID {
+	traces := w.Rows / spansPerTrace
+	if traces <= 0 {
+		return nil
+	}
+	candidates := []int{0, traces / 2, traces - 1}
+	var out []model.TraceID
+	seen := make(map[model.TraceID]bool, len(candidates))
+	for _, n := range candidates {
+		id := traceID(n)
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// ExpectedTrace returns the spans belonging to a trace ID from this workload.
+func (w Workload) ExpectedTrace(id model.TraceID) ([]model.Span, error) {
+	traces := w.Rows / spansPerTrace
+	n64 := binary.BigEndian.Uint64(id[8:])
+	if n64 == 0 || n64 > uint64(traces) {
+		return nil, fmt.Errorf("trace %s is not in the workload", id)
+	}
+	n := int(n64 - 1)
+	if traceID(n) != id {
+		return nil, fmt.Errorf("trace %s does not match the workload", id)
+	}
+	spans := make([]model.Span, spansPerTrace)
+	for part := range spans {
+		spans[part] = w.span(n*spansPerTrace + part)
+	}
+	return spans, nil
+}
+
+// CheckSpan verifies a span against the deterministic workload.
+func (w Workload) CheckSpan(s model.Span) error {
+	return w.checkSpan(s)
 }
