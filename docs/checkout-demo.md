@@ -281,6 +281,10 @@ sabi explain --addr http://127.0.0.1:18080 <trace-id>
 
 When `SABI_AUTH_TOKEN` or `--auth-token` is set on `sabi serve`, all OTLP listeners and `/api/*`, `/metrics`, and `/ws/tail` endpoints require `Authorization: Bearer <token>` (only `/healthz` is unauthenticated). Export `SABI_AUTH_TOKEN` or pass `--auth-token` to `checkout-demo` and `sabi` CLI subcommands.
 
+### The demo reports a redirect or an invalid OTLP response
+
+Point `--otlp-http` at the receiver's base URL, for example `http://127.0.0.1:4318`. Check that a proxy forwards the POST body. The demo follows `307` and `308` redirects and rejects redirects that would discard the payload. It expects HTTP `200` and a JSON object such as `{}`. It reports any rejected spans or log records before printing the trace IDs.
+
 ### `sabi explain` prints `need at least three earlier healthy requests for comparison`
 
 Automatic baseline selection scans up to 15 minutes before the target trace's `StartTime` for completed, non-error traces with the same root `service.name` and span `name`, and requires at least 3 healthy samples. This warning appears when:
