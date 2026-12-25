@@ -24,7 +24,7 @@ import (
 // BenchmarkTraceReadsDuringWrites rotates through distinct trace IDs over
 // loopback HTTP. The writer appends unrelated traces through the server's sink.
 func BenchmarkTraceReadsDuringWrites(b *testing.B) {
-	for _, workload := range []string{"active", "local", "interleaved"} {
+	for _, workload := range []string{"active", "local", "interleaved", "wide"} {
 		b.Run(workload, func(b *testing.B) {
 			benchmarkTraceReads(b, workload)
 		})
@@ -32,10 +32,12 @@ func BenchmarkTraceReadsDuringWrites(b *testing.B) {
 }
 
 func benchmarkTraceReads(b *testing.B, workload string) {
-	const (
-		traces = 4096
-		batch  = 16
-	)
+	const batch = 16
+	traces := 4096
+	if workload == "wide" {
+		// Spread reads over 32 granules, twice the cache's page limit.
+		traces = 32768
+	}
 	w := Workload{Rows: traces * SpansPerTrace, StartNS: 1_733_400_000_000_000_000}
 	// Isolate active reads from persisted reads even on longer runs.
 	e, err := storage.Open(b.TempDir(), storage.Options{FlushBytes: 64 << 20, FlushInterval: time.Hour})
@@ -57,6 +59,7 @@ func benchmarkTraceReads(b *testing.B, workload string) {
 
 	urls := make([]string, traces)
 	want := make([][]byte, traces)
+	seed := make([]model.Span, 0, BatchSize)
 	for i := range traces {
 		id := traceID(i)
 		spans, err := w.ExpectedTrace(id)
@@ -79,8 +82,12 @@ func benchmarkTraceReads(b *testing.B, workload string) {
 					model.IntAttr("http.response.body.size", int64((i*317+j)%8192)), model.BoolAttr("user.guest", i%5 == 0))
 			}
 		}
-		if err := e.WriteSpans(b.Context(), spans); err != nil {
-			b.Fatal(err)
+		seed = append(seed, spans...)
+		if len(seed) >= BatchSize || i == traces-1 {
+			if err := e.WriteSpans(b.Context(), seed); err != nil {
+				b.Fatal(err)
+			}
+			seed = seed[:0]
 		}
 		urls[i] = hs.URL + "/api/traces/" + id.String()
 		want[i], err = json.Marshal(wire.Tree(trace.BuildTree(spans)))
