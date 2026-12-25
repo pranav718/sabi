@@ -1,0 +1,19 @@
+services:
+  otel-lgtm:
+    image: {{.ImageOtelLGTM}}
+    pull_policy: never
+    ports:
+      - "127.0.0.1:{{.Ports.HTTP}}:4318"
+      - "127.0.0.1:{{.Ports.GRPC}}:4317"
+      - "127.0.0.1:{{.Ports.Tempo}}:3200"
+      - "127.0.0.1:{{.Ports.CollectorHealth}}:13133"
+      - "127.0.0.1:{{.Ports.Grafana}}:3000"
+      - "127.0.0.1:{{.Ports.Loki}}:3100"
+      - "127.0.0.1:{{.Ports.Prometheus}}:9090"
+      - "127.0.0.1:{{.Ports.Pyroscope}}:4040"
+    volumes:
+      - "{{.EnvDir}}/otel-lgtm/otelcol-config.yaml:/otel-lgtm/otelcol-config.yaml:ro"
+      - "{{.EnvDir}}/otel-lgtm/tempo-config.yaml:/otel-lgtm/tempo-config.yaml:ro"
+      - lgtm-data:/data
+volumes:
+  lgtm-data: {}
