@@ -213,8 +213,6 @@ func startSabiServe(t *testing.T, bin string, dataDir string, env []string, extr
 		if !sentReady {
 			close(readyCh)
 		}
-	}()
-	go func() {
 		rs.waitCh <- cmd.Wait()
 	}()
 	t.Cleanup(rs.cleanup)
