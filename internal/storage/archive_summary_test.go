@@ -768,7 +768,7 @@ func TestBuildSummarizedArchiveGuardsAndRollbackVerification(t *testing.T) {
 	// 8. Lock acquisition is independent of TMPDIR, propagates file errors, and retained multi-span
 	// traces with zero logs under OmittedCapped return nil logs (never ErrTraceUncertainInSummary).
 	t.Setenv("TMPDIR", t.TempDir())
-	unlockCheck, err := acquireTargetBuildLock(dstStore, storeID)
+	unlockCheck, err := acquireTargetBuildLock(ctx, dstStore, storeID)
 	if err != nil {
 		t.Fatalf("acquireTargetBuildLock under new TMPDIR: %v", err)
 	}
@@ -786,7 +786,7 @@ func TestBuildSummarizedArchiveGuardsAndRollbackVerification(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(blockedDir, 0o755) })
-	if _, err := acquireTargetBuildLock(blockedStore, storeID); err == nil {
+	if _, err := acquireTargetBuildLock(ctx, blockedStore, storeID); err == nil {
 		t.Fatal("expected lock error on read-only directory")
 	}
 
@@ -796,7 +796,7 @@ func TestBuildSummarizedArchiveGuardsAndRollbackVerification(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := acquireTargetBuildLock(roOnlyStore, storeID); !errors.Is(err, objstore.ErrReadOnly) {
+	if _, err := acquireTargetBuildLock(ctx, roOnlyStore, storeID); !errors.Is(err, objstore.ErrReadOnly) {
 		t.Fatalf("acquireTargetBuildLock on ReadOnlyLocalStore err = %v, want ErrReadOnly", err)
 	}
 	if entries, err := os.ReadDir(roOnlyDir); err != nil || len(entries) != 0 {
@@ -869,5 +869,423 @@ func TestBuildSummarizedArchiveGuardsAndRollbackVerification(t *testing.T) {
 	defer cappedArch.Close()
 	if logs, err := cappedArch.FindTraceLogsContext(ctx, cappedTID); err != nil || len(logs) != 0 {
 		t.Fatalf("retained 2-span 0-log trace under OmittedCapped = (%d, %v), want (0, nil)", len(logs), err)
+	}
+}
+
+func TestRollbackPreventsRetentionAndDeferredColdDeletion(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	storeDir := t.TempDir()
+	store, err := objstore.NewLocalStore(storeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	eng, err := Open(t.TempDir(), Options{
+		SyncMode:                    wal.SyncOff,
+		FlushBytes:                  1 << 20,
+		FlushInterval:               time.Hour,
+		RetentionDuration:           30 * time.Minute,
+		ColdTierAfter:               time.Minute,
+		ObjStore:                    store,
+		PublishCatalog:              true,
+		CatalogRetainVersions:       4,
+		DisableBackgroundCompaction: true,
+		Now:                         func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	oldTID := makeTraceID(0xa1, 1)
+	newTID := makeTraceID(0xa1, 2)
+	oldTime := now.Add(-2 * time.Hour)
+	newTime := now.Add(-5 * time.Minute)
+
+	if err := eng.WriteSpans(ctx, []model.Span{{
+		TraceID: oldTID, SpanID: makeSpanID(1), ServiceName: "checkout", Name: "POST /old",
+		StartTime: oldTime.UnixNano(), EndTime: oldTime.Add(5 * time.Millisecond).UnixNano(), Status: model.StatusOk,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.WriteSpans(ctx, []model.Span{{
+		TraceID: newTID, SpanID: makeSpanID(2), ServiceName: "checkout", Name: "POST /new",
+		StartTime: newTime.UnixNano(), EndTime: newTime.Add(5 * time.Millisecond).UnixNano(), Status: model.StatusOk,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	if tiered, err := eng.TierColdSegments(ctx, now); err != nil || tiered != 2 {
+		t.Fatalf("TierColdSegments: tiered=%d err=%v", tiered, err)
+	}
+	cat1, err := eng.PublishArchiveCatalog(ctx)
+	if err != nil || cat1.Generation != 1 || len(cat1.Segments) != 2 {
+		t.Fatalf("PublishArchiveCatalog gen 1: cat=%+v err=%v", cat1, err)
+	}
+	expiredKey := cat1.Segments[0].ObjectKey
+
+	// Hold an active reader reference on the expiring cold segment so retention
+	// publishes gen 2 while deferring deletion of expiredKey until reader release.
+	eng.mu.RLock()
+	var held *ColdSegmentReader
+	for _, cr := range eng.coldSegments {
+		if cr.manifestSeg.ObjectKey == expiredKey {
+			if !cr.IncRef() {
+				eng.mu.RUnlock()
+				t.Fatal("failed to pin cold segment reader")
+			}
+			held = cr
+			break
+		}
+	}
+	eng.mu.RUnlock()
+	if held == nil {
+		t.Fatalf("cold segment %s not found", expiredKey)
+	}
+
+	removed, err := eng.EnforceRetention(now)
+	if err != nil || removed != 1 {
+		held.DecRef()
+		t.Fatalf("EnforceRetention: removed=%d err=%v", removed, err)
+	}
+
+	// Roll back CURRENT to generation 1 before the slow reader releases its ref.
+	rolled, err := RollbackArchiveCatalogAt(ctx, store, eng.StoreID(), 1, func() time.Time { return now })
+	if err != nil || rolled.Generation != 1 {
+		held.DecRef()
+		t.Fatalf("RollbackArchiveCatalogAt gen 1: rolled=%+v err=%v", rolled, err)
+	}
+
+	// Release the slow reader, triggering deferred async cold deletion via coldDeleteLoop.
+	held.DecRef()
+
+	// Also call deleteColdObjects synchronously on expiredKey to exercise both paths.
+	if err := eng.deleteColdObjects([]string{expiredKey}); err != nil {
+		t.Fatalf("deleteColdObjects while referenced by CURRENT: %v", err)
+	}
+	// Give coldDeleteLoop time to process the async queue entry, then verify expiredKey survived.
+	time.Sleep(100 * time.Millisecond)
+	if _, err := store.Stat(ctx, expiredKey); err != nil {
+		t.Fatalf("rollback-referenced cold object %s was deleted: %v", expiredKey, err)
+	}
+
+	arch, err := OpenArchive(ctx, store, ArchiveOptions{StoreID: eng.StoreID(), Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatalf("OpenArchive after rollback + deferred delete: %v", err)
+	}
+	defer arch.Close()
+	got, err := arch.FindTraceContext(ctx, oldTID)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("rolled-back archive FindTraceContext(%s) = (%d, %v), want (1, nil)", oldTID, len(got), err)
+	}
+}
+
+func TestPreserveLegacyCatalogPointerRejectsTampering(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	base := now.Add(-2 * time.Hour)
+
+	srcStore, err := objstore.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dstStore, err := objstore.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	spans := []model.Span{
+		{TraceID: makeTraceID(0xb1, 1), SpanID: makeSpanID(1), ServiceName: "api", Name: "GET /ok", StartTime: base.UnixNano(), EndTime: base.Add(5 * time.Millisecond).UnixNano(), Status: model.StatusOk},
+		{TraceID: makeTraceID(0xb1, 2), SpanID: makeSpanID(2), ServiceName: "api", Name: "GET /ok", StartTime: base.UnixNano(), EndTime: base.Add(200 * time.Millisecond).UnixNano(), Status: model.StatusError},
+	}
+	srcID, _ := publishArchiveFixture(t, srcStore, now, []struct {
+		spans   []model.Span
+		logs    []model.LogRecord
+		metrics []model.MetricPoint
+	}{{spans: spans}})
+	dstID, _ := publishArchiveFixture(t, dstStore, now, []struct {
+		spans   []model.Span
+		logs    []model.LogRecord
+		metrics []model.MetricPoint
+	}{{spans: spans}})
+
+	// Simulate pre-P19 layout (no v-1.ptr.json) and tamper v-1.json.
+	if err := dstStore.Delete(ctx, ArchiveCatalogPointerVersionKey(dstID, 1)); err != nil {
+		t.Fatal(err)
+	}
+	v1Key := ArchiveCatalogVersionKey(dstID, 1)
+	raw, err := readObjectBytes(ctx, dstStore, v1Key, maxArchiveCatalogBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw = append(raw, ' ')
+	if err := dstStore.Put(ctx, v1Key, bytes.NewReader(raw), int64(len(raw))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := BuildSummarizedArchive(ctx, SummaryArchiveConfig{
+		SourceStore:   srcStore,
+		SourceStoreID: srcID,
+		TargetStore:   dstStore,
+		TargetStoreID: dstID,
+		Now:           func() time.Time { return now },
+	}); !errors.Is(err, ErrArchiveCorrupt) {
+		t.Fatalf("tampered legacy target BuildSummarizedArchive err = %v, want ErrArchiveCorrupt", err)
+	}
+
+	// Also verify changing only legacy CURRENT pointer version (with valid CRC) is rejected.
+	if err := dstStore.Put(ctx, v1Key, bytes.NewReader(raw[:len(raw)-1]), int64(len(raw)-1)); err != nil {
+		t.Fatal(err)
+	}
+	curKey := ArchiveCatalogCurrentKey(dstID)
+	curRaw, err := readObjectBytes(ctx, dstStore, curKey, maxArchivePointerBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var badPtr ArchivePointer
+	if err := json.Unmarshal(curRaw, &badPtr); err != nil {
+		t.Fatal(err)
+	}
+	badPtr.Version = ArchiveCatalogSummaryVersion
+	badPtrBytes, _ := json.Marshal(&badPtr)
+	if err := dstStore.Put(ctx, curKey, bytes.NewReader(badPtrBytes), int64(len(badPtrBytes))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := BuildSummarizedArchive(ctx, SummaryArchiveConfig{
+		SourceStore:   srcStore,
+		SourceStoreID: srcID,
+		TargetStore:   dstStore,
+		TargetStoreID: dstID,
+		Now:           func() time.Time { return now },
+	}); !errors.Is(err, ErrArchiveCorrupt) {
+		t.Fatalf("version-mismatched legacy pointer BuildSummarizedArchive err = %v, want ErrArchiveCorrupt", err)
+	}
+}
+
+func TestReopenedWriterAfterRollbackPreservesSummaryHistory(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	base := now.Add(-2 * time.Hour)
+
+	writerDataDir := t.TempDir()
+	srcStore, err := objstore.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := objstore.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var spans []model.Span
+	for i := range 20 {
+		spans = append(spans, model.Span{
+			TraceID: makeTraceID(0xc1, uint16(i+1)), SpanID: makeSpanID(1),
+			ServiceName: "checkout", Name: "POST /orders",
+			StartTime: base.Add(time.Duration(i) * time.Second).UnixNano(),
+			EndTime:   base.Add(time.Duration(i)*time.Second + 10*time.Millisecond).UnixNano(),
+			Status:    model.StatusOk,
+		})
+	}
+	spans = append(spans, model.Span{
+		TraceID: makeTraceID(0xc1, 99), SpanID: makeSpanID(1),
+		ServiceName: "checkout", Name: "POST /orders",
+		StartTime: base.Add(30 * time.Second).UnixNano(),
+		EndTime:   base.Add(30*time.Second + 200*time.Millisecond).UnixNano(),
+		Status:    model.StatusError,
+	})
+
+	srcID, _ := publishArchiveFixture(t, srcStore, now, []struct {
+		spans   []model.Span
+		logs    []model.LogRecord
+		metrics []model.MetricPoint
+	}{{spans: spans}})
+
+	openWriter := func() *Engine {
+		eng, err := Open(writerDataDir, Options{
+			SyncMode:                    wal.SyncOff,
+			FlushBytes:                  1 << 20,
+			FlushInterval:               time.Hour,
+			ColdTierAfter:               time.Minute,
+			ObjStore:                    store,
+			PublishCatalog:              true,
+			DisableBackgroundCompaction: true,
+			Now:                         func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return eng
+	}
+
+	eng := openWriter()
+	if err := eng.WriteSpans(ctx, spans); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if tiered, err := eng.TierColdSegments(ctx, now); err != nil || tiered != 1 {
+		t.Fatalf("TierColdSegments gen 1: tiered=%d err=%v", tiered, err)
+	}
+	cat1, err := eng.PublishArchiveCatalog(ctx)
+	if err != nil || cat1.Generation != 1 {
+		t.Fatalf("PublishArchiveCatalog gen 1: cat=%+v err=%v", cat1, err)
+	}
+	storeID := eng.StoreID()
+	if err := eng.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create summarized generation 2 in the same store, then roll back CURRENT to generation 1.
+	sumRes, err := BuildSummarizedArchive(ctx, SummaryArchiveConfig{
+		SourceStore:   srcStore,
+		SourceStoreID: srcID,
+		TargetStore:   store,
+		TargetStoreID: storeID,
+		Now:           func() time.Time { return now },
+	})
+	if err != nil || sumRes.Catalog.Generation != 2 {
+		t.Fatalf("BuildSummarizedArchive: res=%+v err=%v", sumRes.Catalog, err)
+	}
+	if _, err := RollbackArchiveCatalogAt(ctx, store, storeID, 1, func() time.Time { return now }); err != nil {
+		t.Fatalf("RollbackArchiveCatalogAt gen 1: %v", err)
+	}
+
+	// Seed a distinct object at the legacy segment-2 path to verify TierColdSegments also
+	// refuses to overwrite an existing distinct cold segment object.
+	legacySeg2Key := coldObjectKey(storeID, 2)
+	sentinel := []byte("pre-existing-cold-object-sentinel")
+	if err := store.Put(ctx, legacySeg2Key, bytes.NewReader(sentinel), int64(len(sentinel))); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen the original writer, ingest and tier a new segment, and publish.
+	eng2 := openWriter()
+	if err := eng2.WriteSpans(ctx, []model.Span{{
+		TraceID: makeTraceID(0xc2, 1), SpanID: makeSpanID(1),
+		ServiceName: "checkout", Name: "POST /after-rollback",
+		StartTime: base.Add(time.Minute).UnixNano(),
+		EndTime:   base.Add(time.Minute + 5*time.Millisecond).UnixNano(),
+		Status:    model.StatusOk,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng2.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if tiered, err := eng2.TierColdSegments(ctx, now); err != nil || tiered != 1 {
+		t.Fatalf("TierColdSegments reopened writer: tiered=%d err=%v", tiered, err)
+	}
+	cat3, err := eng2.PublishArchiveCatalog(ctx)
+	if err != nil {
+		t.Fatalf("PublishArchiveCatalog reopened writer: %v", err)
+	}
+	if cat3.Generation != 3 {
+		t.Fatalf("reopened writer catalog generation = %d, want 3 (must not overwrite summary gen 2)", cat3.Generation)
+	}
+	if err := eng2.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Sentinel at legacy segment-2 path must remain untouched.
+	gotSentinel, err := readObjectBytes(ctx, store, legacySeg2Key, 1024)
+	if err != nil || !bytes.Equal(gotSentinel, sentinel) {
+		t.Fatalf("existing cold object %s was overwritten: got=%q err=%v", legacySeg2Key, gotSentinel, err)
+	}
+
+	// Rolling back to summarized generation 2 must still succeed and remain summarized.
+	rolled2, err := RollbackArchiveCatalogAt(ctx, store, storeID, 2, func() time.Time { return now })
+	if err != nil {
+		t.Fatalf("RollbackArchiveCatalogAt gen 2 after writer publish: %v", err)
+	}
+	if rolled2.Version != ArchiveCatalogSummaryVersion || rolled2.Summary == nil {
+		t.Fatalf("generation 2 lost summary metadata: %+v", rolled2)
+	}
+}
+
+func TestArchiveLockHonorsContextCancellationAndClose(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	store, err := objstore.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := Open(t.TempDir(), Options{
+		SyncMode:                    wal.SyncOff,
+		FlushBytes:                  1 << 20,
+		FlushInterval:               time.Hour,
+		ColdTierAfter:               time.Minute,
+		ObjStore:                    store,
+		PublishCatalog:              true,
+		DisableBackgroundCompaction: true,
+		Now:                         func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	// Hold the local archive lock externally.
+	extUnlock, err := store.LockFile(pathLockKeyForCatalog(eng.StoreID()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer extUnlock()
+
+	pubCtx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := eng.PublishArchiveCatalog(pubCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("PublishArchiveCatalog under held lock err = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("PublishArchiveCatalog took %v to honor 100ms timeout", elapsed)
+	}
+
+	// Verify a second queued publisher on the same engine honors its own deadline
+	// without waiting for the first publisher, and Close() unblocks cleanly.
+	pub1Ctx, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	pubDone := make(chan error, 1)
+	go func() {
+		_, err := eng.PublishArchiveCatalog(pub1Ctx)
+		pubDone <- err
+	}()
+	time.Sleep(30 * time.Millisecond)
+
+	pub2Ctx, cancel2 := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel2()
+	qStart := time.Now()
+	if _, err := eng.PublishArchiveCatalog(pub2Ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("queued PublishArchiveCatalog err = %v, want context.DeadlineExceeded", err)
+	}
+	if qElapsed := time.Since(qStart); qElapsed > 500*time.Millisecond {
+		t.Fatalf("queued PublishArchiveCatalog took %v to honor 50ms deadline", qElapsed)
+	}
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- eng.Close()
+	}()
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Engine.Close under held archive lock: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Engine.Close hung while archive lock was held externally")
+	}
+	select {
+	case err := <-pubDone:
+		if err == nil {
+			t.Fatal("expected PublishArchiveCatalog to fail on Close")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("PublishArchiveCatalog did not unblock on Engine.Close")
 	}
 }

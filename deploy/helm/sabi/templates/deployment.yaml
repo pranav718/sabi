@@ -99,13 +99,13 @@ spec:
             - name: SABI_S3_ACCESS_KEY
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.sabi.s3.existingSecret }}
-                  key: {{ .Values.sabi.s3.accessKeyKey }}
+                  name: {{ .Values.sabi.s3.existingSecret | quote }}
+                  key: {{ .Values.sabi.s3.accessKeyKey | quote }}
             - name: SABI_S3_SECRET_KEY
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.sabi.s3.existingSecret }}
-                  key: {{ .Values.sabi.s3.secretKeyKey }}
+                  name: {{ .Values.sabi.s3.existingSecret | quote }}
+                  key: {{ .Values.sabi.s3.secretKeyKey | quote }}
             {{- end }}
           {{- end }}
           ports:

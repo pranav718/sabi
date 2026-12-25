@@ -653,6 +653,11 @@ func measureArchiveBytes(ctx context.Context, store objstore.Store, cat *storage
 		return ArchiveSizeStats{}, err
 	}
 	stats.CatalogBytes = verStat.Size + curStat.Size
+	if ptrVerStat, err := store.Stat(ctx, storage.ArchiveCatalogPointerVersionKey(cat.StoreID, cat.Generation)); err == nil {
+		stats.CatalogBytes += ptrVerStat.Size
+	} else if !errors.Is(err, objstore.ErrNotFound) {
+		return ArchiveSizeStats{}, err
+	}
 	stats.TotalBytes = stats.SegmentBytes + stats.CatalogBytes
 	return stats, nil
 }

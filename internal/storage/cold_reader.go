@@ -181,6 +181,9 @@ func (cr *ColdSegmentReader) loadMeta(ctx context.Context) (*SegmentMeta, error)
 	if msg := validateSegmentBlocks(&meta, footerStart); msg != "" {
 		return nil, fmt.Errorf("%w: cold %s", ErrCorruptSegment, msg)
 	}
+	if cr.manifestSeg.ID != 0 && meta.ID != cr.manifestSeg.ID {
+		return nil, fmt.Errorf("%w: cold segment %d has mismatched footer ID %d", ErrCorruptSegment, cr.manifestSeg.ID, meta.ID)
+	}
 	if _, isArchive := cr.store.(*archiveCatalogStore); isArchive {
 		if meta.SpanCount != cr.manifestSeg.SpanCount || meta.LogCount != cr.manifestSeg.LogCount || meta.MetricCount != cr.manifestSeg.MetricCount {
 			return nil, fmt.Errorf("%w: catalog/footer count mismatch (spans %d!=%d, logs %d!=%d, metrics %d!=%d)",

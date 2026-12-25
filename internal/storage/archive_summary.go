@@ -112,12 +112,18 @@ func (s *ArchiveSummary) ContainsDroppedTrace(id model.TraceID) bool {
 
 var (
 	targetBuildLocksMu sync.Mutex
-	targetBuildLocks   = make(map[string]*sync.Mutex)
+	targetBuildLocks   = make(map[string]chan struct{})
 )
 
-func acquireTargetBuildLock(store objstore.Store, storeID string) (func(), error) {
+func acquireTargetBuildLock(ctx context.Context, store objstore.Store, storeID string) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if _, isRO := store.(readOnlyStore); isRO {
 		return nil, objstore.ErrReadOnly
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	kind, id, ok := canonicalStoreIdentity(store)
 	key := fmt.Sprintf("%s|%s|%s", kind, id, storeID)
@@ -125,20 +131,25 @@ func acquireTargetBuildLock(store objstore.Store, storeID string) (func(), error
 		key = fmt.Sprintf("ptr:%p|%s", store, storeID)
 	}
 	targetBuildLocksMu.Lock()
-	mu := targetBuildLocks[key]
-	if mu == nil {
-		mu = &sync.Mutex{}
-		targetBuildLocks[key] = mu
+	sem := targetBuildLocks[key]
+	if sem == nil {
+		sem = make(chan struct{}, 1)
+		targetBuildLocks[key] = sem
 	}
 	targetBuildLocksMu.Unlock()
-	mu.Lock()
+
+	select {
+	case sem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 
 	var unlockFile func()
 	if ls, okLocal := unwrapStore(store).(*objstore.LocalStore); okLocal {
 		relLockKey := pathLockKeyForCatalog(storeID)
-		u, err := ls.LockFile(relLockKey)
+		u, err := ls.LockFileContext(ctx, relLockKey)
 		if err != nil {
-			mu.Unlock()
+			<-sem
 			return nil, err
 		}
 		unlockFile = u
@@ -148,7 +159,7 @@ func acquireTargetBuildLock(store objstore.Store, storeID string) (func(), error
 		if unlockFile != nil {
 			unlockFile()
 		}
-		mu.Unlock()
+		<-sem
 	}, nil
 }
 
@@ -717,7 +728,7 @@ func BuildSummarizedArchive(ctx context.Context, cfg SummaryArchiveConfig) (Arch
 	if targetStoreID == "" {
 		targetStoreID = srcCat.StoreID
 	}
-	unlockTarget, err := acquireTargetBuildLock(cfg.TargetStore, targetStoreID)
+	unlockTarget, err := acquireTargetBuildLock(ctx, cfg.TargetStore, targetStoreID)
 	if err != nil {
 		return ArchiveSummaryResult{}, err
 	}
@@ -1084,7 +1095,7 @@ func BuildSummarizedArchive(ctx context.Context, cfg SummaryArchiveConfig) (Arch
 		if err != nil {
 			return ArchiveSummaryResult{}, err
 		}
-		objKey := coldObjectKey(targetStoreID, segID)
+		objKey := summaryColdObjectKey(targetStoreID, nextGen, segID)
 		f, err := os.Open(dataPath)
 		if err != nil {
 			return ArchiveSummaryResult{}, err
@@ -1220,11 +1231,121 @@ func BuildSummarizedArchive(ctx context.Context, cfg SummaryArchiveConfig) (Arch
 	if err := cfg.TargetStore.Put(ctx, ptrVerKey, bytes.NewReader(ptrBytes), int64(len(ptrBytes))); err != nil {
 		return ArchiveSummaryResult{}, err
 	}
+	if err := preserveCurrentArchivePointer(ctx, cfg.TargetStore, targetStoreID, true); err != nil {
+		return ArchiveSummaryResult{}, err
+	}
 	if err := cfg.TargetStore.Put(ctx, ArchiveCatalogCurrentKey(targetStoreID), bytes.NewReader(ptrBytes), int64(len(ptrBytes))); err != nil {
 		return ArchiveSummaryResult{}, err
 	}
 
 	return ArchiveSummaryResult{Catalog: cat, Summary: summary}, nil
+}
+
+// preserveCurrentArchivePointer persists the existing CURRENT pointer as a
+// versioned .ptr.json file before CURRENT is replaced so pre-P19 catalogs that
+// only wrote v-<gen>.json and CURRENT remain verifiable for rollback.
+// Callers must hold acquireTargetBuildLock(store, storeID).
+func preserveCurrentArchivePointer(ctx context.Context, store objstore.Store, storeID string, requireValid bool) error {
+	prevPtrBytes, err := readObjectBytes(ctx, store, ArchiveCatalogCurrentKey(storeID), maxArchivePointerBytes)
+	if err != nil {
+		if errors.Is(err, objstore.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	var prevPtr ArchivePointer
+	if err := json.Unmarshal(prevPtrBytes, &prevPtr); err != nil {
+		if requireValid {
+			return fmt.Errorf("%w: invalid existing CURRENT pointer json: %v", ErrArchiveCorrupt, err)
+		}
+		return nil
+	}
+	if (prevPtr.Version != ArchiveCatalogVersion && prevPtr.Version != ArchiveCatalogSummaryVersion) ||
+		prevPtr.StoreID != storeID || prevPtr.Generation == 0 ||
+		prevPtr.CatalogKey != ArchiveCatalogVersionKey(storeID, prevPtr.Generation) {
+		if requireValid {
+			return fmt.Errorf("%w: existing CURRENT pointer metadata mismatch", ErrArchiveCorrupt)
+		}
+		return nil
+	}
+	ptrVerKey := ArchiveCatalogPointerVersionKey(storeID, prevPtr.Generation)
+	if _, statErr := store.Stat(ctx, ptrVerKey); statErr == nil {
+		return nil
+	} else if !errors.Is(statErr, objstore.ErrNotFound) {
+		return statErr
+	}
+	prevCatBytes, err := readObjectBytes(ctx, store, prevPtr.CatalogKey, maxArchiveCatalogBytes)
+	if err != nil {
+		if errors.Is(err, objstore.ErrNotFound) {
+			if requireValid {
+				return fmt.Errorf("%w: existing catalog %s missing", ErrArchiveIncomplete, prevPtr.CatalogKey)
+			}
+			return nil
+		}
+		return err
+	}
+	if crc32.Checksum(prevCatBytes, segCastagnoli) != prevPtr.CRC32 {
+		if requireValid {
+			return fmt.Errorf("%w: existing catalog %s checksum mismatch", ErrArchiveCorrupt, prevPtr.CatalogKey)
+		}
+		return nil
+	}
+	var prevCat ArchiveCatalog
+	if err := json.Unmarshal(prevCatBytes, &prevCat); err != nil {
+		if requireValid {
+			return fmt.Errorf("%w: existing catalog %s json invalid: %v", ErrArchiveCorrupt, prevPtr.CatalogKey, err)
+		}
+		return nil
+	}
+	if err := validateArchiveCatalog(&prevCat, storeID, prevPtr.Generation); err != nil {
+		if requireValid {
+			return err
+		}
+		return nil
+	}
+	if prevCat.Version != prevPtr.Version || prevCat.PublishedAt != prevPtr.PublishedAt || prevCat.ExpiresAt != prevPtr.ExpiresAt {
+		if requireValid {
+			return fmt.Errorf("%w: existing catalog %s metadata mismatches CURRENT pointer", ErrArchiveCorrupt, prevPtr.CatalogKey)
+		}
+		return nil
+	}
+	return store.Put(ctx, ptrVerKey, bytes.NewReader(prevPtrBytes), int64(len(prevPtrBytes)))
+}
+
+// activeCatalogObjectKeys returns the set of cold segment object keys
+// referenced by CURRENT. Callers must hold acquireTargetBuildLock(store, storeID).
+func activeCatalogObjectKeys(ctx context.Context, store objstore.Store, storeID string) (map[string]struct{}, error) {
+	ptr, err := readArchivePointer(ctx, store, storeID)
+	if err != nil {
+		if errors.Is(err, ErrArchiveNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	catBytes, err := readObjectBytes(ctx, store, ptr.CatalogKey, maxArchiveCatalogBytes)
+	if err != nil {
+		if errors.Is(err, objstore.ErrNotFound) {
+			return nil, fmt.Errorf("%w: catalog version %s missing", ErrArchiveIncomplete, ptr.CatalogKey)
+		}
+		return nil, err
+	}
+	if crc32.Checksum(catBytes, segCastagnoli) != ptr.CRC32 {
+		return nil, fmt.Errorf("%w: catalog checksum mismatch", ErrArchiveCorrupt)
+	}
+	var cat ArchiveCatalog
+	if err := json.Unmarshal(catBytes, &cat); err != nil {
+		return nil, fmt.Errorf("%w: invalid catalog json: %v", ErrArchiveCorrupt, err)
+	}
+	if err := validateArchiveCatalog(&cat, storeID, ptr.Generation); err != nil {
+		return nil, err
+	}
+	refs := make(map[string]struct{}, len(cat.Segments))
+	for _, seg := range cat.Segments {
+		if seg.ObjectKey != "" {
+			refs[seg.ObjectKey] = struct{}{}
+		}
+	}
+	return refs, nil
 }
 
 func RollbackArchiveCatalog(ctx context.Context, store objstore.Store, storeID string, targetGen uint64) (*ArchiveCatalog, error) {
@@ -1245,7 +1366,7 @@ func RollbackArchiveCatalogAt(ctx context.Context, store objstore.Store, storeID
 		return nil, fmt.Errorf("%w: invalid target generation 0", ErrArchiveCorrupt)
 	}
 
-	unlock, err := acquireTargetBuildLock(store, storeID)
+	unlock, err := acquireTargetBuildLock(ctx, store, storeID)
 	if err != nil {
 		return nil, err
 	}

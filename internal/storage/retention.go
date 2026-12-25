@@ -1,13 +1,19 @@
 package storage
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"time"
+
+	"github.com/pranav718/sabi/internal/objstore"
 )
 
 type coldDeleteError struct {
@@ -32,6 +38,76 @@ func coldObjectKey(storeID string, segID uint64) string {
 		return fmt.Sprintf("segments/%s/%s", segmentDirName(segID), segmentDataFile)
 	}
 	return fmt.Sprintf("stores/%s/segments/%s/%s", storeID, segmentDirName(segID), segmentDataFile)
+}
+
+func coldObjectKeyWithHash(storeID string, segID uint64, hashPrefix string) string {
+	if storeID == "" {
+		return fmt.Sprintf("segments/%s/data-%s.col", segmentDirName(segID), hashPrefix)
+	}
+	return fmt.Sprintf("stores/%s/segments/%s/data-%s.col", storeID, segmentDirName(segID), hashPrefix)
+}
+
+func summaryColdObjectKey(storeID string, gen, segID uint64) string {
+	if storeID == "" {
+		return fmt.Sprintf("summary-segments/v-%020d/%s/%s", gen, segmentDirName(segID), segmentDataFile)
+	}
+	return fmt.Sprintf("stores/%s/summary-segments/v-%020d/%s/%s", storeID, gen, segmentDirName(segID), segmentDataFile)
+}
+
+func localFileMatchesColdObject(ctx context.Context, store objstore.Store, key string, localPath string, localSize int64) (bool, string, error) {
+	localFile, err := os.Open(localPath)
+	if err != nil {
+		return false, "", err
+	}
+	defer localFile.Close()
+
+	h := sha256.New()
+	if _, err := io.Copy(h, localFile); err != nil {
+		return false, "", err
+	}
+	localHash := hex.EncodeToString(h.Sum(nil))
+
+	st, err := store.Stat(ctx, key)
+	if err != nil {
+		if errors.Is(err, objstore.ErrNotFound) {
+			return false, localHash, nil
+		}
+		return false, localHash, err
+	}
+	if st.Size != localSize {
+		return false, localHash, nil
+	}
+	if _, err := localFile.Seek(0, io.SeekStart); err != nil {
+		return false, localHash, err
+	}
+	rc, err := store.Get(ctx, key)
+	if err != nil {
+		if errors.Is(err, objstore.ErrNotFound) {
+			return false, localHash, nil
+		}
+		return false, localHash, err
+	}
+	defer rc.Close()
+
+	const chunkSize = 32 * 1024
+	bufA := make([]byte, chunkSize)
+	bufB := make([]byte, chunkSize)
+	for {
+		nA, errA := io.ReadFull(localFile, bufA)
+		nB, errB := io.ReadFull(rc, bufB)
+		if nA != nB || !bytes.Equal(bufA[:nA], bufB[:nB]) {
+			return false, localHash, nil
+		}
+		if (errA == io.EOF || errA == io.ErrUnexpectedEOF) && (errB == io.EOF || errB == io.ErrUnexpectedEOF) {
+			return true, localHash, nil
+		}
+		if errA != nil {
+			return false, localHash, errA
+		}
+		if errB != nil {
+			return false, localHash, errB
+		}
+	}
 }
 
 func (e *Engine) TierColdSegments(ctx context.Context, now time.Time) (int, error) {
@@ -81,20 +157,48 @@ func (e *Engine) TierColdSegments(ctx context.Context, now time.Time) (int, erro
 		objKey := coldObjectKey(e.storeID, id)
 
 		dataPath := filepath.Join(sr.Dir(), segmentDataFile)
-		f, err := os.Open(dataPath)
-		if err != nil {
-			e.releaseCompactingRef(sr)
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
 		putCtx, cancelPut := context.WithCancel(ctx)
 		stopCancel := context.AfterFunc(e.stopCtx, cancelPut)
-		putErr := e.opts.ObjStore.Put(putCtx, objKey, f, sr.SizeBytes())
+		var putErr error
+		alreadyUploaded := false
+		if _, statErr := e.opts.ObjStore.Stat(putCtx, objKey); statErr == nil {
+			same, localHash, cmpErr := localFileMatchesColdObject(putCtx, e.opts.ObjStore, objKey, dataPath, sr.SizeBytes())
+			if cmpErr != nil {
+				putErr = cmpErr
+			} else if same {
+				alreadyUploaded = true
+			} else {
+				// Avoid clobbering an existing distinct cold segment object (for example
+				// from an earlier summary or diverged writer history); write to a
+				// content-scoped key instead.
+				objKey = coldObjectKeyWithHash(e.storeID, id, localHash[:16])
+				if _, hStatErr := e.opts.ObjStore.Stat(putCtx, objKey); hStatErr == nil {
+					sameHashed, _, hCmpErr := localFileMatchesColdObject(putCtx, e.opts.ObjStore, objKey, dataPath, sr.SizeBytes())
+					if hCmpErr != nil {
+						putErr = hCmpErr
+					} else if sameHashed {
+						alreadyUploaded = true
+					} else {
+						putErr = fmt.Errorf("%w: cold object %s already exists with different content", ErrArchiveCorrupt, objKey)
+					}
+				} else if !errors.Is(hStatErr, objstore.ErrNotFound) {
+					putErr = hStatErr
+				}
+			}
+		} else if !errors.Is(statErr, objstore.ErrNotFound) {
+			putErr = statErr
+		}
+		if putErr == nil && !alreadyUploaded {
+			f, err := os.Open(dataPath)
+			if err != nil {
+				putErr = err
+			} else {
+				putErr = e.opts.ObjStore.Put(putCtx, objKey, f, sr.SizeBytes())
+				_ = f.Close()
+			}
+		}
 		stopCancel()
 		cancelPut()
-		_ = f.Close()
 		if putErr != nil {
 			e.releaseCompactingRef(sr)
 			if e.stopCtx.Err() != nil {
@@ -239,8 +343,10 @@ func (e *Engine) EnforceRetention(now time.Time) (int, error) {
 	if e.readOnly {
 		return 0, ErrArchiveReadOnly
 	}
-	e.catalogMu.Lock()
-	defer e.catalogMu.Unlock()
+	if err := e.lockCatalog(e.stopCtx); err != nil {
+		return 0, ErrEngineClosed
+	}
+	defer e.unlockCatalog()
 
 	if e.opts.RetentionDuration <= 0 && e.opts.MaxDiskBytes <= 0 {
 		e.manifestMu.Lock()
@@ -589,11 +695,52 @@ func (e *Engine) deleteColdObjects(keys []string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+
+	e.manifestMu.Lock()
+	catalogActive := e.catalogActiveLocked()
+	e.manifestMu.Unlock()
+
+	var unlock func()
+	defer func() {
+		if unlock != nil {
+			unlock()
+		}
+	}()
+
+	var referenced map[string]struct{}
+	if catalogActive {
+		var err error
+		unlock, err = acquireTargetBuildLock(ctx, e.opts.ObjStore, e.storeID)
+		if err != nil {
+			if !errors.Is(err, context.Canceled) {
+				e.retentionErrors.Add(1)
+				e.recordError("retention", err)
+			}
+			e.requeuePendingColdDeletes(keys)
+			return &coldDeleteError{err: err}
+		}
+		refSet, err := activeCatalogObjectKeys(ctx, e.opts.ObjStore, e.storeID)
+		if err != nil {
+			if !errors.Is(err, context.Canceled) {
+				e.retentionErrors.Add(1)
+				e.recordError("retention", err)
+			}
+			e.requeuePendingColdDeletes(keys)
+			return &coldDeleteError{err: err}
+		}
+		referenced = refSet
+	}
+
 	var succeeded []string
+	var keptReferenced []string
 	var failed []string
 	var firstErr error
 	for _, key := range keys {
 		if key == "" {
+			continue
+		}
+		if _, inUse := referenced[key]; inUse {
+			keptReferenced = append(keptReferenced, key)
 			continue
 		}
 		if err := e.opts.ObjStore.Delete(ctx, key); err != nil {
@@ -609,13 +756,19 @@ func (e *Engine) deleteColdObjects(keys []string) error {
 		}
 		succeeded = append(succeeded, key)
 	}
+	if unlock != nil {
+		// Release the store lock before clearManifestPendingColdDeletes takes manifestMu.
+		unlock()
+		unlock = nil
+	}
 	if len(succeeded) > 0 {
 		e.clearManifestPendingColdDeletes(succeeded)
 	}
+	if len(keptReferenced) > 0 {
+		e.requeuePendingColdDeletes(keptReferenced)
+	}
 	if len(failed) > 0 {
-		e.mu.Lock()
-		e.pendingColdDeletes = normalizePendingColdDeletes(append(e.pendingColdDeletes, failed...))
-		e.mu.Unlock()
+		e.requeuePendingColdDeletes(failed)
 		return &coldDeleteError{err: firstErr}
 	}
 	return nil

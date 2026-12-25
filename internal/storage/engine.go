@@ -93,7 +93,7 @@ type Engine struct {
 
 	writeMu          sync.Mutex
 	closeMu          sync.Mutex
-	catalogMu        sync.Mutex
+	catalogSem       chan struct{}
 	manifestMu       sync.Mutex
 	manifest         *Manifest
 	manifestDirDirty atomic.Bool
@@ -228,6 +228,11 @@ func Open(dir string, opts Options) (*Engine, error) {
 				closeSegments()
 				return nil, err
 			}
+			if sr.Meta().ID != ms.ID {
+				_ = sr.Close()
+				closeSegments()
+				return nil, fmt.Errorf("%w: local segment %d has mismatched header ID %d", ErrCorruptManifest, ms.ID, sr.Meta().ID)
+			}
 			segments = append(segments, sr)
 			segLevels[ms.ID] = ms.Level
 			liveLocal[ms.ID] = true
@@ -281,6 +286,11 @@ func Open(dir string, opts Options) (*Engine, error) {
 				closeSegments()
 				return nil, err
 			}
+			if sr.Meta().ID != entry.id {
+				_ = sr.Close()
+				closeSegments()
+				return nil, fmt.Errorf("%w: segment directory %d has mismatched header ID %d", ErrCorruptManifest, entry.id, sr.Meta().ID)
+			}
 			segments = append(segments, sr)
 			segLevels[entry.id] = 0
 			m.Segments = append(m.Segments, manifestSegmentFromReader(sr, 0))
@@ -317,6 +327,7 @@ func Open(dir string, opts Options) (*Engine, error) {
 		compacting:         make(map[uint64]bool),
 		pendingColdDeletes: append([]string(nil), m.PendingColdDeletes...),
 		nextSegID:          maxSegID + 1,
+		catalogSem:         make(chan struct{}, 1),
 		flushCh:            make(chan struct{}, 1),
 		coldDeleteCh:       make(chan string, 256),
 		stopCh:             make(chan struct{}),
@@ -1013,8 +1024,8 @@ func (e *Engine) Close() error {
 	e.wg.Wait()
 
 	// Wait for any in-flight manual PublishArchiveCatalog to finish after stopCancel.
-	e.catalogMu.Lock()
-	e.catalogMu.Unlock()
+	e.catalogSem <- struct{}{}
+	<-e.catalogSem
 
 	var firstErr error
 	if err := e.wal.Close(); err != nil {

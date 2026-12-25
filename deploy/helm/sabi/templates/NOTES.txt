@@ -1,7 +1,16 @@
+{{- $scheme := "http" -}}
+{{- if .Values.tls.existingSecret -}}
+{{- $scheme = "https" -}}
+{{- end -}}
 Sabi HTTP API:
   kubectl port-forward svc/{{ include "sabi.fullname" . }} 8080:{{ .Values.service.apiPort }}
+{{- if .Values.tls.existingSecret }}
+  curl --cacert /path/to/ca.crt https://127.0.0.1:8080/healthz
+  (If the TLS certificate does not list 127.0.0.1 in its SAN, pass --resolve <cert-host>:8080:127.0.0.1 or -k for local testing.)
+{{- else }}
   curl http://127.0.0.1:8080/healthz
+{{- end }}
 
 OTLP ingestion endpoints inside the cluster:
   gRPC: {{ include "sabi.fullname" . }}:{{ .Values.service.otlpGrpcPort }}
-  HTTP: http://{{ include "sabi.fullname" . }}:{{ .Values.service.otlpHttpPort }}
+  HTTP: {{ $scheme }}://{{ include "sabi.fullname" . }}:{{ .Values.service.otlpHttpPort }}

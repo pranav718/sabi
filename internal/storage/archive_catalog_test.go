@@ -545,9 +545,11 @@ func TestArchiveCatalogVersionPruningAndTTL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(objs) != 2 ||
+	if len(objs) != 4 ||
 		objs[0].Key != ArchiveCatalogVersionKey(eng.StoreID(), 3) ||
-		objs[1].Key != ArchiveCatalogVersionKey(eng.StoreID(), 4) {
+		objs[1].Key != ArchiveCatalogPointerVersionKey(eng.StoreID(), 3) ||
+		objs[2].Key != ArchiveCatalogVersionKey(eng.StoreID(), 4) ||
+		objs[3].Key != ArchiveCatalogPointerVersionKey(eng.StoreID(), 4) {
 		t.Fatalf("unexpected retained versions: %+v", objs)
 	}
 
@@ -561,7 +563,9 @@ func TestArchiveCatalogVersionPruningAndTTL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(objs) != 1 || objs[0].Key != ArchiveCatalogVersionKey(eng.StoreID(), 4) {
+	if len(objs) != 2 ||
+		objs[0].Key != ArchiveCatalogVersionKey(eng.StoreID(), 4) ||
+		objs[1].Key != ArchiveCatalogPointerVersionKey(eng.StoreID(), 4) {
 		t.Fatalf("expected only active gen 4 to remain, got: %+v", objs)
 	}
 }
