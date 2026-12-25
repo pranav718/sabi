@@ -149,12 +149,9 @@ func NormalizeLogs(req *collectorlogsv1.ExportLogsServiceRequest) []model.LogRec
 	return out
 }
 
-func NormalizeMetrics(req *collectormetricsv1.ExportMetricsServiceRequest) []model.MetricPoint {
-	if req == nil {
-		return nil
-	}
-
+func NormalizeMetrics(req *collectormetricsv1.ExportMetricsServiceRequest) ([]model.MetricPoint, *collectormetricsv1.ExportMetricsPartialSuccess) {
 	var out []model.MetricPoint
+	var rejected int64
 	for _, rm := range req.GetResourceMetrics() {
 		resAttrs := rm.GetResource().GetAttributes()
 		serviceName := extractServiceName(resAttrs)
@@ -217,11 +214,19 @@ func NormalizeMetrics(req *collectormetricsv1.ExportMetricsServiceRequest) []mod
 							Type:        model.MetricHistogram,
 						})
 					}
+				case *metricsv1.Metric_Summary:
+					rejected += int64(len(d.Summary.GetDataPoints()))
 				}
 			}
 		}
 	}
-	return out
+	if rejected == 0 {
+		return out, nil
+	}
+	return out, &collectormetricsv1.ExportMetricsPartialSuccess{
+		RejectedDataPoints: rejected,
+		ErrorMessage:       "Summary data points are unsupported",
+	}
 }
 
 func extractServiceName(attrs []*commonv1.KeyValue) string {
