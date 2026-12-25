@@ -1,0 +1,6 @@
+#!/bin/sh
+# Traces-only stub for the ClickHouse executable UDF histogramQuantile.
+# The P17 comparison sends only traces; metrics queries are out of scope.
+# Returning a deterministic value avoids the stock compose init container
+# downloading an unpinned binary from GitHub.
+printf '0\n'
