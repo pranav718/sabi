@@ -1038,6 +1038,7 @@ func (e *Engine) Close() error {
 		e.flushErr = nil
 	}
 	segs := e.segments
+	coldSegs := e.coldSegments
 	e.segments = nil
 	e.coldSegments = nil
 	flushErr := e.flushErr
@@ -1049,6 +1050,7 @@ func (e *Engine) Close() error {
 			firstErr = err
 		}
 	}
+	releaseColdSegments(coldSegs)
 	if firstErr == nil {
 		firstErr = flushErr
 	}
