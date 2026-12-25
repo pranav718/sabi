@@ -26,19 +26,28 @@ type Memtable struct {
 	approxBytes int64
 
 	traceMu sync.Mutex
-	traces  *memTraceIndex
+	traces  *traceRowIndex
 }
 
-// Only point reads build this index. Each row adds one link, even when
+// Point reads build this index. Each row adds one link, even when
 // every span has a different trace ID. Zero terminates a bucket chain.
-type memTraceIndex struct {
+type traceRowIndex struct {
 	seed maphash.Seed
 	head [4096]int
 	prev []int
 }
 
-func (idx *memTraceIndex) bucket(id model.TraceID) int {
+func (idx *traceRowIndex) bucket(id model.TraceID) int {
 	return int(maphash.Bytes(idx.seed, id[:]) % uint64(len(idx.head)))
+}
+
+func (idx *traceRowIndex) extend(spans []model.Span) {
+	idx.prev = slices.Grow(idx.prev, len(spans)-len(idx.prev))
+	for i := len(idx.prev); i < len(spans); i++ {
+		b := idx.bucket(spans[i].TraceID)
+		idx.prev = append(idx.prev, idx.head[b])
+		idx.head[b] = i + 1
+	}
 }
 
 // Rows and links are append-only. Capture both slices at the same length so
@@ -51,15 +60,10 @@ func (m *Memtable) traceSnapshot(id model.TraceID) ([]model.Span, []int, int) {
 		return spans, nil, len(spans)
 	}
 	if m.traces == nil {
-		m.traces = &memTraceIndex{seed: maphash.MakeSeed()}
+		m.traces = &traceRowIndex{seed: maphash.MakeSeed()}
 	}
 	idx := m.traces
-	idx.prev = slices.Grow(idx.prev, len(spans)-len(idx.prev))
-	for i := len(idx.prev); i < len(spans); i++ {
-		b := idx.bucket(spans[i].TraceID)
-		idx.prev = append(idx.prev, idx.head[b])
-		idx.head[b] = i + 1
-	}
+	idx.extend(spans)
 	return spans, idx.prev, idx.head[idx.bucket(id)]
 }
 

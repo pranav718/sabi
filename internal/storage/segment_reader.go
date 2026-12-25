@@ -31,6 +31,7 @@ type SegmentReader struct {
 	closed            atomic.Bool
 	deleteOnRelease   atomic.Bool
 	compactionLimited bool // protected by Engine.mu
+	traceCache        *traceGranuleCache
 
 	mu       sync.Mutex
 	unmapped bool
@@ -210,6 +211,9 @@ func (sr *SegmentReader) DecRef() error {
 	data := sr.data
 	sr.data = nil
 	sr.mu.Unlock()
+	if sr.traceCache != nil {
+		sr.traceCache.remove(sr)
+	}
 
 	var unmapErr error
 	if data != nil {
@@ -232,47 +236,48 @@ func (sr *SegmentReader) readBlock(name string) ([]byte, error) {
 	return sr.readBlockInto(name, nil)
 }
 
-func (sr *SegmentReader) readBlockInto(name string, dst []byte) ([]byte, error) {
+func (sr *SegmentReader) checkedBlock(name string) ([]byte, int, error) {
 	br, ok := sr.meta.Blocks[name]
 	if !ok {
-		return nil, fmt.Errorf("%w: missing block %s", ErrCorruptSegment, name)
+		return nil, 0, fmt.Errorf("%w: missing block %s", ErrCorruptSegment, name)
 	}
 	if br.UncompressedLen > uint64(encoding.DefaultMaxDecompressSize) {
-		return nil, fmt.Errorf("%w: block %s uncompressed size exceeds limit", ErrCorruptSegment, name)
+		return nil, 0, fmt.Errorf("%w: block %s uncompressed size exceeds limit", ErrCorruptSegment, name)
 	}
 	comp := sr.data[br.Offset : br.Offset+br.Length]
 	if crc32.Checksum(comp, segCastagnoli) != br.CRC32 {
-		return nil, fmt.Errorf("%w: checksum mismatch in block %s", ErrCorruptSegment, name)
+		return nil, 0, fmt.Errorf("%w: checksum mismatch in block %s", ErrCorruptSegment, name)
 	}
-	raw, err := encoding.DecompressBlock(dst[:0], comp, int(br.UncompressedLen))
+	return comp, int(br.UncompressedLen), nil
+}
+
+func (sr *SegmentReader) readBlockInto(name string, dst []byte) ([]byte, error) {
+	comp, size, err := sr.checkedBlock(name)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := encoding.DecompressBlock(dst[:0], comp, size)
 	if err != nil {
 		return nil, fmt.Errorf("%w: decompress %s: %v", ErrCorruptSegment, name, err)
 	}
-	if uint64(len(raw)) != br.UncompressedLen {
+	if len(raw) != size {
 		return nil, fmt.Errorf("%w: length mismatch in block %s", ErrCorruptSegment, name)
 	}
 	return raw, nil
 }
 
 func (sr *SegmentReader) readBlockPooled(name string) ([]byte, func(), error) {
-	br, ok := sr.meta.Blocks[name]
-	if !ok {
-		return nil, nil, fmt.Errorf("%w: missing block %s", ErrCorruptSegment, name)
+	comp, size, err := sr.checkedBlock(name)
+	if err != nil {
+		return nil, nil, err
 	}
-	if br.UncompressedLen > uint64(encoding.DefaultMaxDecompressSize) {
-		return nil, nil, fmt.Errorf("%w: block %s uncompressed size exceeds limit", ErrCorruptSegment, name)
-	}
-	comp := sr.data[br.Offset : br.Offset+br.Length]
-	if crc32.Checksum(comp, segCastagnoli) != br.CRC32 {
-		return nil, nil, fmt.Errorf("%w: checksum mismatch in block %s", ErrCorruptSegment, name)
-	}
-	p := encoding.GetScratchBuf(int(br.UncompressedLen))
-	raw, err := encoding.DecompressBlock(*p, comp, int(br.UncompressedLen))
+	p := encoding.GetScratchBuf(size)
+	raw, err := encoding.DecompressBlock(*p, comp, size)
 	if err != nil {
 		encoding.PutScratchBuf(p)
 		return nil, nil, fmt.Errorf("%w: decompress %s: %v", ErrCorruptSegment, name, err)
 	}
-	if uint64(len(raw)) != br.UncompressedLen {
+	if len(raw) != size {
 		*p = raw
 		encoding.PutScratchBuf(p)
 		return nil, nil, fmt.Errorf("%w: length mismatch in block %s", ErrCorruptSegment, name)
@@ -400,36 +405,60 @@ func (sr *SegmentReader) findSpansByTraceID(ctx context.Context, traceID model.T
 		if idx != nil && !traceID.IsZero() && !idx.MayContainTraceIDInGranule(g, traceID) {
 			continue
 		}
-		gRows := sr.spanGranuleRowCount(g)
-		traceIDs, rel, err := sr.readBlockPooled(sr.spanColBlockName(colSpanTraceID, g))
+		var cached *tracePageData
+		if sr.traceCache != nil {
+			cached = sr.traceCache.lookup(sr, g)
+		}
+		localRows, err = sr.traceRows(g, traceID, cached, localRows[:0])
 		if err != nil {
 			return nil, err
 		}
-		if len(traceIDs) != gRows*16 {
-			rel()
-			return nil, fmt.Errorf("%w: bad span trace ids", ErrCorruptSegment)
-		}
-		localRows = localRows[:0]
-		for i := 0; i < gRows; i++ {
-			off := i * 16
-			if *(*[16]byte)(traceIDs[off : off+16]) == traceID {
-				localRows = append(localRows, uint32(i))
-			}
-		}
-		rel()
 		if len(localRows) == 0 {
 			continue
 		}
 		if remaining != nil && remaining.Add(-int64(len(localRows))) < 0 {
 			return nil, ErrTraceLimit
 		}
-		matched, err := sr.readSpanGranuleRows(g, localRows, &traceID)
+		matched, err := sr.readSpanGranuleRows(g, localRows, &traceID, cached)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, matched...)
 	}
 	return out, nil
+}
+
+func (sr *SegmentReader) traceRows(g int, id model.TraceID, cached *tracePageData, rows []uint32) ([]uint32, error) {
+	name := sr.spanColBlockName(colSpanTraceID, g)
+	if cached != nil {
+		if _, _, err := sr.checkedBlock(name); err != nil {
+			return nil, err
+		}
+		idx := &cached.index
+		for pos := idx.head[idx.bucket(id)]; pos != 0; pos = idx.prev[pos-1] {
+			if cached.spans[pos-1].TraceID == id {
+				rows = append(rows, uint32(pos-1))
+			}
+		}
+		slices.Reverse(rows)
+		return rows, nil
+	}
+
+	traceIDs, release, err := sr.readBlockPooled(name)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	n := sr.spanGranuleRowCount(g)
+	if len(traceIDs) != n*16 {
+		return nil, fmt.Errorf("%w: bad span trace ids", ErrCorruptSegment)
+	}
+	for i := range n {
+		if model.TraceID(traceIDs[i*16:]) == id {
+			rows = append(rows, uint32(i))
+		}
+	}
+	return rows, nil
 }
 
 func normalizeRowLookup(rows []uint32) ([]uint32, []int) {
@@ -517,7 +546,7 @@ func (sr *SegmentReader) ReadSpansByRows(rows []uint32) ([]model.Span, error) {
 			localRows = append(localRows, sortedRows[i]-base)
 			i++
 		}
-		matched, err := sr.readSpanGranuleRows(g, localRows, nil)
+		matched, err := sr.readSpanGranuleRows(g, localRows, nil, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -536,7 +565,7 @@ func (sr *SegmentReader) localColumnReader(scratch *[]byte, suffix string) func(
 	}
 }
 
-func (sr *SegmentReader) readSpanGranuleRows(g int, rows []uint32, knownTraceID *model.TraceID) ([]model.Span, error) {
+func (sr *SegmentReader) readSpanGranuleRows(g int, rows []uint32, knownTraceID *model.TraceID, cached *tracePageData) ([]model.Span, error) {
 	n := sr.spanGranuleRowCount(g)
 	if n == 0 || len(rows) == 0 {
 		return nil, nil
@@ -544,7 +573,14 @@ func (sr *SegmentReader) readSpanGranuleRows(g int, rows []uint32, knownTraceID 
 	scratch := encoding.GetScratchBuf(4096)
 	defer encoding.PutScratchBuf(scratch)
 	suffix := sr.spanColBlockName("", g)
-	return decodeSpanGranuleRows(sr.localColumnReader(scratch, suffix), &sr.meta, suffix, n, rows, knownTraceID)
+	read := sr.localColumnReader(scratch, suffix)
+	if cached == nil && knownTraceID != nil && sr.traceCache != nil {
+		cached = sr.traceCache.promote(sr, g, n, read)
+	}
+	if cached != nil {
+		return sr.selectCachedTraceRows(cached.spans, rows, suffix, read)
+	}
+	return decodeSpanGranuleRows(read, &sr.meta, suffix, n, rows, knownTraceID)
 }
 
 func (sr *SegmentReader) QuerySpans(minTime, maxTime int64, expr *index.Expr) ([]model.Span, error) {
@@ -882,6 +918,16 @@ func (sr *SegmentReader) ReadSpans() ([]model.Span, error) {
 	return out, nil
 }
 
+// Check encoded counts before decoders allocate arrays from nested headers.
+func columnFits(data []byte, limit int) bool {
+	return len(data) >= 4 && binary.LittleEndian.Uint32(data) <= uint32(limit)
+}
+
+func dictFits(data []byte, limit int) bool {
+	return len(data) >= 8 && columnFits(data, limit) &&
+		binary.LittleEndian.Uint32(data[4:]) <= binary.LittleEndian.Uint32(data)
+}
+
 func decodeAttrColumn(data []byte, expectedRows int) ([][]model.Attribute, error) {
 	pos := 0
 	readU32 := func() (uint32, error) {
@@ -976,6 +1022,11 @@ func decodeAttrColumn(data []byte, expectedRows int) ([][]model.Attribute, error
 			return nil, err
 		}
 
+		n := len(types)
+		if n > int(totalAttrs)-len(flat) || !dictFits(encKeys, n) || !dictFits(encStrs, n) ||
+			!columnFits(encInts, n) || !columnFits(encFlts, n) || boolCount > uint32(n) {
+			return nil, fmt.Errorf("%w: attr chunk count exceeds payload", ErrCorruptSegment)
+		}
 		keys, err := encoding.DecodeDict(encKeys)
 		if err != nil || len(keys) != len(types) {
 			return nil, fmt.Errorf("%w: bad attr keys", ErrCorruptSegment)

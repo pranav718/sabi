@@ -441,6 +441,7 @@ func (e *Engine) CompactOnce() (bool, error) {
 			nextSegs = append(nextSegs, sr)
 		}
 	}
+	newSR.traceCache = &e.traceCache
 	nextSegs = append(nextSegs, newSR)
 	sort.Slice(nextSegs, func(i, j int) bool {
 		return nextSegs[i].Meta().ID < nextSegs[j].Meta().ID
