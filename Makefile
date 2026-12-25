@@ -1,13 +1,19 @@
-BINARY  := sabi
-VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
-COMMIT  := $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
-DATE    := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
-LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.date=$(DATE)
+BINARY        := sabi
+BUILD_VERSION  = $(if $(VERSION),$(VERSION),$(shell git describe --tags --always --dirty 2>/dev/null || echo dev))
+BUILD_COMMIT   = $(if $(COMMIT),$(COMMIT),$(shell git rev-parse --short HEAD 2>/dev/null || echo none))
+BUILD_DATE     = $(if $(DATE),$(DATE),$(shell date -u +%Y-%m-%dT%H:%M:%SZ))
+LDFLAGS        = -s -w -X main.version=$(BUILD_VERSION) -X main.commit=$(BUILD_COMMIT) -X main.date=$(BUILD_DATE)
 
-.PHONY: build test test-short test-recovery-full test-soak-1h bench bench-cold bench-replay bench-compare vet clean
+.PHONY: build release test test-short test-recovery-full test-soak-1h bench bench-cold bench-replay bench-compare vet clean
 
 build:
 	CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o bin/$(BINARY) ./cmd/sabi
+
+OUT_DIR ?= dist
+TARGETS ?= linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
+
+release:
+	$(if $(VERSION),VERSION="$(VERSION)") $(if $(COMMIT),COMMIT="$(COMMIT)") $(if $(DATE),DATE="$(DATE)") OUT_DIR="$(OUT_DIR)" TARGETS="$(TARGETS)" sh scripts/release.sh
 
 test:
 	go test -race -count=1 ./...
