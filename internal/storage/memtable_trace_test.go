@@ -51,6 +51,54 @@ func TestMemtableTraceLookup(t *testing.T) {
 	}
 }
 
+// Cancel on the first check after indexing begins, without a timing race.
+type cancelDuringIndex struct {
+	context.Context
+	cancel context.CancelFunc
+	mem    *Memtable
+}
+
+func (ctx cancelDuringIndex) Err() error {
+	if idx := ctx.mem.traces; idx != nil && len(idx.prev) > 0 {
+		ctx.cancel()
+	}
+	return ctx.Context.Err()
+}
+
+func TestMemtableTraceIndexResumesAfterCancellation(t *testing.T) {
+	mem := NewMemtable()
+	id := model.TraceID{5}
+	spans := make([]model.Span, 8192)
+	var want []model.Span
+	for i := 0; i < len(spans); i += 53 {
+		spans[i] = model.Span{TraceID: id, StartTime: int64(i)}
+		want = append(want, spans[i])
+	}
+	mem.InsertSpans(1, spans)
+	canceled, stop := context.WithCancel(t.Context())
+	stop()
+	if got, err := mem.appendTrace(canceled, nil, id, 0); got != nil || !errors.Is(err, context.Canceled) || mem.traces != nil {
+		t.Fatalf("canceled before lookup: got %d spans, allocated index=%v, err=%v", len(got), mem.traces != nil, err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	got, err := mem.appendTrace(cancelDuringIndex{ctx, cancel, mem}, nil, id, 0)
+	if got != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled during lookup: got %d spans, err=%v", len(got), err)
+	}
+	if n := len(mem.traces.prev); n == 0 || n == len(spans) {
+		t.Fatalf("expected a partially built index, got %d links", n)
+	}
+	last := model.Span{TraceID: id, StartTime: int64(len(spans))}
+	mem.InsertSpans(2, []model.Span{last})
+	want = append(want, last)
+	got, err = mem.appendTrace(t.Context(), nil, id, len(want))
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("resumed lookup: got %d spans, want %d in insertion order, err=%v", len(got), len(want), err)
+	}
+}
+
 func TestMemtableConcurrentTraceSnapshots(t *testing.T) {
 	e := &Engine{active: NewMemtable()}
 	e.active.InsertSpans(1, make([]model.Span, 2048))

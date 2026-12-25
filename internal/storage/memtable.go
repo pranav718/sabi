@@ -52,23 +52,36 @@ func (idx *traceRowIndex) extend(spans []model.Span) {
 
 // Rows and links are append-only. Capture both slices at the same length so
 // walking a chain doesn't hold up the writer or include a later append.
-func (m *Memtable) traceSnapshot(id model.TraceID) ([]model.Span, []int, int) {
+func (m *Memtable) traceSnapshot(ctx context.Context, id model.TraceID) ([]model.Span, []int, int, error) {
 	m.traceMu.Lock()
 	defer m.traceMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, nil, 0, err
+	}
 	spans := m.snapshot().spans
 	if len(spans) < 1024 {
-		return spans, nil, len(spans)
+		return spans, nil, len(spans), nil
 	}
 	if m.traces == nil {
 		m.traces = &traceRowIndex{seed: maphash.MakeSeed()}
 	}
 	idx := m.traces
-	idx.extend(spans)
-	return spans, idx.prev, idx.head[idx.bucket(id)]
+	// A first read after replay can cover the entire table. Each completed
+	// prefix remains valid if the request is canceled during the build.
+	for len(idx.prev) < len(spans) {
+		idx.extend(spans[:min(len(idx.prev)+1024, len(spans))])
+		if err := ctx.Err(); err != nil {
+			return nil, nil, 0, err
+		}
+	}
+	return spans, idx.prev, idx.head[idx.bucket(id)], nil
 }
 
 func (m *Memtable) appendTrace(ctx context.Context, dst []model.Span, id model.TraceID, limit int) ([]model.Span, error) {
-	spans, prev, pos := m.traceSnapshot(id)
+	spans, prev, pos, err := m.traceSnapshot(ctx, id)
+	if err != nil {
+		return nil, err
+	}
 	start := len(dst)
 	for pos > 0 {
 		if err := ctx.Err(); err != nil {
