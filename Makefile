@@ -4,13 +4,26 @@ COMMIT  := $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
 DATE    := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.date=$(DATE)
 
-.PHONY: build test bench bench-cold bench-replay bench-compare vet clean
+.PHONY: build test test-short test-recovery-full test-soak-1h bench bench-cold bench-replay bench-compare vet clean
 
 build:
 	CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o bin/$(BINARY) ./cmd/sabi
 
 test:
 	go test -race -count=1 ./...
+
+test-short:
+	go test -race -short -count=1 ./...
+
+RECOVERY_REPORT ?= /tmp/sabi-recovery-200.json
+SOAK_DURATION ?= 1h
+SOAK_REPORT ?= /tmp/sabi-soak-1h.json
+
+test-recovery-full:
+	SABI_RECOVERY_PROFILE=full SABI_RECOVERY_REPORT="$(RECOVERY_REPORT)" go test -v -count=1 -timeout 40m ./internal/storage -run '^TestRecoveryProfile$$'
+
+test-soak-1h:
+	SABI_SOAK_DURATION="$(SOAK_DURATION)" SABI_SOAK_REPORT="$(SOAK_REPORT)" go test -v -race -count=1 -timeout 85m ./internal/storage -run '^TestMixedLoadSoakProfile$$'
 
 bench:
 	go test -run '^$$' -bench . -benchmem ./internal/encoding ./internal/index ./internal/model ./internal/query ./internal/trace ./cmd/sabi

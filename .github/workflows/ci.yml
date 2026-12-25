@@ -21,8 +21,14 @@ jobs:
       - name: Vet
         run: go vet ./...
 
-      - name: Test with race detector
-        run: go test -race -count=1 ./...
+      - name: Short PR test suite with race detector
+        run: go test -race -short -count=1 ./...
 
-      - name: Build static binary
-        run: CGO_ENABLED=0 go build -o /dev/null ./cmd/sabi
+      - name: Oversized metric attribute compaction regression
+        run: go test -race -count=1 ./internal/storage -run '^TestCompactionSplitsOversizedMetricAttributes$'
+
+      - name: Build static binaries
+        run: |
+          CGO_ENABLED=0 go build -o /dev/null ./cmd/sabi
+          CGO_ENABLED=0 go build -o /dev/null ./cmd/bench-replay
+          CGO_ENABLED=0 go build -o /dev/null ./cmd/bench-compare

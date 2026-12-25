@@ -89,10 +89,20 @@ func (e *Engine) TierColdSegments(ctx context.Context, now time.Time) (int, erro
 			}
 			continue
 		}
-		putErr := e.opts.ObjStore.Put(ctx, objKey, f, sr.SizeBytes())
+		putCtx, cancelPut := context.WithCancel(ctx)
+		stopCancel := context.AfterFunc(e.stopCtx, cancelPut)
+		putErr := e.opts.ObjStore.Put(putCtx, objKey, f, sr.SizeBytes())
+		stopCancel()
+		cancelPut()
 		_ = f.Close()
 		if putErr != nil {
 			e.releaseCompactingRef(sr)
+			if e.stopCtx.Err() != nil {
+				for _, rem := range cands[i+1:] {
+					e.releaseCompactingRef(rem)
+				}
+				return tiered, ErrEngineClosed
+			}
 			if firstErr == nil {
 				firstErr = putErr
 			}
