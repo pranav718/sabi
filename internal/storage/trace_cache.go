@@ -12,9 +12,10 @@ import (
 )
 
 const (
-	traceCacheBytes = 32 << 20
-	tracePageBytes  = traceCacheBytes / 4
-	tracePageHits   = 4
+	traceCacheBytes      = 32 << 20
+	tracePageBytes       = traceCacheBytes / 4
+	tracePageHits        = 4
+	traceReplacementHits = 64
 )
 
 // Trace lookups for different IDs often decode the same time-sorted granule.
@@ -110,13 +111,19 @@ func (c *traceGranuleCache) promote(sr *SegmentReader, g, n int, read func(strin
 		return data
 	}
 	candidate := c.candidateLocked(key)
-	if candidate.hits == tracePageHits {
+	if candidate.hits < 0 {
 		// A previous attempt exceeded the size bound or failed to decode.
 		c.mu.Unlock()
 		return nil
 	}
+	// A full decode can allocate megabytes. When the largest allowed page
+	// could displace a resident, require sustained reuse before doing it.
+	need := tracePageHits
+	if len(c.pages) == len(c.candidates) || c.bytes+tracePageBytes > traceCacheBytes {
+		need = traceReplacementHits
+	}
 	candidate.hits++
-	if candidate.hits < tracePageHits {
+	if candidate.hits < need {
 		c.mu.Unlock()
 		return nil
 	}
@@ -129,6 +136,7 @@ func (c *traceGranuleCache) promote(sr *SegmentReader, g, n int, read func(strin
 	defer c.mu.Unlock()
 	c.filling = false
 	if data == nil {
+		candidate.hits = -1
 		return nil
 	}
 	*candidate = traceCandidate{}

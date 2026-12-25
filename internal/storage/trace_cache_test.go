@@ -211,13 +211,13 @@ func TestTraceCacheEvictsLeastRecentPage(t *testing.T) {
 	defer sr.Close()
 	old.meta.ID = sr.meta.ID
 	sr.traceCache = c
-	for i := range tracePageHits {
+	for i := range traceReplacementHits {
 		got, err := sr.FindSpansByTraceID(id)
 		if err != nil || !reflect.DeepEqual(got, spans) {
 			t.Fatalf("lookup %d: got %v, err=%v", i, got, err)
 		}
-		if i < tracePageHits-1 && c.lookup(sr, 0) != nil {
-			t.Fatal("promoted a one-off read too early")
+		if i < traceReplacementHits-1 && c.lookup(sr, 0) != nil {
+			t.Fatal("replaced a resident page too early")
 		}
 	}
 	if c.lookup(old, 0) == nil || c.lookup(old, 1) != nil || c.lookup(sr, 0) == nil {
@@ -229,6 +229,46 @@ func TestTraceCacheEvictsLeastRecentPage(t *testing.T) {
 	c.remove(old)
 	if err := sr.Close(); err != nil || c.bytes != 0 {
 		t.Fatalf("close: %v, cache charge = %d", err, c.bytes)
+	}
+}
+
+func TestTraceCachePressureClearsWhenReaderRetires(t *testing.T) {
+	c := &traceGranuleCache{}
+	old := &SegmentReader{}
+	for i := range len(c.candidates) {
+		c.pages = append(c.pages, tracePage{
+			tracePageKey: tracePageKey{old, i}, bytes: 1, data: &tracePageData{},
+		})
+		c.bytes++
+	}
+	id := model.TraceID{6}
+	want := []model.Span{spanWithExtras(1, id, false, true)}
+	dir, _, err := WriteSegmentData(t.TempDir(), 2, want, nil, nil, 2, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sr, err := OpenSegment(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sr.Close()
+	sr.traceCache = c
+	read := func() {
+		t.Helper()
+		if got, err := sr.FindSpansByTraceID(id); err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("lookup under pressure: got %d spans, err=%v", len(got), err)
+		}
+	}
+	for range tracePageHits + 1 {
+		read()
+	}
+	if c.lookup(sr, 0) != nil {
+		t.Fatal("an incoming page displaced a resident on a short burst")
+	}
+	c.remove(old)
+	read()
+	if c.lookup(sr, 0) == nil {
+		t.Fatal("candidate did not enter cache when the old reader retired")
 	}
 }
 
