@@ -142,7 +142,7 @@ func TestAttributeOrder(t *testing.T) {
 	if got, ok := spanStringField(&s, "attr.route"); !ok || got != "first" {
 		t.Fatal(got)
 	}
-	if got, ok := spanNumericField(&s, "size"); !ok || got != 4 {
+	if got, ok := spanNumericField(&s, "size"); !ok || got.value != 4 {
 		t.Fatal(got)
 	}
 	if !spanStringEquals(&s, "route", "second") {
@@ -408,6 +408,27 @@ func TestQueryAuditRegressions(t *testing.T) {
 	} {
 		if _, err := Parse(bad); err == nil {
 			t.Fatalf("expected syntax error for %q", bad[:min(len(bad), 40)])
+		}
+	}
+}
+
+func TestExactIntegerFilters(t *testing.T) {
+	const n = 1<<53 + 1
+	s := model.Span{EndTime: n, Attributes: []model.Attribute{
+		model.IntAttr("size", n), model.IntAttr("low", math.MinInt64), model.StringAttr("str", "9007199254740993"),
+	}}
+	for raw, want := range map[string]bool{
+		"duration>9007199254740992ns": true, "duration=9007199254740992": false,
+		"size=9007199254740992": false, "size!=9007199254740992": true, "size=9007199254740993.0": true,
+		"size>9007199254740992.5": true, "str>9007199254740992": true,
+		"low=-9223372036854775807": false, "low>-9223372036854775809": true,
+	} {
+		q, err := Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if MatchSpan(&s, q.Filter) != want || PrepareFilter(q.Filter)(&s) != want {
+			t.Errorf("%s: want %v", raw, want)
 		}
 	}
 }
