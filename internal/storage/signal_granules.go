@@ -82,11 +82,11 @@ func metricDecoder(name string) granuleDecoder[model.MetricPoint] {
 		if err != nil {
 			return nil, err
 		}
-		names, err := encoding.DecodeDict(raw)
-		if err != nil || len(names) != n {
+		names, err := encoding.DecodeDictIfPresent(raw, n, name)
+		if err != nil {
 			return nil, fmt.Errorf("%w: bad metric names", ErrCorruptSegment)
 		}
-		if name != "" && !slices.Contains(names, name) {
+		if names == nil {
 			return nil, nil
 		}
 		dst = granuleBuffer(dst, n)

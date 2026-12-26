@@ -124,3 +124,31 @@ func TestDecodeAtRejectsUnsortedRows(t *testing.T) {
 		t.Fatalf("DecodeFloatsAt out-of-range+unsorted err = %v, want ErrCorrupt", err)
 	}
 }
+
+func TestDictFilterValidation(t *testing.T) {
+	for _, values := range [][]string{{"a", "a"}, {"a", "b"}, {"a", "b", "c"}} {
+		data, err := EncodeDict(nil, values)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := len(values)
+		if got, err := DecodeDictIfPresent(data, n, "a"); err != nil || !slices.Equal(got, values) {
+			t.Fatalf("hit: %v, %v", got, err)
+		}
+		if got, err := DecodeDictIfPresent(data, n, "missing"); err != nil || got != nil {
+			t.Fatalf("miss: %v, %v", got, err)
+		}
+		if _, err := DecodeDictIfPresent(data, n+1, "missing"); err != ErrCorrupt {
+			t.Fatalf("wrong length: %v", err)
+		}
+		if _, err := DecodeDictIfPresent(data[:len(data)-1], n, "missing"); err != ErrTruncated {
+			t.Fatalf("short column: %v", err)
+		}
+		if n == 3 {
+			data[len(data)-1] |= 0xc0
+			if _, err := DecodeDictIfPresent(data, n, "missing"); err != ErrCorrupt {
+				t.Fatalf("invalid ID on miss: %v", err)
+			}
+		}
+	}
+}
