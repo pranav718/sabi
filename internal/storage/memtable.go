@@ -25,8 +25,9 @@ type Memtable struct {
 	maxLSN      uint64
 	approxBytes int64
 
-	traceMu sync.Mutex
-	traces  *traceRowIndex
+	traceMu    sync.Mutex
+	traceReady chan struct{}
+	traces     *traceRowIndex
 }
 
 // Point reads build this index. Each row adds one link, even when
@@ -54,11 +55,23 @@ func (idx *traceRowIndex) extend(spans []model.Span) {
 // walking a chain doesn't hold up the writer or include a later append.
 func (m *Memtable) traceSnapshot(ctx context.Context, id model.TraceID) ([]model.Span, []int, int, error) {
 	m.traceMu.Lock()
+	for m.traceReady != nil {
+		ready := m.traceReady
+		m.traceMu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, nil, 0, ctx.Err()
+		case <-ready:
+		}
+		m.traceMu.Lock()
+	}
 	defer m.traceMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, nil, 0, err
 	}
-	spans := m.snapshot().spans
+	m.mu.RLock()
+	spans := m.spans
+	m.mu.RUnlock()
 	if len(spans) < 1024 {
 		return spans, nil, len(spans), nil
 	}
@@ -66,15 +79,36 @@ func (m *Memtable) traceSnapshot(ctx context.Context, id model.TraceID) ([]model
 		m.traces = &traceRowIndex{seed: maphash.MakeSeed()}
 	}
 	idx := m.traces
-	// A first read after replay can cover the entire table. Each completed
-	// prefix remains valid if the request is canceled during the build.
-	for len(idx.prev) < len(spans) {
-		idx.extend(spans[:min(len(idx.prev)+1024, len(spans))])
-		if err := ctx.Err(); err != nil {
+	if len(idx.prev) < len(spans) {
+		if err := m.extendTraceIndexLocked(ctx, spans); err != nil {
 			return nil, nil, 0, err
 		}
 	}
 	return spans, idx.prev, idx.head[idx.bucket(id)], nil
+}
+
+func (m *Memtable) extendTraceIndexLocked(ctx context.Context, spans []model.Span) error {
+	idx := m.traces
+	// Only multi-chunk builds need a channel. While it is set, the builder
+	// owns the index and other readers can abandon their wait.
+	const chunk = 1024
+	if len(spans)-len(idx.prev) > chunk {
+		m.traceReady = make(chan struct{})
+		m.traceMu.Unlock()
+		defer func() {
+			m.traceMu.Lock()
+			close(m.traceReady)
+			m.traceReady = nil
+		}()
+	}
+	// Each completed prefix remains valid if the builder is canceled.
+	for len(idx.prev) < len(spans) {
+		idx.extend(spans[:min(len(idx.prev)+chunk, len(spans))])
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (m *Memtable) appendTrace(ctx context.Context, dst []model.Span, id model.TraceID, limit int) ([]model.Span, error) {
