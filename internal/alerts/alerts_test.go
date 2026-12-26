@@ -523,3 +523,22 @@ func TestChangeAlertWebhookLifecycle(t *testing.T) {
 		t.Fatal(events)
 	}
 }
+
+func TestWebhookDiagnosticsOmitSecrets(t *testing.T) {
+	const secret = "private-hook-key"
+	_, err := ParseConfig([]byte(`{"rules":[{"name":"r","condition":"gt","threshold":1,"query":"| count()","webhook_url":"ftp://host/private-hook-key"}]}`))
+	if err == nil || strings.Contains(err.Error(), secret) {
+		t.Errorf("config error = %v", err)
+	}
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", r.URL.Path+"%ZZ")
+		w.WriteHeader(302)
+	}))
+	defer hook.Close()
+	m := NewManager(nil, nil)
+	defer m.client.CloseIdleConnections()
+	err = m.sendWebhook(t.Context(), hook.URL+"/"+secret, &WebhookPayload{})
+	if err == nil || strings.Contains(err.Error(), secret) {
+		t.Errorf("delivery error = %v", err)
+	}
+}

@@ -28,3 +28,16 @@ func TestErrorPattern(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestErrorPatternRedactsCredentials(t *testing.T) {
+	for _, msg := range []string{
+		"login failed password: sensitive", "failed with passwd=sensitive", "X-API-Key: sensitive",
+		"access_token = sensitive", "Authorization: Bearer sensitive", "client_secret=sensitive",
+		"failed password sensitive",
+	} {
+		got := errorPattern(&model.Span{Status: model.StatusError, StatusMsg: msg})
+		if strings.Contains(got, "sensitive") {
+			t.Errorf("unredacted pattern %q", got)
+		}
+	}
+}

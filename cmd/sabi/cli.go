@@ -20,7 +20,6 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/pranav718/sabi/internal/alerts"
-	"github.com/pranav718/sabi/internal/model"
 	"github.com/pranav718/sabi/internal/topology"
 	"github.com/pranav718/sabi/internal/wire"
 	"github.com/spf13/cobra"
@@ -32,14 +31,15 @@ const (
 )
 
 func normalizeBaseURL(addr string) string {
-	addr = strings.TrimRight(strings.TrimSpace(addr), "/")
+	addr = strings.TrimSpace(addr)
 	if addr == "" {
 		return defaultCLIAddr
 	}
-	if !strings.Contains(addr, "://") {
-		return "http://" + addr
+	scheme, rest, found := strings.Cut(addr, "://")
+	if !found {
+		scheme, rest = "http", addr
 	}
-	return addr
+	return scheme + "://" + strings.TrimRight(rest, "/")
 }
 
 func wsEndpoint(baseURL, pathAndQuery string) string {
@@ -106,6 +106,13 @@ func (c apiClient) redact(msg string) string {
 	return strings.ReplaceAll(msg, c.token, "[redacted]")
 }
 
+func (c apiClient) transportError(err error) error {
+	if c.token != "" && strings.Contains(err.Error(), c.token) {
+		return errors.New(c.redact(err.Error()))
+	}
+	return err
+}
+
 func (c apiClient) fetchAllowStatus(ctx context.Context, pathAndQuery string) (int, []byte, error) {
 	if c.handler != nil {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://archive.local"+pathAndQuery, nil)
@@ -125,8 +132,8 @@ func (c apiClient) fetchAllowStatus(ctx context.Context, pathAndQuery string) (i
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, normalizeBaseURL(c.addr)+pathAndQuery, nil)
-	if err != nil {
-		return 0, nil, err
+	if err != nil || req.URL.Hostname() == "" {
+		return 0, nil, errors.New("invalid --addr: expected an HTTP or HTTPS base URL with a host")
 	}
 	req.Header = c.headers()
 	client := c.httpClient()
@@ -135,13 +142,13 @@ func (c apiClient) fetchAllowStatus(ctx context.Context, pathAndQuery string) (i
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, c.transportError(err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes+1))
 	if err != nil {
-		return resp.StatusCode, nil, err
+		return resp.StatusCode, nil, c.transportError(err)
 	}
 	if len(body) > maxAPIResponseBytes {
 		return resp.StatusCode, nil, fmt.Errorf("response exceeds %d MiB limit", maxAPIResponseBytes>>20)
@@ -159,10 +166,10 @@ func (c apiClient) fetch(ctx context.Context, pathAndQuery string) ([]byte, erro
 			Error string `json:"error"`
 		}
 		if json.Unmarshal(body, &apiErr) == nil && apiErr.Error != "" {
-			return nil, fmt.Errorf("HTTP %d: %s", status, c.redact(apiErr.Error))
+			return nil, fmt.Errorf("HTTP %d: %s", status, terminalText(c.redact(apiErr.Error)))
 		}
 		if msg := strings.TrimSpace(string(body)); msg != "" {
-			return nil, fmt.Errorf("HTTP %d: %s", status, c.redact(msg))
+			return nil, fmt.Errorf("HTTP %d: %s", status, terminalText(c.redact(msg)))
 		}
 		return nil, fmt.Errorf("HTTP %d", status)
 	}
@@ -242,7 +249,7 @@ func runTail(ctx context.Context, out io.Writer, client apiClient, queryStr stri
 			extra = fmt.Sprintf(" [%d events]", len(s.Events))
 		}
 		_, err := fmt.Fprintf(out, "%-5s  %-16s  %-28s  %9s  %s%s\n",
-			s.Status, s.Service, s.Name, formatDurationNS(s.Duration), s.TraceID, extra)
+			terminalText(s.Status), terminalText(s.Service), terminalText(s.Name), formatDurationNS(s.Duration), terminalText(s.TraceID), extra)
 		return err
 	})
 }
@@ -262,13 +269,13 @@ func streamTail(ctx context.Context, client apiClient, queryStr string, maxSpans
 		if resp != nil && resp.Body != nil {
 			defer resp.Body.Close()
 			if msg, readErr := io.ReadAll(io.LimitReader(resp.Body, 4096)); readErr == nil && len(bytes.TrimSpace(msg)) > 0 {
-				return fmt.Errorf("connect %s (HTTP %d): %s", path, resp.StatusCode, client.redact(strings.TrimSpace(string(msg))))
+				return fmt.Errorf("connect /ws/tail (HTTP %d): %s", resp.StatusCode, terminalText(client.redact(strings.TrimSpace(string(msg)))))
 			}
 		}
 		if ctx.Err() != nil {
 			return nil
 		}
-		return err
+		return client.transportError(err)
 	}
 	defer conn.CloseNow()
 	conn.SetReadLimit(maxAPIResponseBytes)
@@ -284,7 +291,7 @@ func streamTail(ctx context.Context, client apiClient, queryStr string, maxSpans
 			if status == websocket.StatusNormalClosure || status == websocket.StatusGoingAway {
 				return nil
 			}
-			return err
+			return client.transportError(err)
 		}
 		if err := emit(data); err != nil {
 			return err
@@ -295,6 +302,11 @@ func streamTail(ctx context.Context, client apiClient, queryStr string, maxSpans
 			return nil
 		}
 	}
+}
+
+// Bound padded columns so one oversized value cannot expand every row.
+func tableField(s string) string {
+	return terminalText(clipUTF8(s, 256))
 }
 
 func newQueryCmd() *cobra.Command {
@@ -417,14 +429,14 @@ func runQuery(ctx context.Context, out io.Writer, client apiClient, q, metric st
 			fmt.Fprintln(tw, "GROUP\tCOUNT\tVALUE")
 		}
 		for _, g := range resp.Groups {
-			name := g.Group
+			name := tableField(g.Group)
 			if name == "" {
 				name = "*"
 			}
 			if hasBounds {
-				fmt.Fprintf(tw, "%s\t%d\t%v\t%v\t%v\t%g\n", name, g.Count, g.Value, g.Low, g.High, g.MaxRelError)
+				fmt.Fprintf(tw, "%s\t%d\t%v\t%v\t%v\t%g\n", name, g.Count, tableField(fmt.Sprint(g.Value)), tableField(fmt.Sprint(g.Low)), tableField(fmt.Sprint(g.High)), g.MaxRelError)
 			} else {
-				fmt.Fprintf(tw, "%s\t%d\t%v\n", name, g.Count, g.Value)
+				fmt.Fprintf(tw, "%s\t%d\t%v\n", name, g.Count, terminalText(fmt.Sprint(g.Value)))
 			}
 		}
 		return tw.Flush()
@@ -439,7 +451,7 @@ func runQuery(ctx context.Context, out io.Writer, client apiClient, q, metric st
 	}
 	fmt.Fprintln(tw, "TRACE_ID\tSERVICE\tNAME\tSTATUS\tDURATION")
 	for _, s := range resp.Spans {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", s.TraceID, s.Service, s.Name, s.Status, formatDurationNS(s.Duration))
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", tableField(s.TraceID), tableField(s.Service), tableField(s.Name), tableField(s.Status), formatDurationNS(s.Duration))
 	}
 	return tw.Flush()
 }
@@ -486,15 +498,11 @@ func newTraceCmd() *cobra.Command {
 }
 
 func runTrace(ctx context.Context, out io.Writer, client apiClient, traceID string, includeLogs, jsonOut bool) error {
-	trimmedID := strings.TrimSpace(traceID)
-	if trimmedID == "" {
-		return errors.New("trace ID is required")
-	}
-	tid, err := model.ParseTraceID(trimmedID)
+	tid, err := parseNonzeroTraceID(traceID, "trace ID")
 	if err != nil {
-		return fmt.Errorf("invalid trace ID %q: %w", trimmedID, err)
+		return err
 	}
-	path := "/api/traces/" + url.PathEscape(tid.String())
+	path := "/api/traces/" + tid.String()
 	if includeLogs {
 		path += "?logs=1"
 	}
@@ -585,7 +593,7 @@ func runTrace(ctx context.Context, out io.Writer, client apiClient, traceID stri
 				if sev == "" {
 					sev = l.Severity
 				}
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", terminalText(clipUTF8(sev, 32)), terminalText(clipUTF8(l.Service, 256)), terminalText(clipUTF8(l.SpanID, 64)), terminalText(l.Body))
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", terminalText(clipUTF8(sev, 32)), tableField(l.Service), terminalText(clipUTF8(l.SpanID, 64)), terminalText(l.Body))
 			}
 			return tw.Flush()
 		}
@@ -635,11 +643,13 @@ func runStatus(ctx context.Context, out io.Writer, client apiClient, jsonOut boo
 	if jsonOut {
 		healthVal := healthRaw
 		if !json.Valid(healthVal) {
-			quoted, err := json.Marshal(strings.TrimSpace(string(healthRaw)))
+			quoted, err := json.Marshal(client.redact(strings.TrimSpace(string(healthRaw))))
 			if err != nil {
 				return err
 			}
 			healthVal = quoted
+		} else if healthCode >= 400 && client.token != "" && bytes.Contains(healthRaw, []byte(client.token)) {
+			healthVal = []byte(`{"error":"[redacted]"}`)
 		}
 		combined := struct {
 			HealthCode int             `json:"health_http_status"`
@@ -681,12 +691,12 @@ func runStatus(ctx context.Context, out io.Writer, client apiClient, jsonOut boo
 		state = fmt.Sprintf("http-%d", healthCode)
 	}
 	if _, err := fmt.Fprintf(out, "health=%s local=%d (%dB) cold=%d (%dB) compactions=%d tiered=%d expired=%d wal_syncs=%d tail=%d\n",
-		state, st.LocalSegments, st.LocalBytes, st.ColdSegments, st.ColdBytes,
+		terminalText(client.redact(state)), st.LocalSegments, st.LocalBytes, st.ColdSegments, st.ColdBytes,
 		st.Compactions, st.TieredSegments, st.ExpiredSegments, st.WALSyncs, st.TailSubscribers); err != nil {
 		return err
 	}
 	if st.LastError != "" {
-		if _, err := fmt.Fprintf(out, "last_error=%s\n", st.LastError); err != nil {
+		if _, err := fmt.Fprintf(out, "last_error=%s\n", terminalText(client.redact(st.LastError))); err != nil {
 			return err
 		}
 	}
@@ -733,7 +743,7 @@ func runAlerts(ctx context.Context, out io.Writer, client apiClient, jsonOut boo
 	tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(tw, "RULE\tSTATE\tVALUE\tGROUP\tFIRES\tQUERY")
 	for _, r := range resp.Rules {
-		fmt.Fprintf(tw, "%s\t%s\t%v\t%s\t%d\t%s\n", r.Name, r.State, r.LastValue, r.MatchingGroup, r.Fires, r.Query)
+		fmt.Fprintf(tw, "%s\t%s\t%v\t%s\t%d\t%s\n", tableField(r.Name), tableField(string(r.State)), tableField(fmt.Sprint(r.LastValue)), tableField(r.MatchingGroup), r.Fires, terminalText(r.Query))
 	}
 	return tw.Flush()
 }
@@ -786,7 +796,7 @@ func runServices(ctx context.Context, out io.Writer, client apiClient, since tim
 		return err
 	}
 	for _, svc := range resp.Services {
-		if _, err := fmt.Fprintln(out, svc); err != nil {
+		if _, err := fmt.Fprintln(out, terminalText(svc)); err != nil {
 			return err
 		}
 	}
@@ -874,13 +884,13 @@ func runDiff(ctx context.Context, out io.Writer, client apiClient, baseID, targe
 	tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(tw, "OPERATION\tCOUNT\tAVG\tDELTA\tERRORS")
 	for _, n := range flat {
-		indent := strings.Repeat("  ", min(n.Depth, 16))
+		indent := strings.Repeat("  ", max(0, min(n.Depth, 16)))
 		dSign := ""
 		if n.TotalDeltaNS > 0 {
 			dSign = "+"
 		}
 		fmt.Fprintf(tw, "%s%s / %s\t%d->%d\t%s->%s\t%s%s\t%d->%d\n",
-			indent, n.Service, n.Name, n.BaseCount, n.TargetCount,
+			indent, tableField(n.Service), tableField(n.Name), n.BaseCount, n.TargetCount,
 			formatDurationNS(n.BaseAvgNS), formatDurationNS(n.TargetAvgNS),
 			dSign, formatDurationNS(n.TotalDeltaNS), n.BaseErrors, n.TargetErrors)
 	}
@@ -907,6 +917,9 @@ func newLogsCmd() *cobra.Command {
 		Short: "Query logs stored in sabi",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if cmd.Flags().Changed("trace") && strings.TrimSpace(traceID) == "" {
+				return errors.New("--trace requires a nonzero trace ID")
+			}
 			client, cleanup, err := resolveCommandClient(cmd.Context(), cmd, af)
 			if err != nil {
 				return err
@@ -954,9 +967,9 @@ func runLogs(ctx context.Context, out io.Writer, client apiClient, service, seve
 		params.Set("q", body)
 	}
 	if tid := strings.TrimSpace(traceID); tid != "" {
-		parsed, err := model.ParseTraceID(tid)
-		if err != nil || parsed.IsZero() {
-			return errors.New("trace must be a nonzero 32-digit hexadecimal trace ID")
+		parsed, err := parseNonzeroTraceID(tid, "--trace")
+		if err != nil {
+			return err
 		}
 		params.Set("trace_id", parsed.String())
 	}
@@ -998,7 +1011,7 @@ func runLogs(ctx context.Context, out io.Writer, client apiClient, service, seve
 		if tid == "" {
 			tid = "-"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", formatTimestampNS(ts), sev, l.Service, tid, l.Body)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", formatTimestampNS(ts), tableField(sev), tableField(l.Service), tableField(tid), terminalText(l.Body))
 	}
 	return tw.Flush()
 }
@@ -1075,7 +1088,7 @@ func runMetrics(ctx context.Context, out io.Writer, client apiClient, name, serv
 	tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(tw, "TIME\tNAME\tSERVICE\tTYPE\tVALUE")
 	for _, m := range resp.Metrics {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%v\n", formatTimestampNS(m.Timestamp), m.Name, m.Service, m.Type, m.Value)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%v\n", formatTimestampNS(m.Timestamp), tableField(m.Name), tableField(m.Service), tableField(m.Type), terminalText(fmt.Sprint(m.Value)))
 	}
 	return tw.Flush()
 }
@@ -1126,7 +1139,7 @@ func runTopology(ctx context.Context, out io.Writer, client apiClient, since tim
 		fmt.Fprintln(tw, "SERVICE\tCOUNT\tERRORS\tERR_RATE\tP50\tP95\tP99\tRPS")
 		for _, n := range g.Nodes {
 			fmt.Fprintf(tw, "%s\t%d\t%d\t%.1f%%\t%s\t%s\t%s\t%.2f\n",
-				n.Service, n.Count, n.Errors, n.ErrorRate*100,
+				tableField(n.Service), n.Count, n.Errors, n.ErrorRate*100,
 				formatDurationNS(int64(n.P50NS)), formatDurationNS(int64(n.P95NS)),
 				formatDurationNS(int64(n.P99NS)), n.PerSecond)
 		}
@@ -1142,7 +1155,7 @@ func runTopology(ctx context.Context, out io.Writer, client apiClient, since tim
 		fmt.Fprintln(tw, "SOURCE\tTARGET\tCOUNT\tERRORS\tERR_RATE\tP50\tP95")
 		for _, e := range g.Edges {
 			fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%.1f%%\t%s\t%s\n",
-				e.Source, e.Target, e.Count, e.Errors, e.ErrorRate*100,
+				tableField(e.Source), tableField(e.Target), e.Count, e.Errors, e.ErrorRate*100,
 				formatDurationNS(int64(e.P50NS)), formatDurationNS(int64(e.P95NS)))
 		}
 		return tw.Flush()

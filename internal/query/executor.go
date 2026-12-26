@@ -139,7 +139,7 @@ func (e *Executor) executeSpans(plan *ExecutionPlan, opts ExecOptions) (*Result,
 			if agg != nil {
 				return e.executeSummarizedAgg(plan, opts, &summary, maxGroups)
 			}
-			res, err := e.scanSpans(plan, opts, 0, true)
+			res, err := e.scanSpans(plan, opts)
 			if err != nil {
 				return nil, err
 			}
@@ -172,7 +172,7 @@ func (e *Executor) executeSpans(plan *ExecutionPlan, opts ExecOptions) (*Result,
 	var spans []model.Span
 	var err error
 	if plan.TraceID == nil && agg == nil {
-		return e.scanSpans(plan, opts, plan.Query.Limit, false)
+		return e.scanSpans(plan, opts)
 	}
 
 	if plan.TraceID != nil {
@@ -235,7 +235,7 @@ func (e *Executor) executeSpans(plan *ExecutionPlan, opts ExecOptions) (*Result,
 	}, nil
 }
 
-func (e *Executor) scanSpans(plan *ExecutionPlan, opts ExecOptions, _ int, _ bool) (*Result, error) {
+func (e *Executor) scanSpans(plan *ExecutionPlan, opts ExecOptions) (*Result, error) {
 	if !plan.NeedsPostFilter && plan.Query.Limit > 0 {
 		if l, ok := e.store.(spanLimitReader); ok {
 			limited, matched, err := l.QuerySpansLimit(opts.MinTime, opts.MaxTime, plan.IndexExpr, plan.Query.Limit)
@@ -299,10 +299,11 @@ func (b *aggBucket) add(s *model.Span, fn AggFunc, field string) {
 	if fn == AggCount {
 		return
 	}
-	v, ok := spanNumericField(s, field)
+	number, ok := spanNumericField(s, field)
 	if !ok {
 		return
 	}
+	v := number.value
 	b.numeric++
 	switch fn {
 	case AggSum, AggAvg:

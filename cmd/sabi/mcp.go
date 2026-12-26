@@ -15,7 +15,6 @@ import (
 	"syscall"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/pranav718/sabi/internal/query"
@@ -52,7 +51,7 @@ type mcpHandler struct{ client apiClient }
 func newMCPServer(client apiClient) (*mcp.Server, error) {
 	u, err := url.Parse(normalizeBaseURL(client.addr))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
-		u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+		u.User != nil || u.ForceQuery || u.RawQuery != "" || strings.Contains(client.addr, "#") {
 		return nil, errors.New("--addr must be an HTTP or HTTPS base URL without credentials, query or fragment")
 	}
 	client.noRedirect = true
@@ -385,12 +384,5 @@ func mcpText(s string) string {
 		}
 		return r
 	}, s)
-	if len(s) <= 256 {
-		return s
-	}
-	n := 253
-	for !utf8.RuneStart(s[n]) {
-		n--
-	}
-	return s[:n] + "..."
+	return clipUTF8(s, 256)
 }

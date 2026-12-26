@@ -25,10 +25,8 @@ type Query struct {
 type FilterKind uint8
 
 const (
-	FilterCompare FilterKind = iota + 1
-	FilterAnd
+	FilterAnd FilterKind = iota + 1
 	FilterOr
-	FilterNot
 )
 
 type CompareOp uint8

@@ -38,10 +38,7 @@ func (h *tailHistory) add(data []byte) error {
 	if id, err := parseNonzeroTraceID(s.TraceID, "trace ID"); err == nil {
 		traceID = id.String()
 	}
-	field := func(v string) string {
-		return terminalText(clipUTF8(v, 256))
-	}
-	row := tailRow{traceID, fmt.Sprintf("%-5s %9s  %s / %s", field(s.Status), formatDurationNS(s.Duration), field(s.Service), field(s.Name))}
+	row := tailRow{traceID, fmt.Sprintf("%-5s %9s  %s / %s", tableField(s.Status), formatDurationNS(s.Duration), tableField(s.Service), tableField(s.Name))}
 	h.mu.Lock()
 	h.rows[h.total%len(h.rows)] = row
 	h.total++

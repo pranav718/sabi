@@ -1,6 +1,7 @@
 package query
 
 import (
+	"cmp"
 	"strconv"
 	"strings"
 
@@ -187,17 +188,8 @@ func PrepareFilter(node FilterNode) func(*model.Span) bool {
 					return (err == nil && got == id) == equal
 				}
 			}
-			if f != "duration" {
+			if f != "duration" && n.Value.Kind != ValNumber {
 				want := index.NormalizeTerm(n.Value.Str)
-				if n.Value.Kind == ValNumber {
-					num := n.Value.Num
-					return func(s *model.Span) bool {
-						if v, ok := spanNumericField(s, f); ok {
-							return (v == num) == equal
-						}
-						return spanStringEquals(s, f, want) == equal
-					}
-				}
 				return func(s *model.Span) bool { return spanStringEquals(s, f, want) == equal }
 			}
 		}
@@ -227,13 +219,10 @@ func matchCompare(s *model.Span, c *CompareExpr) bool {
 		v, ok := spanStringField(s, f)
 		return ok && index.ContainsText(v, c.Value.Str)
 	case OpEq, OpNeq:
-		equal := c.Op == OpEq
 		if c.Value.Kind == ValNumber {
-			if v, ok := spanNumericField(s, f); ok {
-				return (v == c.Value.Num) == equal
-			}
+			return matchNumber(s, c, f)
 		}
-		return spanStringEquals(s, f, index.NormalizeTerm(c.Value.Str)) == equal
+		return spanStringEquals(s, f, index.NormalizeTerm(c.Value.Str)) == (c.Op == OpEq)
 	default:
 		return matchNumber(s, c, f)
 	}
@@ -241,16 +230,41 @@ func matchCompare(s *model.Span, c *CompareExpr) bool {
 
 func matchNumber(s *model.Span, c *CompareExpr, f string) bool {
 	if f == "duration" && c.Value.Kind == ValDuration {
-		return compareFloat(float64(s.DurationNanos()), float64(c.Value.Duration.Nanoseconds()), c.Op)
+		return compareNumber(s.DurationNanos(), c.Value.Duration.Nanoseconds(), c.Op)
 	}
 	if c.Value.Kind != ValNumber {
 		return false
 	}
 	v, ok := spanNumericField(s, f)
-	return ok && compareFloat(v, c.Value.Num, c.Op)
+	if !ok {
+		return f != "duration" && (c.Op == OpEq || c.Op == OpNeq) &&
+			spanStringEquals(s, f, c.Value.Str) == (c.Op == OpEq)
+	}
+	// Up to 15 decimal digits round-trip through float64.
+	if v.isInt && v.value == c.Value.Num && len(c.Value.Str) >= 16 {
+		return compareNumber(compareIntegerLiteral(v.integer, c.Value.Str), 0, c.Op)
+	}
+	return compareNumber(v.value, c.Value.Num, c.Op)
 }
 
-func compareFloat(a, b float64, op CompareOp) bool {
+// Distinct integers can round to the same float64. Break ties against the
+// decimal literal. ParseInt clamps out-of-range values to the nearest endpoint.
+func compareIntegerLiteral(n int64, literal string) int {
+	whole, fraction, _ := strings.Cut(literal, ".")
+	value, err := strconv.ParseInt(whole, 10, 64)
+	if order := cmp.Compare(n, value); order != 0 {
+		return order
+	}
+	if err == nil && strings.Trim(fraction, "0") == "" {
+		return 0
+	}
+	if strings.HasPrefix(whole, "-") {
+		return 1
+	}
+	return -1
+}
+
+func compareNumber[T int | int64 | float64](a, b T, op CompareOp) bool {
 	switch op {
 	case OpEq:
 		return a == b
@@ -337,13 +351,23 @@ func spanStringField(s *model.Span, field string) (string, bool) {
 	}
 }
 
-func spanNumericField(s *model.Span, field string) (float64, bool) {
+type fieldNumber struct {
+	value   float64
+	integer int64
+	isInt   bool
+}
+
+func integerField(n int64) fieldNumber {
+	return fieldNumber{value: float64(n), integer: n, isInt: true}
+}
+
+func spanNumericField(s *model.Span, field string) (fieldNumber, bool) {
 	switch field {
 	case "duration":
-		return float64(s.DurationNanos()), true
+		return integerField(s.DurationNanos()), true
 	case "service", "service.name", "name", "status", "status_msg", "kind",
 		"trace_id", "traceid", "span_id", "spanid", "parent_span_id", "parentspanid":
-		return 0, false
+		return fieldNumber{}, false
 	}
 	key := strings.TrimPrefix(field, "attr.")
 	for i := range s.Attributes {
@@ -352,14 +376,19 @@ func spanNumericField(s *model.Span, field string) (float64, bool) {
 		}
 		switch s.Attributes[i].Type {
 		case model.AttrInt:
-			return float64(s.Attributes[i].IntVal), true
+			return integerField(s.Attributes[i].IntVal), true
 		case model.AttrFloat:
-			return s.Attributes[i].FltVal, true
+			return fieldNumber{value: s.Attributes[i].FltVal}, true
 		case model.AttrString:
 			if v, err := strconv.ParseFloat(s.Attributes[i].StrVal, 64); err == nil {
-				return v, true
+				if v >= 1<<53 || v <= -1<<53 {
+					if n, err := strconv.ParseInt(s.Attributes[i].StrVal, 10, 64); err == nil {
+						return integerField(n), true
+					}
+				}
+				return fieldNumber{value: v}, true
 			}
 		}
 	}
-	return 0, false
+	return fieldNumber{}, false
 }

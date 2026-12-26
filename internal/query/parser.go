@@ -105,32 +105,19 @@ func (p *parser) parseAnd() (FilterNode, error) {
 	if err != nil {
 		return nil, err
 	}
-	for {
+	for p.canStartPrimary() && !p.isKeyword("OR") {
+		pos := p.cur().Pos
 		if p.isKeyword("AND") {
-			opTok := p.advance()
-			right, err := p.parseNot()
-			if err != nil {
-				return nil, err
-			}
-			if err := p.addNode(opTok.Pos); err != nil {
-				return nil, err
-			}
-			left = &BinaryExpr{Kind: FilterAnd, Left: left, Right: right, Pos: opTok.Pos}
-			continue
+			p.advance()
 		}
-		if p.canStartPrimary() && !p.isKeyword("OR") {
-			pos := p.cur().Pos
-			right, err := p.parseNot()
-			if err != nil {
-				return nil, err
-			}
-			if err := p.addNode(pos); err != nil {
-				return nil, err
-			}
-			left = &BinaryExpr{Kind: FilterAnd, Left: left, Right: right, Pos: pos}
-			continue
+		right, err := p.parseNot()
+		if err != nil {
+			return nil, err
 		}
-		break
+		if err := p.addNode(pos); err != nil {
+			return nil, err
+		}
+		left = &BinaryExpr{Kind: FilterAnd, Left: left, Right: right, Pos: pos}
 	}
 	return left, nil
 }

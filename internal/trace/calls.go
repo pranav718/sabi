@@ -21,7 +21,7 @@ func SummarizeCalls(spans []model.Span) (*model.Span, []Call) {
 		}
 	}
 	tree := BuildTree(spans)
-	if !completeTrace(tree) || tree.DurationNanos == 0 {
+	if !completeTrace(tree) || tree.Roots[0].Span.DurationNanos() == 0 {
 		return nil, nil
 	}
 

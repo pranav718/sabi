@@ -578,3 +578,118 @@ func TestCLIAuthRejectsCrossOriginRedirects(t *testing.T) {
 		}
 	}
 }
+
+func TestCLITextEscapesTelemetry(t *testing.T) {
+	s, hs, id := cliTestServer(t)
+	const name = "worker\x1b[31m\nnext"
+	if err := s.WriteSpans(t.Context(), []model.Span{{TraceID: id, SpanID: model.SpanID{9}, ServiceName: name, Name: name, StartTime: 1, EndTime: 2}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WriteLogs(t.Context(), []model.LogRecord{{ServiceName: name, Body: name, Timestamp: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WriteMetrics(t.Context(), []model.MetricPoint{{Name: name, ServiceName: name, Timestamp: 1, Type: model.MetricGauge}}); err != nil {
+		t.Fatal(err)
+	}
+	s.SetAlertStatuses(func() []alerts.RuleStatus { return []alerts.RuleStatus{{MatchingGroup: name}} })
+	for _, args := range [][]string{
+		{"query"}, {"query", "| count() by service"}, {"services"}, {"logs"}, {"metrics"},
+		{"topology"}, {"alerts"}, {"diff", id.String(), id.String()},
+	} {
+		out, err := runCLICmd(t.Context(), append(args, "--addr", hs.URL)...)
+		if err != nil || !strings.Contains(out, terminalText(name)) || strings.Contains(out, "\x1b") {
+			t.Errorf("%v: %q %v", args, out, err)
+		}
+	}
+}
+
+func TestCLIDiffNegativeDepth(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"roots":[{"depth":-1,"service":"db","name":"select"}]}`))
+	}))
+	defer s.Close()
+	id := model.TraceID{1}.String()
+	out, err := runCLICmd(t.Context(), "diff", id, id, "--addr", s.URL)
+	if err != nil || !strings.Contains(out, "db / select") {
+		t.Fatal(out, err)
+	}
+}
+
+func TestCLITransportErrorsRedactToken(t *testing.T) {
+	t.Setenv("SABI_AUTH_TOKEN", testToken)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ws/tail" {
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			conn.Close(websocket.StatusPolicyViolation, r.Header.Get("Authorization"))
+			return
+		}
+		w.Header().Set("Location", "/"+testToken+"%ZZ")
+		w.WriteHeader(302)
+	}))
+	defer srv.Close()
+	for _, command := range []string{"query", "tail"} {
+		_, err := runCLICmd(t.Context(), command, "--addr", srv.URL)
+		if err == nil || strings.Contains(err.Error(), testToken) {
+			t.Errorf("%s: %v", command, err)
+		}
+	}
+}
+
+func TestCLITailEscapesText(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.CloseNow()
+		conn.Write(r.Context(), websocket.MessageText, []byte(`{"service":"web\u001b[31m","name":"first\nsecond"}`))
+		conn.Close(websocket.StatusNormalClosure, "")
+	}))
+	defer s.Close()
+	out, err := runCLICmd(t.Context(), "tail", "--addr", s.URL, "--count", "1")
+	if err != nil || strings.Contains(out, "\x1b") || strings.Count(out, "\n") != 1 {
+		t.Fatal(out, err)
+	}
+}
+
+func TestCLIStatusRedactsHealthError(t *testing.T) {
+	t.Setenv("SABI_AUTH_TOKEN", testToken)
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			http.Error(w, r.Header.Get("Authorization"), 401)
+			return
+		}
+		w.Write([]byte("{}"))
+	}))
+	defer s.Close()
+	out, err := runCLICmd(t.Context(), "status", "--addr", s.URL, "--json")
+	var status struct{ Health string }
+	if err != nil || strings.Contains(out, testToken) || json.Unmarshal([]byte(out), &status) != nil || status.Health == "" {
+		t.Fatal(out, err)
+	}
+}
+
+func TestCLIQueryBoundsTablePadding(t *testing.T) {
+	s, hs, _ := cliTestServer(t)
+	if err := s.WriteSpans(t.Context(), []model.Span{{Name: strings.Repeat("x", 8192), StartTime: 1, EndTime: 2}}); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runCLICmd(t.Context(), "query", "--addr", hs.URL)
+	if err != nil || len(out) > 4096 {
+		t.Fatalf("query wrote %d bytes: %v", len(out), err)
+	}
+}
+
+func TestCLIRejectsInvalidTraceSelection(t *testing.T) {
+	_, hs, _ := cliTestServer(t)
+	for _, args := range [][]string{{"logs", "--trace="}, {"logs", "--trace", " "}, {"trace", model.TraceID{}.String()}} {
+		if _, err := runCLICmd(t.Context(), append(args, "--addr", hs.URL)...); err == nil || strings.Contains(err.Error(), "HTTP") {
+			t.Errorf("%v: expected local validation error, got %v", args, err)
+		}
+	}
+}

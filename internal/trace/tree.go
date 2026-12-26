@@ -3,6 +3,7 @@ package trace
 import (
 	"bytes"
 	"cmp"
+	"math"
 	"slices"
 
 	"github.com/pranav718/sabi/internal/model"
@@ -17,13 +18,6 @@ type SpanNode struct {
 	Orphan            bool
 	CycleBroken       bool
 	ClockSkewAdjusted bool
-}
-
-func (n *SpanNode) DisplayDurationNanos() int64 {
-	if n.DisplayEnd <= n.DisplayStart {
-		return 0
-	}
-	return n.DisplayEnd - n.DisplayStart
 }
 
 type TraceTree struct {
@@ -164,7 +158,11 @@ func applyClockSkew(parent *SpanNode, tree *TraceTree) {
 
 		if ds < parent.DisplayStart {
 			ds = parent.DisplayStart
-			de = ds + dur
+			if ds > math.MaxInt64-dur {
+				de = math.MaxInt64
+			} else {
+				de = ds + dur
+			}
 			skewed = true
 		}
 		if parent.DisplayEnd > parent.DisplayStart && de > parent.DisplayEnd {
