@@ -10,7 +10,6 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -360,11 +359,13 @@ func (m *Manager) sendWebhook(ctx context.Context, webhookURL string, payload *W
 }
 
 func sanitizeWebhookErr(err error) error {
-	var ue *url.Error
-	if errors.As(err, &ue) {
-		return fmt.Errorf("webhook %s failed: %w", ue.Op, ue.Err)
+	// Even nested transport errors can contain a secret URL or Location header.
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+		if errors.Is(err, cause) {
+			return fmt.Errorf("webhook failed: %w", cause)
+		}
 	}
-	return err
+	return errors.New("webhook request failed")
 }
 
 func (m *Manager) Statuses() []RuleStatus {

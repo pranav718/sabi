@@ -9,7 +9,7 @@ import (
 )
 
 var (
-	privateValue = regexp.MustCompile(`(?i)\S+@\S+|"(?:\\.|[^"\\])*(?:"|$)|'[^']*(?:'|$)|\b(?:bearer|basic)\s+\S+|(?:password|secret|token|api[_-]?key|authorization|cookie)\s*[:=].*$`)
+	privateValue = regexp.MustCompile(`(?i)\S+@\S+|"(?:\\.|[^"\\])*(?:"|$)|'[^']*(?:'|$)|\b(?:bearer|basic)\s+\S+|(?:password|passwd|secret|token|api[_-]?key|authorization|cookie)(?:\s*[:=]|\s+).*$`)
 	statusPrefix = regexp.MustCompile(`(?i)^(?:http(?:/\d\.\d)?\s+|status[ =:]+)?[45]\d\d\b`)
 	variableID   = regexp.MustCompile(`(?i)[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}|(?:0x)?[a-f0-9]{8,}|\d+`)
 )

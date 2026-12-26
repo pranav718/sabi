@@ -201,7 +201,7 @@ func ParseConfig(data []byte) ([]Rule, error) {
 		if r.WebhookURL != "" {
 			u, err := url.Parse(r.WebhookURL)
 			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
-				return nil, fmt.Errorf("alert rule %q: invalid webhook_url %q", r.Name, r.WebhookURL)
+				return nil, fmt.Errorf("alert rule %q: invalid webhook_url", r.Name)
 			}
 		}
 	}
