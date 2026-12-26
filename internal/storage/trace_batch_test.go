@@ -11,7 +11,7 @@ import (
 
 func TestTraceCandidatesAcrossTiers(t *testing.T) {
 	spans, large := placedTraceSpans(2*SpanGranuleRows, 2)
-	e, _, store := projectionFixture(t, spans)
+	e, cr, store := projectionFixture(t, spans)
 	dir, _, err := WriteSegmentData(t.TempDir(), 2, spans[:2], nil, nil, 3, 4)
 	if err != nil {
 		t.Fatal(err)
@@ -51,12 +51,20 @@ func TestTraceCandidatesAcrossTiers(t *testing.T) {
 		{16, 16, nil, true, 2},
 	} {
 		before := store.rngCalls.Load()
+		beforeBytes := store.rngBytes.Load()
 		got, limited, err := e.FindTraceCandidatesContext(ctx, ids, tc.perTrace, tc.total)
 		if err != nil || limited != tc.limited || !reflect.DeepEqual(got, tc.want) {
 			t.Fatalf("limits %d/%d: got %d traces, limited=%v, err=%v", tc.perTrace, tc.total, len(got), limited, err)
 		}
 		// One ID range and at most one value range per granule, even when
 		// all candidates share a granule. Oversize-only reads fetch no values.
+		if tc.ranges == 4 {
+			// Both granules contribute values. Their trace IDs must be read exactly once.
+			wantBytes := cr.meta.Blocks[colSpanIndex].Offset - uint64(len(segmentHeaderMagic))
+			if n := store.rngBytes.Load() - beforeBytes; n != int64(wantBytes) {
+				t.Fatalf("read %d bytes, want %d", n, wantBytes)
+			}
+		}
 		if n := store.rngCalls.Load() - before; n != tc.ranges {
 			t.Fatalf("limits %d/%d: got %d cold ranges, want %d", tc.perTrace, tc.total, n, tc.ranges)
 		}

@@ -7,7 +7,7 @@ import (
 	"github.com/pranav718/sabi/internal/model"
 )
 
-func decodeSpanGranuleRows(read func(string) ([]byte, error), meta *SegmentMeta, suffix string, n int, rows []uint32, knownTraceID *model.TraceID) ([]model.Span, error) {
+func decodeSpanGranuleRows(read func(string) ([]byte, error), meta *SegmentMeta, suffix string, n int, rows []uint32, knownTraceIDs []model.TraceID) ([]model.Span, error) {
 	rawStart, err := read(colSpanStartTS)
 	if err != nil {
 		return nil, err
@@ -73,9 +73,13 @@ func decodeSpanGranuleRows(read func(string) ([]byte, error), meta *SegmentMeta,
 		s.Attributes = attrs[k]
 	}
 
-	if knownTraceID != nil {
+	if len(knownTraceIDs) == 1 {
 		for k := range rows {
-			out[k].TraceID = *knownTraceID
+			out[k].TraceID = knownTraceIDs[0]
+		}
+	} else if knownTraceIDs != nil {
+		for k := range rows {
+			out[k].TraceID = knownTraceIDs[k]
 		}
 	} else {
 		traceIDs, err := read(colSpanTraceID)

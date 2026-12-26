@@ -424,7 +424,7 @@ func (cr *ColdSegmentReader) findSpansByTraceID(ctx context.Context, traceID mod
 		if remaining != nil && remaining.Add(-int64(len(localRows))) < 0 {
 			return ErrTraceLimit
 		}
-		matched, err := cr.readSpanGranuleRows(gctx, meta, g, localRows, &traceID, scratch)
+		matched, err := cr.readSpanGranuleRows(gctx, meta, g, localRows, []model.TraceID{traceID}, scratch)
 		if err != nil {
 			return err
 		}
@@ -447,6 +447,12 @@ func (cr *ColdSegmentReader) QuerySpans(ctx context.Context, minTime, maxTime in
 }
 
 func (cr *ColdSegmentReader) ReadSpansByRows(ctx context.Context, rows []uint32) ([]model.Span, error) {
+	return cr.readSpansByRows(ctx, rows, nil)
+}
+
+// knownIDs, when present, came from the checked trace column and correspond
+// one-to-one with strictly increasing rows.
+func (cr *ColdSegmentReader) readSpansByRows(ctx context.Context, rows []uint32, knownIDs []model.TraceID) ([]model.Span, error) {
 	if err := cr.checkAccess(); err != nil {
 		return nil, err
 	}
@@ -468,13 +474,17 @@ func (cr *ColdSegmentReader) ReadSpansByRows(ctx context.Context, rows []uint32)
 	}
 
 	sortedRows, remap := normalizeRowLookup(rows)
+	if knownIDs != nil && (len(knownIDs) != len(rows) || remap != nil) {
+		return nil, ErrCorruptSegment
+	}
 	_, granuleRows := cr.spanGranuleInfo(meta)
 	type rowGranuleTask struct {
-		g    int
-		rows []uint32
+		g, start int
+		rows     []uint32
 	}
 	var tasks []rowGranuleTask
 	for i := 0; i < len(sortedRows); {
+		start := i
 		g := int(sortedRows[i]) / granuleRows
 		base := uint32(g * granuleRows)
 		var localRows []uint32
@@ -482,13 +492,18 @@ func (cr *ColdSegmentReader) ReadSpansByRows(ctx context.Context, rows []uint32)
 			localRows = append(localRows, sortedRows[i]-base)
 			i++
 		}
-		tasks = append(tasks, rowGranuleTask{g: g, rows: localRows})
+		tasks = append(tasks, rowGranuleTask{g: g, start: start, rows: localRows})
 	}
 	results := make([][]model.Span, len(tasks))
 	if err := parallelDo(ctx, maxColdReadWorkers, len(tasks), func(gctx context.Context, k int) error {
 		scratch := encoding.GetScratchBuf(0)
 		defer encoding.PutScratchBuf(scratch)
-		matched, err := cr.readSpanGranuleRows(gctx, meta, tasks[k].g, tasks[k].rows, nil, scratch)
+		t := tasks[k]
+		var ids []model.TraceID
+		if knownIDs != nil {
+			ids = knownIDs[t.start : t.start+len(t.rows)]
+		}
+		matched, err := cr.readSpanGranuleRows(gctx, meta, t.g, t.rows, ids, scratch)
 		if err != nil {
 			return err
 		}
@@ -579,16 +594,16 @@ func (cr *ColdSegmentReader) columnReader(ctx context.Context, meta *SegmentMeta
 	}, nil
 }
 
-func (cr *ColdSegmentReader) readSpanGranuleRows(ctx context.Context, meta *SegmentMeta, g int, rows []uint32, knownTraceID *model.TraceID, scratch *[]byte) ([]model.Span, error) {
+func (cr *ColdSegmentReader) readSpanGranuleRows(ctx context.Context, meta *SegmentMeta, g int, rows []uint32, knownTraceIDs []model.TraceID, scratch *[]byte) ([]model.Span, error) {
 	n := cr.spanGranuleRowCount(meta, g)
 	if n == 0 || len(rows) == 0 {
 		return nil, nil
 	}
-	read, err := cr.spanBlocks(ctx, meta, g, knownTraceID != nil, scratch)
+	read, err := cr.spanBlocks(ctx, meta, g, knownTraceIDs != nil, scratch)
 	if err != nil {
 		return nil, err
 	}
-	return decodeSpanGranuleRows(read, meta, cr.spanColBlockName(meta, "", g), n, rows, knownTraceID)
+	return decodeSpanGranuleRows(read, meta, cr.spanColBlockName(meta, "", g), n, rows, knownTraceIDs)
 }
 
 func (cr *ColdSegmentReader) ReadSpans(ctx context.Context) ([]model.Span, error) {

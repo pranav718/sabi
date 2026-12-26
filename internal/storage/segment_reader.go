@@ -419,7 +419,7 @@ func (sr *SegmentReader) findSpansByTraceID(ctx context.Context, traceID model.T
 		if remaining != nil && remaining.Add(-int64(len(localRows))) < 0 {
 			return nil, ErrTraceLimit
 		}
-		matched, err := sr.readSpanGranuleRows(g, localRows, &traceID, cached)
+		matched, err := sr.readSpanGranuleRows(g, localRows, []model.TraceID{traceID}, cached)
 		if err != nil {
 			return nil, err
 		}
@@ -565,7 +565,7 @@ func (sr *SegmentReader) localColumnReader(scratch *[]byte, suffix string) func(
 	}
 }
 
-func (sr *SegmentReader) readSpanGranuleRows(g int, rows []uint32, knownTraceID *model.TraceID, cached *tracePageData) ([]model.Span, error) {
+func (sr *SegmentReader) readSpanGranuleRows(g int, rows []uint32, knownTraceIDs []model.TraceID, cached *tracePageData) ([]model.Span, error) {
 	n := sr.spanGranuleRowCount(g)
 	if n == 0 || len(rows) == 0 {
 		return nil, nil
@@ -574,13 +574,13 @@ func (sr *SegmentReader) readSpanGranuleRows(g int, rows []uint32, knownTraceID 
 	defer encoding.PutScratchBuf(scratch)
 	suffix := sr.spanColBlockName("", g)
 	read := sr.localColumnReader(scratch, suffix)
-	if cached == nil && knownTraceID != nil && sr.traceCache != nil {
+	if cached == nil && knownTraceIDs != nil && sr.traceCache != nil {
 		cached = sr.traceCache.promote(sr, g, n, read)
 	}
 	if cached != nil {
 		return sr.selectCachedTraceRows(cached.spans, rows, suffix, read)
 	}
-	return decodeSpanGranuleRows(read, &sr.meta, suffix, n, rows, knownTraceID)
+	return decodeSpanGranuleRows(read, &sr.meta, suffix, n, rows, knownTraceIDs)
 }
 
 func (sr *SegmentReader) QuerySpans(minTime, maxTime int64, expr *index.Expr) ([]model.Span, error) {
