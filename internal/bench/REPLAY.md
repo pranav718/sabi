@@ -74,3 +74,30 @@ read and delete objects. Each invocation uploads one fixture under
 `sabi-bench-cold/<random>/` inside the prefix and attempts to remove it after
 the reads. An interrupted upload, process kill or failed cleanup can leave an
 object behind. Configure expiration accordingly. Only the reads are timed.
+
+## Local scale benchmark
+
+`BenchmarkScale` reuses the checkout workload above. It defaults to 40,000
+spans and accepts 2,000 through 10,000,000 in multiples of four. Run an
+explicit iteration count so both builds visit the same traces.
+
+```sh
+SABI_SCALE_SPANS=1000000 go test -p 2 -parallel 2 -cpu=4 ./internal/bench/replay \
+  -run '^$' -bench '^BenchmarkScale$' -benchtime=200x -count=1
+```
+
+Ingest runs once per benchmark in a temporary database. Throughput includes
+request generation, normalization, the in-process sink, batch WAL sync,
+heap sampling and explicit flushes. The benchmark disables background
+compaction and flushes every 50,000 spans at scale. It checks the stored
+count and engine health. Heap bytes cover the Go process. Peak is the largest
+sample after a batch or flush and can miss shorter spikes. Steady is live
+heap after a forced GC following the last flush. Ingest bytes per span use
+the change in cumulative allocations.
+
+Each iteration runs an error search capped at 50 rows, a trace lookup and
+automatic explain for that trace in sequence. The handler timings include
+response encoding and exclude transport and client validation. The first
+iteration counts, and the same engine and caches serve subsequent reads.
+Percentiles use nearest rank. The combined Go benchmark time also includes
+request construction and checks. Use at least 100 iterations for p99.

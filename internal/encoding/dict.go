@@ -3,6 +3,7 @@ package encoding
 import (
 	"encoding/binary"
 	"math/bits"
+	"slices"
 )
 
 func EncodeDict(dst []byte, vals []string) ([]byte, error) {
@@ -61,6 +62,21 @@ func EncodeDict(dst []byte, vals []string) ([]byte, error) {
 }
 
 func DecodeDict(data []byte) ([]string, error) {
+	return decodeDict(data, -1, "")
+}
+
+// DecodeDictIfPresent checks the column length and returns all rows, or nil
+// when a nonempty filter is absent. Even a miss validates the packed IDs.
+func DecodeDictIfPresent(data []byte, rows int, filter string) ([]string, error) {
+	values, err := decodeDict(data, rows, filter)
+	// An entry in the dictionary need not be referenced by a row.
+	if err == nil && filter != "" && !slices.Contains(values, filter) {
+		return nil, nil
+	}
+	return values, err
+}
+
+func decodeDict(data []byte, rows int, filter string) ([]string, error) {
 	if len(data) < 8 {
 		return nil, ErrTruncated
 	}
@@ -69,6 +85,9 @@ func DecodeDict(data []byte) ([]string, error) {
 
 	if rowCount > MaxEncodedCount || dictSize > MaxEncodedCount {
 		return nil, ErrLimitExceeded
+	}
+	if rows >= 0 && int(rowCount) != rows {
+		return nil, ErrCorrupt
 	}
 	if rowCount == 0 {
 		if dictSize != 0 {
@@ -105,17 +124,31 @@ func DecodeDict(data []byte) ([]string, error) {
 	}
 
 	bitsPerID := uint8(bits.Len32(dictSize - 1))
+	br := NewBitReader(data[pos:])
+	if uint64(rowCount)*uint64(bitsPerID) > uint64(br.RemainingBits()) {
+		return nil, ErrTruncated
+	}
+	if filter != "" && !slices.Contains(dict, filter) {
+		// Every bit pattern is valid for power-of-two dictionary sizes.
+		if dictSize&(dictSize-1) != 0 {
+			for range rowCount {
+				id, err := br.ReadBits(bitsPerID)
+				if err != nil {
+					return nil, err
+				}
+				if id >= uint64(dictSize) {
+					return nil, ErrCorrupt
+				}
+			}
+		}
+		return nil, nil
+	}
 	if bitsPerID == 0 {
 		out := make([]string, rowCount)
 		for i := range out {
 			out[i] = dict[0]
 		}
 		return out, nil
-	}
-
-	br := NewBitReader(data[pos:])
-	if uint64(rowCount)*uint64(bitsPerID) > uint64(br.RemainingBits()) {
-		return nil, ErrTruncated
 	}
 
 	out := make([]string, rowCount)

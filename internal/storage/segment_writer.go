@@ -676,6 +676,30 @@ func writeMetricColumns(metrics []model.MetricPoint, writeBlock func(string, []b
 	return writeBlock(colMetricAttrs, buf)
 }
 
+// Size the typed slices for this chunk only. A row can straddle the chunk
+// boundary, so start with its unconsumed suffix before visiting later rows.
+func attrValueCounts(row []model.Attribute, rows [][]model.Attribute, n int) (strs, ints, flts int) {
+	for n > 0 {
+		for len(row) == 0 {
+			row, rows = rows[0], rows[1:]
+		}
+		part := row[:min(n, len(row))]
+		for i := range part {
+			switch part[i].Type {
+			case model.AttrString:
+				strs++
+			case model.AttrInt:
+				ints++
+			case model.AttrFloat:
+				flts++
+			}
+		}
+		n -= len(part)
+		row = nil
+	}
+	return
+}
+
 func encodeAttrColumn(dst []byte, rows [][]model.Attribute) ([]byte, error) {
 	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(rows)))
 
@@ -697,9 +721,10 @@ func encodeAttrColumn(dst []byte, rows [][]model.Attribute) ([]byte, error) {
 		n := min(attrChunkSize, totalAttrs-start)
 		keys := make([]string, n)
 		types := make([]byte, n)
-		var strs []string
-		var ints []int64
-		var flts []float64
+		ns, ni, nf := attrValueCounts(row, rows, n)
+		strs := make([]string, 0, ns)
+		ints := make([]int64, 0, ni)
+		flts := make([]float64, 0, nf)
 		bw := encoding.NewBitWriter(nil)
 		var boolCount uint32
 

@@ -145,14 +145,41 @@ func (e *Engine) RecentTraceIDsContext(ctx context.Context, root model.Span, sin
 			}
 		}
 	}
+	return newestRoots(latest, limit), limited || len(latest) > limit, ctx.Err()
+}
+
+func newestRoots(latest map[model.TraceID]int64, limit int) []model.TraceID {
+	order := func(a, b model.TraceID) int {
+		if c := cmp.Compare(latest[b], latest[a]); c != 0 {
+			return c
+		}
+		return bytes.Compare(a[:], b[:])
+	}
+	if limit <= 0 {
+		return []model.TraceID{}
+	}
+	// Explain needs only twenty roots. Keep a sorted prefix for small limits
+	// and avoid quadratic insertion costs for larger callers.
+	if limit <= 64 && len(latest) > 2*limit {
+		ids := make([]model.TraceID, 0, limit+1)
+		for id, start := range latest {
+			if len(ids) == limit && start < latest[ids[limit-1]] {
+				continue
+			}
+			pos, _ := slices.BinarySearchFunc(ids, id, order)
+			ids = slices.Insert(ids, pos, id)
+			if len(ids) > limit {
+				ids = ids[:limit]
+			}
+		}
+		return ids
+	}
 	ids := make([]model.TraceID, 0, len(latest))
 	for id := range latest {
 		ids = append(ids, id)
 	}
-	slices.SortFunc(ids, func(a, b model.TraceID) int {
-		return cmp.Or(cmp.Compare(latest[b], latest[a]), bytes.Compare(a[:], b[:]))
-	})
-	return ids[:min(len(ids), max(limit, 0))], limited || len(ids) > limit, ctx.Err()
+	slices.SortFunc(ids, order)
+	return ids[:min(limit, len(ids))]
 }
 
 func readRoots(read func(string) ([]byte, error), starts []int64, consider func(model.TraceID, int64, string, string)) error {
