@@ -55,7 +55,6 @@ func initZstd() error {
 		}
 		zstdDec, zstdErr = zstd.NewReader(
 			nil,
-			zstd.WithDecoderConcurrency(2),
 			zstd.WithDecoderMaxWindow(8<<20),
 			zstd.WithDecoderMaxMemory(DefaultMaxDecompressSize),
 		)
