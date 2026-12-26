@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -158,17 +157,17 @@ type batchSyncRun struct {
 }
 
 type batchSyncSummary struct {
-	Kills                 int            `json:"kills"`
-	ReopensOK             int            `json:"reopens_ok"`
-	SyncIntervalNS        int64          `json:"sync_interval_ns"`
-	UnsyncedExposureNote  string         `json:"unsynced_exposure_note"`
-	TotalAcked            signalCounts   `json:"total_acked"`
-	TotalRecovered        signalCounts   `json:"total_recovered"`
-	TotalLost             signalCounts   `json:"total_lost"`
-	MaxLostRowsPerKill    signalCounts   `json:"max_lost_rows_per_kill"`
-	MaxObservedLossWinNS  int64          `json:"max_observed_loss_window_ns"`
-	DuplicateRows         signalCounts   `json:"duplicate_rows"`
-	Runs                  []batchSyncRun `json:"runs"`
+	Kills                int            `json:"kills"`
+	ReopensOK            int            `json:"reopens_ok"`
+	SyncIntervalNS       int64          `json:"sync_interval_ns"`
+	UnsyncedExposureNote string         `json:"unsynced_exposure_note"`
+	TotalAcked           signalCounts   `json:"total_acked"`
+	TotalRecovered       signalCounts   `json:"total_recovered"`
+	TotalLost            signalCounts   `json:"total_lost"`
+	MaxLostRowsPerKill   signalCounts   `json:"max_lost_rows_per_kill"`
+	MaxObservedLossWinNS int64          `json:"max_observed_loss_window_ns"`
+	DuplicateRows        signalCounts   `json:"duplicate_rows"`
+	Runs                 []batchSyncRun `json:"runs"`
 }
 
 type recoveryProfileReport struct {
@@ -707,9 +706,8 @@ func TestRecoveryProfile(t *testing.T) {
 		report.DurationNS = time.Since(start).Nanoseconds()
 		report.Passed = !t.Failed()
 		if cfg.ReportPath != "" {
-			if encoded, err := json.MarshalIndent(report, "", "  "); err == nil {
-				_ = os.MkdirAll(filepath.Dir(cfg.ReportPath), 0o755)
-				_ = os.WriteFile(cfg.ReportPath, append(encoded, '\n'), 0o644)
+			if err := writeProfileReport(cfg.ReportPath, report); err != nil {
+				t.Errorf("write recovery report %q: %v", cfg.ReportPath, err)
 			}
 		}
 	}()

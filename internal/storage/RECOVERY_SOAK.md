@@ -73,9 +73,21 @@ publication (`CatalogRetainVersions: 4`, `CatalogTTL: 1h`), and retention for
 `SABI_SOAK_DURATION` (`1h` in the scheduled gate). Records periodic samples of
 Go heap memory (`heap_alloc_bytes`, `heap_inuse_bytes`, `heap_objects`),
 goroutines, memtable size, cold-delete queue length, pending cold deletes,
-segment counts, active reader refcounts (asserted `0` post-close + `goleak`),
-and write/read latency percentiles (`p50`, `p95`, `p99`, `max` over a bounded
-8,192-sample window per operation, with full-run `count` and `max_ns`).
+segment counts, and cumulative compaction, tiering and expiration counts.
+The soak uses the same elapsed clock for timestamps, retention and rotation.
+Compare `wall_duration_ns` with `actual_duration_ns` to spot clock changes or
+host sleep on systems whose monotonic clock pauses during suspend.
+
+Each local and cold segment contributes one manager reference to
+`active_segment_refs`. Read views pin segments across tiers, and maintenance
+can pin additional local segments. `maintenance_segments` counts the local
+segments reserved by compaction, tiering or retention. The test checks for
+zero references after close and uses `goleak` to check goroutine cleanup.
+
+Latency percentiles (`p50`, `p95`, `p99`) cover the latest 8,192 samples per
+operation. Counts and maxima cover the full run. Load failures include the
+operation and elapsed time in the log and in `load_errors`. Both profiles
+fail if they cannot save a requested report.
 
 ## Caveats and scope
 
