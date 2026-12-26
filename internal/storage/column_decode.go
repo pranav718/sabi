@@ -135,6 +135,13 @@ func decodeSpanGranuleRows(read func(string) ([]byte, error), meta *SegmentMeta,
 }
 
 func decodeSpanGranuleInto(read func(string) ([]byte, error), meta *SegmentMeta, suffix string, dst []model.Span) error {
+	if err := decodeSpanColumns(read, dst); err != nil {
+		return err
+	}
+	return readSpanExtras(meta, suffix, read, dst, len(dst), nil)
+}
+
+func decodeSpanColumns(read func(string) ([]byte, error), dst []model.Span) error {
 	n := len(dst)
 	rawStart, err := read(colSpanStartTS)
 	if err != nil {
@@ -202,7 +209,7 @@ func decodeSpanGranuleInto(read func(string) ([]byte, error), meta *SegmentMeta,
 		s.StatusMsg = msgs[i]
 		s.Attributes = attrs[i]
 	}
-	return readSpanExtras(meta, suffix, read, dst, n, nil)
+	return nil
 }
 
 func readSpanIDsAndStatus(read func(string) ([]byte, error), out []model.Span) error {

@@ -107,6 +107,7 @@ type Engine struct {
 	active             *Memtable
 	flushing           *Memtable
 	segments           []*SegmentReader
+	traceCache         traceGranuleCache
 	coldSegments       []*ColdSegmentReader
 	segLevels          map[uint64]int
 	compacting         map[uint64]bool
@@ -335,6 +336,9 @@ func Open(dir string, opts Options) (*Engine, error) {
 		stopCancel:         stopCancel,
 	}
 	e.catalogReconcile.Store(opts.ObjStore != nil && opts.PublishCatalog)
+	for _, sr := range segments {
+		sr.traceCache = &e.traceCache
+	}
 	e.flushCond = sync.NewCond(&e.mu)
 	if opts.OnError != nil {
 		e.errCh = make(chan engineError, 64)
@@ -676,16 +680,7 @@ func (e *Engine) FindTraceLimitContext(ctx context.Context, traceID model.TraceI
 		if mem == nil {
 			continue
 		}
-		mem.ScanSpans(func(s model.Span) bool {
-			if s.TraceID == traceID {
-				if limit > 0 && len(out) == limit {
-					err = ErrTraceLimit
-					return false
-				}
-				out = append(out, s)
-			}
-			return ctx.Err() == nil
-		})
+		out, err = mem.appendTrace(ctx, out, traceID, limit)
 		if err != nil {
 			return nil, err
 		}
@@ -1268,6 +1263,7 @@ func (e *Engine) drainFlushingSlot() {
 			e.manifestDirDirty.Store(syncErr != nil)
 			e.manifest = candidate
 			e.mu.Lock()
+			sr.traceCache = &e.traceCache
 			e.segments = append(e.segments, sr)
 			e.segLevels[segID] = 0
 			e.flushing = nil
