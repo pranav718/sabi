@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -83,7 +84,7 @@ func (l *latencyRecorder) Record(d time.Duration) {
 		l.samples = append(l.samples, ns)
 		return
 	}
-	idx := int(l.count % maxLatencySamples)
+	idx := int((l.count - 1) % maxLatencySamples)
 	l.samples[idx] = ns
 }
 
@@ -115,18 +116,22 @@ func (l *latencyRecorder) Summary() latencySummary {
 }
 
 type soakResourceSample struct {
-	ElapsedNS          int64  `json:"elapsed_ns"`
-	HeapAllocBytes     uint64 `json:"heap_alloc_bytes"`
-	HeapInuseBytes     uint64 `json:"heap_inuse_bytes"`
-	HeapObjects        uint64 `json:"heap_objects"`
-	NumGoroutine       int    `json:"num_goroutine"`
-	ActiveMemtableB    int64  `json:"active_memtable_bytes"`
-	FlushingActive     int    `json:"flushing_active"`
-	ColdDeleteQueueLen int    `json:"cold_delete_queue_len"`
-	PendingColdDeletes int    `json:"pending_cold_deletes"`
-	LocalSegments      int    `json:"local_segments"`
-	ColdSegments       int    `json:"cold_segments"`
-	ActiveSegmentRefs  int64  `json:"active_segment_refs"`
+	ElapsedNS           int64  `json:"elapsed_ns"`
+	HeapAllocBytes      uint64 `json:"heap_alloc_bytes"`
+	HeapInuseBytes      uint64 `json:"heap_inuse_bytes"`
+	HeapObjects         uint64 `json:"heap_objects"`
+	NumGoroutine        int    `json:"num_goroutine"`
+	ActiveMemtableB     int64  `json:"active_memtable_bytes"`
+	FlushingActive      int    `json:"flushing_active"`
+	ColdDeleteQueueLen  int    `json:"cold_delete_queue_len"`
+	PendingColdDeletes  int    `json:"pending_cold_deletes"`
+	LocalSegments       int    `json:"local_segments"`
+	ColdSegments        int    `json:"cold_segments"`
+	ActiveSegmentRefs   int64  `json:"active_segment_refs"`
+	MaintenanceSegments int    `json:"maintenance_segments"`
+	Compactions         uint64 `json:"compactions"`
+	TieredSegments      uint64 `json:"tiered_segments"`
+	ExpiredSegments     uint64 `json:"expired_segments"`
 }
 
 type soakProfileReport struct {
@@ -136,7 +141,9 @@ type soakProfileReport struct {
 	StartedUTC       time.Time                 `json:"started_utc"`
 	TargetDurationNS int64                     `json:"target_duration_ns"`
 	ActualDurationNS int64                     `json:"actual_duration_ns"`
+	WallDurationNS   int64                     `json:"wall_duration_ns"`
 	Passed           bool                      `json:"passed"`
+	LoadErrors       []string                  `json:"load_errors,omitempty"`
 	Samples          []soakResourceSample      `json:"samples"`
 	MaxHeapAllocB    uint64                    `json:"max_heap_alloc_bytes"`
 	FinalHeapAllocB  uint64                    `json:"final_heap_alloc_bytes"`
@@ -159,7 +166,7 @@ type soakSentinel struct {
 }
 
 func writeSoakSentinel(ctx context.Context, e *Engine, gen int64) (*soakSentinel, error) {
-	now := time.Now()
+	now := e.opts.Now()
 	tid := model.TraceID{0: 0xde, 1: 0xad, 12: byte(gen >> 24), 13: byte(gen >> 16), 14: byte(gen >> 8), 15: byte(gen)}
 	metricName := fmt.Sprintf("soak.sentinel.gauge.%d", gen)
 	val := float64(gen) + 0.5
@@ -225,23 +232,39 @@ func captureSoakSample(e *Engine, elapsed time.Duration) soakResourceSample {
 	for _, cr := range e.coldSegments {
 		refs += int64(cr.refs.Load())
 	}
+	compacting := len(e.compacting)
 	pendingDeletes := len(e.pendingColdDeletes)
 	e.mu.RUnlock()
 
 	return soakResourceSample{
-		ElapsedNS:          elapsed.Nanoseconds(),
-		HeapAllocBytes:     ms.HeapAlloc,
-		HeapInuseBytes:     ms.HeapInuse,
-		HeapObjects:        ms.HeapObjects,
-		NumGoroutine:       runtime.NumGoroutine(),
-		ActiveMemtableB:    activeMem,
-		FlushingActive:     flushing,
-		ColdDeleteQueueLen: len(e.coldDeleteCh),
-		PendingColdDeletes: pendingDeletes,
-		LocalSegments:      localSegs,
-		ColdSegments:       coldSegs,
-		ActiveSegmentRefs:  refs,
+		ElapsedNS:           elapsed.Nanoseconds(),
+		HeapAllocBytes:      ms.HeapAlloc,
+		HeapInuseBytes:      ms.HeapInuse,
+		HeapObjects:         ms.HeapObjects,
+		NumGoroutine:        runtime.NumGoroutine(),
+		ActiveMemtableB:     activeMem,
+		FlushingActive:      flushing,
+		ColdDeleteQueueLen:  len(e.coldDeleteCh),
+		PendingColdDeletes:  pendingDeletes,
+		LocalSegments:       localSegs,
+		ColdSegments:        coldSegs,
+		ActiveSegmentRefs:   refs,
+		MaintenanceSegments: compacting,
+		Compactions:         e.compactions.Load(),
+		TieredSegments:      e.tieredSegments.Load(),
+		ExpiredSegments:     e.expiredSegments.Load(),
 	}
+}
+
+func writeProfileReport(path string, report any) error {
+	encoded, err := json.MarshalIndent(report, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(encoded, '\n'), 0o644)
 }
 
 func TestMixedLoadSoakProfile(t *testing.T) {
@@ -265,22 +288,28 @@ func TestMixedLoadSoakProfile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Rotation and the run deadline use monotonic timers. Advance data timestamps
+	// and retention by the same elapsed time, even if the host sleeps.
+	epoch := time.Now()
+	now := func() time.Time { return epoch.Add(time.Since(epoch)) }
 	e, err := Open(t.TempDir(), Options{
-		SyncMode:              wal.SyncBatch,
-		SyncInterval:          10 * time.Millisecond,
-		WALSegmentSize:        32 << 10,
-		FlushBytes:            16 << 10,
-		FlushInterval:         25 * time.Millisecond,
-		CompactionMinSegments: 2,
-		CompactionMaxBatch:    4,
-		CompactionMaxLevel:    2,
-		MaintenanceInterval:   25 * time.Millisecond,
-		ColdTierAfter:         150 * time.Millisecond,
-		RetentionDuration:     retention,
-		ObjStore:              coldStore,
-		PublishCatalog:        true,
-		CatalogRetainVersions: 4,
-		CatalogTTL:            time.Hour,
+		Now:                         now,
+		DisableBackgroundCompaction: true,
+		SyncMode:                    wal.SyncBatch,
+		SyncInterval:                10 * time.Millisecond,
+		WALSegmentSize:              32 << 10,
+		FlushBytes:                  16 << 10,
+		FlushInterval:               25 * time.Millisecond,
+		CompactionMinSegments:       2,
+		CompactionMaxBatch:          4,
+		CompactionMaxLevel:          2,
+		MaintenanceInterval:         25 * time.Millisecond,
+		ColdTierAfter:               150 * time.Millisecond,
+		RetentionDuration:           retention,
+		ObjStore:                    coldStore,
+		PublishCatalog:              true,
+		CatalogRetainVersions:       4,
+		CatalogTTL:                  time.Hour,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -292,19 +321,21 @@ func TestMixedLoadSoakProfile(t *testing.T) {
 		}
 	}()
 
-	// Seed an immediately expirable old segment and enforce retention before
-	// seeding the fresh sentinel so compaction cannot merge the two segments
-	// before expiration runs.
-	expiredTS := time.Now().Add(-2 * retention)
+	// Start maintenance only after the explicit retention check. Otherwise a
+	// background pass can tier or expire the seed between Flush and the check.
+	expiredTS := now().Add(-2 * retention)
 	if err := e.WriteSpans(t.Context(), []model.Span{makeTimedSpan(1, expiredTS, "legacy")}); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	if removed, err := e.EnforceRetention(time.Now()); err != nil || removed != 1 {
+	if removed, err := e.EnforceRetention(now()); err != nil || removed != 1 {
 		t.Fatalf("seed EnforceRetention: removed=%d err=%v, want 1", removed, err)
 	}
+
+	e.wg.Add(1)
+	go e.maintenanceLoop()
 
 	var activeSentinel atomic.Pointer[soakSentinel]
 	var sentinelGen atomic.Int64
@@ -338,34 +369,39 @@ func TestMixedLoadSoakProfile(t *testing.T) {
 		Caveat:           "These are proposed gates. In-process soak validates storage concurrency, memory, queue depth, reader cleanup and latency; latency percentiles cover up to the last 8,192 samples per op while count and max cover the full run.",
 	}
 
-	var (
-		wg        sync.WaitGroup
-		writeErrs atomic.Int64
-		readErrs  atomic.Int64
-		samplesMu sync.Mutex
-		samples   []soakResourceSample
-	)
+	var wg sync.WaitGroup
+	var loadMu sync.Mutex
+	var writeErrs, readErrs int
+	ctx, cancel := context.WithTimeout(t.Context(), cfg.Duration)
+	defer cancel()
+
+	recordError := func(counter *int, op string, err error) {
+		if ctx.Err() != nil && !isLoadErr(err) {
+			return
+		}
+		msg := fmt.Sprintf("%s at %s: %v", op, time.Since(start), err)
+		t.Log(msg)
+		loadMu.Lock()
+		defer loadMu.Unlock()
+		*counter++
+		report.LoadErrors = append(report.LoadErrors, msg)
+	}
 
 	defer func() {
 		if cfg.ReportPath != "" {
-			samplesMu.Lock()
-			report.Samples = append([]soakResourceSample(nil), samples...)
-			samplesMu.Unlock()
-			report.ActualDurationNS = time.Since(start).Nanoseconds()
+			end := time.Now()
+			report.ActualDurationNS = end.Sub(start).Nanoseconds()
+			report.WallDurationNS = end.UTC().Sub(report.StartedUTC).Nanoseconds()
 			report.Passed = !t.Failed()
 			report.SentinelRotates = sentinelGen.Load()
 			for name, rec := range lat {
 				report.Latencies[name] = rec.Summary()
 			}
-			if encoded, err := json.MarshalIndent(report, "", "  "); err == nil {
-				_ = os.MkdirAll(filepath.Dir(cfg.ReportPath), 0o755)
-				_ = os.WriteFile(cfg.ReportPath, append(encoded, '\n'), 0o644)
+			if err := writeProfileReport(cfg.ReportPath, report); err != nil {
+				t.Errorf("write soak report %q: %v", cfg.ReportPath, err)
 			}
 		}
 	}()
-
-	ctx, cancel := context.WithTimeout(t.Context(), cfg.Duration)
-	defer cancel()
 
 	// Rotate sentinels well inside the retention window so 1h runs exercise
 	// continuous retention expiration without expiring the active reader target.
@@ -381,9 +417,7 @@ func TestMixedLoadSoakProfile(t *testing.T) {
 			case <-ticker.C:
 				s, err := writeSoakSentinel(ctx, e, sentinelGen.Add(1))
 				if err != nil {
-					if isLoadErr(err) {
-						writeErrs.Add(1)
-					}
+					recordError(&writeErrs, "rotate_sentinel", err)
 					return
 				}
 				activeSentinel.Store(s)
@@ -397,9 +431,7 @@ func TestMixedLoadSoakProfile(t *testing.T) {
 		defer wg.Done()
 		record := func() {
 			s := captureSoakSample(e, time.Since(start))
-			samplesMu.Lock()
-			samples = append(samples, s)
-			samplesMu.Unlock()
+			report.Samples = append(report.Samples, s)
 		}
 		record()
 		ticker := time.NewTicker(cfg.SampleInterval)
@@ -423,7 +455,7 @@ func TestMixedLoadSoakProfile(t *testing.T) {
 			defer wg.Done()
 			services := []string{"gateway", "checkout", "payments", "inventory"}
 			for seq := 1; ctx.Err() == nil; seq++ {
-				ts := time.Now().UnixNano()
+				ts := now().UnixNano()
 				tid := model.TraceID{0: byte(worker + 1), 1: byte(seq >> 16), 2: byte(seq >> 8), 3: byte(seq), 15: 0x22}
 				spans := make([]model.Span, 8)
 				for i := range spans {
@@ -444,9 +476,7 @@ func TestMixedLoadSoakProfile(t *testing.T) {
 				}
 				t0 := time.Now()
 				if err := e.WriteSpans(ctx, spans); err != nil {
-					if isLoadErr(err) {
-						writeErrs.Add(1)
-					}
+					recordError(&writeErrs, "write_spans", err)
 					return
 				}
 				lat["write_spans"].Record(time.Since(t0))
@@ -461,9 +491,7 @@ func TestMixedLoadSoakProfile(t *testing.T) {
 					ServiceName:  spans[0].ServiceName,
 					Body:         "soak log batch",
 				}}); err != nil {
-					if isLoadErr(err) {
-						writeErrs.Add(1)
-					}
+					recordError(&writeErrs, "write_logs", err)
 					return
 				}
 				lat["write_logs"].Record(time.Since(t1))
@@ -476,9 +504,7 @@ func TestMixedLoadSoakProfile(t *testing.T) {
 					Value:       float64(seq%100) + 0.5,
 					Type:        model.MetricGauge,
 				}}); err != nil {
-					if isLoadErr(err) {
-						writeErrs.Add(1)
-					}
+					recordError(&writeErrs, "write_metrics", err)
 					return
 				}
 				lat["write_metrics"].Record(time.Since(t2))
@@ -502,13 +528,11 @@ func TestMixedLoadSoakProfile(t *testing.T) {
 					got, err := e.FindTraceContext(ctx, sent.TraceID)
 					lat["read_trace"].Record(time.Since(t0))
 					if err != nil {
-						if isLoadErr(err) {
-							readErrs.Add(1)
-						}
+						recordError(&readErrs, "read_trace", err)
 						return
 					}
 					if len(got) != 1 {
-						readErrs.Add(1)
+						recordError(&readErrs, "read_trace", fmt.Errorf("sentinel %s: got %d spans, want 1", sent.MetricName, len(got)))
 						return
 					}
 				case 1:
@@ -516,22 +540,18 @@ func TestMixedLoadSoakProfile(t *testing.T) {
 					_, err := e.CountSpansContext(ctx, 0, 0, &errExpr)
 					lat["read_span_query"].Record(time.Since(t0))
 					if err != nil {
-						if isLoadErr(err) {
-							readErrs.Add(1)
-						}
+						recordError(&readErrs, "read_span_query", err)
 						return
 					}
 					t1 := time.Now()
 					logs, err := e.FindTraceLogsContext(ctx, sent.TraceID)
 					lat["read_logs"].Record(time.Since(t1))
 					if err != nil {
-						if isLoadErr(err) {
-							readErrs.Add(1)
-						}
+						recordError(&readErrs, "read_logs", err)
 						return
 					}
 					if len(logs) != 1 {
-						readErrs.Add(1)
+						recordError(&readErrs, "read_logs", fmt.Errorf("sentinel %s: got %d logs, want 1", sent.MetricName, len(logs)))
 						return
 					}
 				case 2:
@@ -546,13 +566,11 @@ func TestMixedLoadSoakProfile(t *testing.T) {
 					})
 					lat["read_metrics"].Record(time.Since(t0))
 					if err != nil {
-						if isLoadErr(err) {
-							readErrs.Add(1)
-						}
+						recordError(&readErrs, "read_metrics", err)
 						return
 					}
 					if !foundSentinel {
-						readErrs.Add(1)
+						recordError(&readErrs, "read_metrics", fmt.Errorf("missing %s=%g", sent.MetricName, sent.Value))
 						return
 					}
 				}
@@ -564,18 +582,18 @@ func TestMixedLoadSoakProfile(t *testing.T) {
 	wg.Wait()
 	actualDuration := time.Since(start)
 
-	if writeErrs.Load() != 0 || readErrs.Load() != 0 {
-		t.Fatalf("soak load errors: write=%d read=%d", writeErrs.Load(), readErrs.Load())
+	if writeErrs != 0 || readErrs != 0 {
+		t.Errorf("soak load errors: write=%d read=%d", writeErrs, readErrs)
 	}
 	st := e.Stats()
 	if st.WALErrors != 0 || st.FlushErrors != 0 || st.CompactionErrors != 0 || st.TierErrors != 0 || st.RetentionErrors != 0 {
-		t.Fatalf("engine error stats under soak: %+v", st)
+		t.Errorf("engine error stats under soak: %+v", st)
 	}
 	if st.Compactions == 0 || st.TieredSegments == 0 {
-		t.Fatalf("expected compactions and cold tiering during soak, got %+v", st)
+		t.Errorf("expected compactions and cold tiering during soak, got %+v", st)
 	}
 	if st.ExpiredSegments == 0 {
-		t.Fatalf("expected retention expiration during soak, got %+v", st)
+		t.Errorf("expected retention expiration during soak, got %+v", st)
 	}
 
 	// Capture segment reader pointers before Close so we can verify zero leaked refs after Close.
@@ -585,7 +603,7 @@ func TestMixedLoadSoakProfile(t *testing.T) {
 	e.mu.RUnlock()
 
 	if err := e.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
+		t.Errorf("Close: %v", err)
 	}
 	closed = true
 
@@ -597,7 +615,7 @@ func TestMixedLoadSoakProfile(t *testing.T) {
 		postCloseRefs += int64(cr.refs.Load())
 	}
 	if postCloseRefs != 0 {
-		t.Fatalf("post-close leaked segment refs = %d, want 0", postCloseRefs)
+		t.Errorf("post-close leaked segment refs = %d, want 0", postCloseRefs)
 	}
 
 	runtime.GC()
@@ -609,8 +627,7 @@ func TestMixedLoadSoakProfile(t *testing.T) {
 	report.Compactions = st.Compactions
 	report.TieredSegments = st.TieredSegments
 	report.ExpiredSegments = st.ExpiredSegments
-	samplesMu.Lock()
-	for _, s := range samples {
+	for _, s := range report.Samples {
 		if s.HeapAllocBytes > report.MaxHeapAllocB {
 			report.MaxHeapAllocB = s.HeapAllocBytes
 		}
@@ -624,10 +641,9 @@ func TestMixedLoadSoakProfile(t *testing.T) {
 			report.MaxMemtableB = s.ActiveMemtableB
 		}
 	}
-	samplesMu.Unlock()
 
 	t.Logf("soak duration=%s samples=%d compactions=%d tiered=%d expired=%d max_heap=%dB final_heap=%dB max_goroutines=%d",
-		actualDuration, len(samples), st.Compactions, st.TieredSegments, st.ExpiredSegments,
+		actualDuration, len(report.Samples), st.Compactions, st.TieredSegments, st.ExpiredSegments,
 		report.MaxHeapAllocB, report.FinalHeapAllocB, report.MaxGoroutines)
 }
 
@@ -657,5 +673,144 @@ func TestSoakLatencySummaryAndConfig(t *testing.T) {
 	sum := rec.Summary()
 	if sum.Count != 100 || sum.MaxNS != int64(100*time.Millisecond) || sum.P50NS < int64(49*time.Millisecond) || sum.P95NS < int64(94*time.Millisecond) || sum.P99NS < int64(98*time.Millisecond) {
 		t.Fatalf("unexpected latency summary: %+v", sum)
+	}
+}
+
+func TestSoakLatencyFirstWrap(t *testing.T) {
+	var rec latencyRecorder
+	for i := 1; i <= maxLatencySamples+1; i++ {
+		rec.Record(time.Duration(i))
+	}
+	if len(rec.samples) != maxLatencySamples || rec.samples[0] != maxLatencySamples+1 || rec.samples[1] != 2 {
+		t.Fatalf("after first wrap: len=%d first two=%v", len(rec.samples), rec.samples[:2])
+	}
+}
+
+func TestSoakSentinelUsesRetentionClock(t *testing.T) {
+	// Separate the retention clock from wall time by more than a retention
+	// window. Mixing the clocks expires all three signals before rotation.
+	now := time.Now().Add(time.Hour)
+	const retention = 2 * time.Minute
+	store, err := objstore.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := Open(t.TempDir(), Options{
+		Now:                         func() time.Time { return now },
+		RetentionDuration:           retention,
+		ColdTierAfter:               time.Second,
+		ObjStore:                    store,
+		DisableBackgroundCompaction: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	sent, err := writeSoakSentinel(t.Context(), e, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	beforeRotation := now.Add(retention / 4)
+	if n, err := e.TierColdSegments(t.Context(), beforeRotation); err != nil || n != 1 {
+		t.Fatalf("tiered=%d err=%v", n, err)
+	}
+	if n, err := e.EnforceRetention(beforeRotation); err != nil || n != 0 {
+		t.Errorf("expired before rotation=%d err=%v", n, err)
+	}
+	if got, err := e.FindTraceContext(t.Context(), sent.TraceID); err != nil || len(got) != 1 {
+		t.Errorf("sentinel spans=%d err=%v", len(got), err)
+	}
+	if got, err := e.FindTraceLogsContext(t.Context(), sent.TraceID); err != nil || len(got) != 1 {
+		t.Errorf("sentinel logs=%d err=%v", len(got), err)
+	}
+	found := false
+	if err := e.ScanMetrics(func(m model.MetricPoint) bool {
+		found = m.Name == sent.MetricName && m.Value == sent.Value
+		return !found
+	}); err != nil || !found {
+		t.Errorf("sentinel metric found=%t err=%v", found, err)
+	}
+	if n, err := e.EnforceRetention(now.Add(2 * retention)); err != nil || n != 1 {
+		t.Errorf("expired after retention=%d err=%v", n, err)
+	}
+}
+
+func TestSoakReadErrorsReleaseViews(t *testing.T) {
+	store, err := objstore.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := Open(t.TempDir(), Options{
+		ColdTierAfter:               time.Minute,
+		ObjStore:                    store,
+		DisableBackgroundCompaction: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	ctx := t.Context()
+	sent, err := writeSoakSentinel(ctx, e, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := e.TierColdSegments(ctx, time.Now().Add(time.Hour)); err != nil || n != 1 {
+		t.Fatalf("tiered=%d err=%v", n, err)
+	}
+	if _, err := writeSoakSentinel(ctx, e, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	cold, local := e.coldSegments[0], e.segments[0]
+	if err := store.Delete(ctx, cold.manifestSeg.ObjectKey); err != nil {
+		t.Fatal(err)
+	}
+	check := func(op string, err error) {
+		t.Helper()
+		if !errors.Is(err, objstore.ErrNotFound) {
+			t.Errorf("%s: got %v, want missing cold object", op, err)
+		}
+		if local.refs.Load() != 1 || cold.refs.Load() != 1 {
+			t.Errorf("%s: local refs=%d cold refs=%d, want one manager each", op, local.refs.Load(), cold.refs.Load())
+		}
+	}
+	_, err = e.FindTraceContext(ctx, sent.TraceID)
+	check("trace", err)
+	expr := index.Eq("status", "error")
+	_, err = e.CountSpansContext(ctx, 0, 0, &expr)
+	check("count", err)
+	_, err = e.FindTraceLogsContext(ctx, sent.TraceID)
+	check("logs", err)
+	check("metrics", e.ScanMetrics(func(model.MetricPoint) bool { return true }))
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if local.refs.Load() != 0 || cold.refs.Load() != 0 {
+		t.Fatalf("refs after close: local=%d cold=%d", local.refs.Load(), cold.refs.Load())
+	}
+}
+
+func TestWriteProfileReport(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "nested", "profile.json")
+	if err := writeProfileReport(path, soakProfileReport{Passed: true}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || !json.Valid(data) {
+		t.Fatalf("read profile: data=%s err=%v", data, err)
+	}
+	for _, invalid := range []string{dir, filepath.Join(path, "child.json")} {
+		if err := writeProfileReport(invalid, recoveryProfileReport{}); err == nil {
+			t.Errorf("writeProfileReport(%q) succeeded", invalid)
+		}
 	}
 }

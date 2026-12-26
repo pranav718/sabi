@@ -14,6 +14,20 @@ import (
 	"github.com/pranav718/sabi/internal/bench/replay"
 )
 
+func recordRun(ctx context.Context, spec RunSpec, ref Reference, run func(context.Context, RunSpec, Reference, *RunRecord) error) RunRecord {
+	rec := RunRecord{
+		Target: spec.Target, Protocol: spec.Protocol, Sync: spec.Sync, Durability: spec.Durability,
+		AckDurability: spec.AckDurability, StorageDurability: spec.StorageDurability,
+		Iteration: spec.Iteration, Sequence: spec.Sequence, StartedUTC: time.Now().UTC(),
+	}
+	err := run(ctx, spec, ref, &rec)
+	rec.Valid = err == nil
+	if err != nil {
+		rec.Failure = err.Error()
+	}
+	return rec
+}
+
 func selectedProtocols(protocol string) []string {
 	switch protocol {
 	case "all":

@@ -246,20 +246,8 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func (d *sabiDriver) Run(ctx context.Context, spec RunSpec, ref Reference) (rec RunRecord) {
-	rec = RunRecord{
-		Target: spec.Target, Protocol: spec.Protocol, Sync: spec.Sync, Durability: spec.Durability,
-		AckDurability: spec.AckDurability, StorageDurability: spec.StorageDurability,
-		Iteration: spec.Iteration, Sequence: spec.Sequence, StartedUTC: time.Now().UTC(),
-	}
-	err := d.run(ctx, spec, ref, &rec)
-	if err != nil {
-		rec.Valid = false
-		rec.Failure = err.Error()
-	} else {
-		rec.Valid = true
-	}
-	return rec
+func (d *sabiDriver) Run(ctx context.Context, spec RunSpec, ref Reference) RunRecord {
+	return recordRun(ctx, spec, ref, d.run)
 }
 
 func (d *sabiDriver) run(ctx context.Context, spec RunSpec, ref Reference, rec *RunRecord) (retErr error) {

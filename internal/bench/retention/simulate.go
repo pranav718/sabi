@@ -960,12 +960,12 @@ func selectBucketStep(minTime, maxTime int64) (string, bool) {
 }
 
 func validateOutputDir(outDir, srcDir string) error {
-	resolvedOut, err := evalSymlinksExisting(outDir)
+	resolvedOut, err := objstore.ResolveLocalRoot(outDir)
 	if err != nil {
 		return fmt.Errorf("resolve OutputDir: %w", err)
 	}
 	if srcDir != "" {
-		resolvedSrc, err := evalSymlinksExisting(srcDir)
+		resolvedSrc, err := objstore.ResolveLocalRoot(srcDir)
 		if err != nil {
 			return fmt.Errorf("resolve SourceDir: %w", err)
 		}
@@ -984,31 +984,4 @@ func validateOutputDir(outDir, srcDir string) error {
 		return fmt.Errorf("inspect OutputDir: %w", err)
 	}
 	return nil
-}
-
-func evalSymlinksExisting(path string) (string, error) {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
-	}
-	var tail []string
-	cur := abs
-	for {
-		resolved, err := filepath.EvalSymlinks(cur)
-		if err == nil {
-			for i := len(tail) - 1; i >= 0; i-- {
-				resolved = filepath.Join(resolved, tail[i])
-			}
-			return filepath.Clean(resolved), nil
-		}
-		if !os.IsNotExist(err) {
-			return "", err
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return abs, nil
-		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
-	}
 }
