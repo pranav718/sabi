@@ -18,9 +18,6 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Vet
-        run: go vet ./...
-
       - name: Short PR test suite with race detector
         env:
           SABI_DEPLOY_DOCKER_SMOKE: "1"
@@ -29,8 +26,23 @@ jobs:
       - name: Oversized metric attribute compaction regression
         run: go test -race -count=1 ./internal/storage -run '^TestCompactionSplitsOversizedMetricAttributes$'
 
+  vet-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          # Keep this job's cache separate from the race build.
+          cache-dependency-path: |
+            go.mod
+            go.sum
+
+      - name: Vet
+        run: go vet ./...
+
       - name: Build static binaries
-        run: |
-          CGO_ENABLED=0 go build -o /dev/null ./cmd/sabi
-          CGO_ENABLED=0 go build -o /dev/null ./cmd/bench-replay
-          CGO_ENABLED=0 go build -o /dev/null ./cmd/bench-compare
+        run: CGO_ENABLED=0 go build -o "$RUNNER_TEMP/" ./cmd/sabi ./cmd/bench-replay ./cmd/bench-compare
