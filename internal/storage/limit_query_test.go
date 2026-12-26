@@ -214,3 +214,30 @@ func TestQueryViewPreservesArchiveChecks(t *testing.T) {
 		t.Fatalf("expected archive expiry, got %v", err)
 	}
 }
+
+func TestRecentRootsTiesAtLimit(t *testing.T) {
+	e := &Engine{active: NewMemtable()}
+	var spans []model.Span
+	for i := 100; i > 0; i-- {
+		spans = append(spans, model.Span{TraceID: model.TraceID{byte(i)}, StartTime: 10})
+	}
+	// An older duplicate must not displace the first root. A later one moves
+	// a formerly excluded ID to the front without consuming an extra slot.
+	spans = append(spans, model.Span{TraceID: model.TraceID{1}, StartTime: 9}, model.Span{TraceID: model.TraceID{100}, StartTime: 11})
+	e.active.InsertSpans(1, spans)
+	for _, limit := range []int{0, 1, 20, 100} {
+		got, limited, err := e.RecentTraceIDsContext(t.Context(), model.Span{StartTime: 12}, 1, limit)
+		if err != nil || len(got) != limit || limited != (limit < 100) {
+			t.Fatalf("limit %d: %d IDs, limited=%v, err=%v", limit, len(got), limited, err)
+		}
+		for i, id := range got {
+			want := byte(i)
+			if i == 0 {
+				want = 100
+			}
+			if id != (model.TraceID{want}) {
+				t.Fatalf("limit %d, position %d: got %v, want %d", limit, i, id, want)
+			}
+		}
+	}
+}
