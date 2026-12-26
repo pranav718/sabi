@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -267,14 +268,28 @@ func writeProfileReport(path string, report any) error {
 	return os.WriteFile(path, append(encoded, '\n'), 0o644)
 }
 
-func TestMixedLoadSoakProfile(t *testing.T) {
+func registerSoakCleanup(t *testing.T, path string, report *soakProfileReport) {
+	// Cleanups run in reverse order. Write the verdict after all assertions,
+	// including the goroutine check, even when an earlier cleanup fails.
+	if path != "" {
+		t.Cleanup(func() {
+			report.Passed = !t.Failed()
+			if err := writeProfileReport(path, report); err != nil {
+				t.Errorf("write soak report %q: %v", path, err)
+			}
+		})
+	}
 	ignore := goleak.IgnoreCurrent()
 	t.Cleanup(func() { goleak.VerifyNone(t, ignore) })
+}
 
+func TestMixedLoadSoakProfile(t *testing.T) {
 	cfg, err := loadSoakConfig(testing.Short())
 	if err != nil {
 		t.Fatal(err)
 	}
+	var report soakProfileReport
+	registerSoakCleanup(t, cfg.ReportPath, &report)
 
 	// Keep retention active so old segments expire continuously on 1h runs while
 	// rotating sentinels stay well within the retention window.
@@ -359,7 +374,7 @@ func TestMixedLoadSoakProfile(t *testing.T) {
 	}
 
 	start := time.Now()
-	report := soakProfileReport{
+	report = soakProfileReport{
 		Go:               runtime.Version(),
 		OS:               runtime.GOOS,
 		Arch:             runtime.GOARCH,
@@ -392,13 +407,9 @@ func TestMixedLoadSoakProfile(t *testing.T) {
 			end := time.Now()
 			report.ActualDurationNS = end.Sub(start).Nanoseconds()
 			report.WallDurationNS = end.UTC().Sub(report.StartedUTC).Nanoseconds()
-			report.Passed = !t.Failed()
 			report.SentinelRotates = sentinelGen.Load()
 			for name, rec := range lat {
 				report.Latencies[name] = rec.Summary()
-			}
-			if err := writeProfileReport(cfg.ReportPath, report); err != nil {
-				t.Errorf("write soak report %q: %v", cfg.ReportPath, err)
 			}
 		}
 	}()
@@ -795,6 +806,36 @@ func TestSoakReadErrorsReleaseViews(t *testing.T) {
 	}
 	if local.refs.Load() != 0 || cold.refs.Load() != 0 {
 		t.Fatalf("refs after close: local=%d cold=%d", local.refs.Load(), cold.refs.Load())
+	}
+}
+
+func TestSoakReportIncludesCleanupFailure(t *testing.T) {
+	const helper = "SABI_TEST_SOAK_CLEANUP_REPORT"
+	if path := os.Getenv(helper); path != "" {
+		// Keep a goroutine alive through VerifyNone, then release it before exit.
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		t.Cleanup(func() {
+			close(stop)
+			wg.Wait()
+		})
+		registerSoakCleanup(t, path, &soakProfileReport{})
+		wg.Go(func() { <-stop })
+		return
+	}
+	path := filepath.Join(t.TempDir(), "report.json")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestSoakReportIncludesCleanupFailure$")
+	cmd.Env = append(os.Environ(), helper+"="+path)
+	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "found unexpected goroutines") {
+		t.Fatalf("expected cleanup failure, got %v: %s", err, out)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := soakProfileReport{Passed: true}
+	if err := json.Unmarshal(data, &report); err != nil || report.Passed {
+		t.Fatalf("expected failed soak report: %s, err=%v", data, err)
 	}
 }
 

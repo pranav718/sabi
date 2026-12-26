@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"sync"
 	"testing"
+	"testing/synctest"
 
 	"github.com/pranav718/sabi/internal/model"
 )
@@ -51,16 +52,16 @@ func TestMemtableTraceLookup(t *testing.T) {
 	}
 }
 
-// Cancel on the first check after indexing begins, without a timing race.
-type cancelDuringIndex struct {
+// Run the hook at chunk boundaries without a timing race.
+type indexProgressContext struct {
 	context.Context
-	cancel context.CancelFunc
-	mem    *Memtable
+	onChunk func()
+	mem     *Memtable
 }
 
-func (ctx cancelDuringIndex) Err() error {
+func (ctx indexProgressContext) Err() error {
 	if idx := ctx.mem.traces; idx != nil && len(idx.prev) > 0 {
-		ctx.cancel()
+		ctx.onChunk()
 	}
 	return ctx.Context.Err()
 }
@@ -83,7 +84,7 @@ func TestMemtableTraceIndexResumesAfterCancellation(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	got, err := mem.appendTrace(cancelDuringIndex{ctx, cancel, mem}, nil, id, 0)
+	got, err := mem.appendTrace(indexProgressContext{ctx, cancel, mem}, nil, id, 0)
 	if got != nil || !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled during lookup: got %d spans, err=%v", len(got), err)
 	}
@@ -97,6 +98,42 @@ func TestMemtableTraceIndexResumesAfterCancellation(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("resumed lookup: got %d spans, want %d in insertion order, err=%v", len(got), len(want), err)
 	}
+}
+
+func TestMemtableTraceWaiterCancelsDuringBuild(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mem := NewMemtable()
+		mem.InsertSpans(1, make([]model.Span, 4096))
+		resume := make(chan struct{})
+		builder := indexProgressContext{t.Context(), func() { <-resume }, mem}
+		done := make(chan error, 1)
+		go func() {
+			_, err := mem.appendTrace(builder, nil, model.TraceID{1}, 0)
+			done <- err
+		}()
+		synctest.Wait() // Builder is paused after the first chunk.
+		ctx, cancel := context.WithCancel(t.Context())
+		waiter := make(chan error, 1)
+		go func() {
+			_, err := mem.appendTrace(ctx, nil, model.TraceID{1}, 0)
+			waiter <- err
+		}()
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-waiter:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("waiter: %v", err)
+			}
+		default:
+			t.Error("canceled waiter still blocked on the builder")
+		}
+		close(resume)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestMemtableConcurrentTraceSnapshots(t *testing.T) {
