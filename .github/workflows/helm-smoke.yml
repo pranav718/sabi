@@ -1,0 +1,94 @@
+name: Helm persistence smoke test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  helm-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Build Sabi and install the chart in kind
+        run: |
+          helm lint ./deploy/helm/sabi
+          docker build -t sabi:smoke .
+          kind create cluster --name sabi --wait 2m
+          kind load docker-image sabi:smoke --name sabi
+          helm install sabi ./deploy/helm/sabi --wait --timeout 3m \
+            --set image.repository=sabi --set image.tag=smoke --set image.pullPolicy=Never
+
+      - name: Verify the checkout trace survives pod replacement
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The Service proxy follows the replacement pod when its endpoint becomes ready.
+          kubectl proxy --port=8001 &
+          proxy_pid=$!
+          trap 'kill "$proxy_pid" || true' EXIT
+          services=http://127.0.0.1:8001/api/v1/namespaces/default/services
+          api=$services/http:sabi:http/proxy
+          otlp=$services/http:sabi:otlp-http/proxy
+          selector=app.kubernetes.io/instance=sabi
+
+          check_health() {
+            curl -fsS --max-time 5 --retry 10 --retry-delay 1 --retry-all-errors "$api/healthz" |
+              jq -e '.status == "ok"'
+          }
+          current_pod() {
+            kubectl get pods -l "$selector" -o json |
+              jq -er '.items | select(length == 1) | .[0] |
+                select(any(.spec.volumes[]; .persistentVolumeClaim.claimName == "sabi-data")) | .metadata.name'
+          }
+          bound_volume() {
+            kubectl get pvc sabi-data -o json |
+              jq -er 'select(.status.phase == "Bound") | [.metadata.uid, .spec.volumeName] | @tsv'
+          }
+
+          go build -o "$RUNNER_TEMP/checkout-demo" ./examples/checkout-demo
+          pod=$(current_pod)
+          volume=$(bound_volume)
+          check_health
+          demo=$("$RUNNER_TEMP/checkout-demo" --mode=nplus1 --otlp-http "$otlp")
+          echo "$demo"
+          [[ $demo =~ trace_id=([0-9a-f]{32}) ]]
+          trace_id=${BASH_REMATCH[1]}
+          trace_url=$api/api/traces/$trace_id
+          curl -fsS --max-time 10 "$trace_url" | jq -S . > before.json
+          jq -e --arg id "$trace_id" '
+            .trace_id == $id and .total_spans == 13 and (.roots | length == 1) and
+            .roots[0].name == "POST /checkout" and
+            (.roots[0].children | length == 12 and all(.name == "SELECT order") and
+              (map(.span_id) | unique | length == 12))
+          ' before.json
+
+          kubectl delete pod "$pod" --wait --timeout=90s
+          kubectl wait pod -l "$selector" --for=create --timeout=60s
+          kubectl wait pod -l "$selector" --for=condition=Ready --timeout=2m
+          replacement=$(current_pod)
+          [[ "$pod" != "$replacement" && "$volume" == "$(bound_volume)" ]]
+          check_health
+          curl -fsS --max-time 10 "$trace_url" | jq -S . > after.json
+          diff -u before.json after.json
+          echo "Verified 13 spans for $trace_id on $pod and $replacement with PVC and volume $volume"
+
+      - name: Show cluster diagnostics on failure
+        if: failure()
+        run: |
+          kubectl get pods,services,pvc,pv -o wide
+          kubectl get events --sort-by=.metadata.creationTimestamp
+          kubectl logs deployment/sabi --tail=100
+
+      - name: Remove the test cluster
+        if: always()
+        run: kind delete cluster --name sabi

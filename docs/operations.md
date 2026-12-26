@@ -69,6 +69,8 @@ Alert rule fields supported in `--alerts-config` JSON (`{"rules": [...]}`):
 - `auth.existingSecret` (`SABI_AUTH_TOKEN`) and `tls.existingSecret` (`tls.crt` and `tls.key` mounted at `/etc/sabi-tls`, switching liveness/readiness probes and `ServiceMonitor` to `HTTPS`).
 - Optional `alerts.enabled=true` ConfigMap and `metrics.serviceMonitor.enabled=true` (`monitoring.coreos.com/v1` `ServiceMonitor` scraping `/metrics` with Bearer token auth when configured).
 
+To check persistence before a release, run the [Helm persistence smoke test](../.github/workflows/helm-smoke.yml) from GitHub Actions or use `gh workflow run helm-smoke.yml --ref main`. The workflow installs the chart in a temporary kind cluster, sends a checkout trace over OTLP/HTTP, and deletes the pod. It checks that the replacement pod becomes healthy, mounts the same volume, and returns the same 13 spans.
+
 ## 2. Security
 
 ### Authentication
