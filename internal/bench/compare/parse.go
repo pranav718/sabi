@@ -162,17 +162,6 @@ func asFloat64(v any) (float64, error) {
 	}
 }
 
-func asInt64Value(v any, what string) (int64, error) {
-	f, err := asFloat64(v)
-	if err != nil {
-		return 0, fmt.Errorf("%s: %w", what, err)
-	}
-	if math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) || f < math.MinInt64 || f > math.MaxInt64 {
-		return 0, fmt.Errorf("%s: non-integer value %v", what, f)
-	}
-	return int64(f), nil
-}
-
 // otlpAnyValueString returns the string value of an OTLP AnyValue object.
 func otlpAnyValueString(v any) (string, bool) {
 	m, ok := v.(map[string]any)
