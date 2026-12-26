@@ -666,7 +666,19 @@ func (e *Engine) FindTraceLimitContext(ctx context.Context, traceID model.TraceI
 	for _, matched := range coldBatches {
 		out = append(out, matched...)
 	}
-	for _, sr := range segs {
+	view := localTraceView{segs, flushing, active, e.archiveSummary}
+	return view.appendTrace(ctx, out, traceID, limit, remaining)
+}
+
+// Single and batched lookups share the indexed local and in-memory paths.
+type localTraceView struct {
+	segments         []*SegmentReader
+	flushing, active *Memtable
+	summary          *ArchiveSummary
+}
+
+func (v localTraceView) appendTrace(ctx context.Context, out []model.Span, traceID model.TraceID, limit int, remaining *atomic.Int64) ([]model.Span, error) {
+	for _, sr := range v.segments {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -676,10 +688,11 @@ func (e *Engine) FindTraceLimitContext(ctx context.Context, traceID model.TraceI
 		}
 		out = append(out, matched...)
 	}
-	for _, mem := range []*Memtable{flushing, active} {
+	for _, mem := range []*Memtable{v.flushing, v.active} {
 		if mem == nil {
 			continue
 		}
+		var err error
 		out, err = mem.appendTrace(ctx, out, traceID, limit)
 		if err != nil {
 			return nil, err
@@ -688,8 +701,8 @@ func (e *Engine) FindTraceLimitContext(ctx context.Context, traceID model.TraceI
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if len(out) == 0 && e.archiveSummary != nil && !traceID.IsZero() {
-		if omitted, uncertain := e.archiveSummary.TraceStatus(traceID); omitted {
+	if len(out) == 0 && v.summary != nil && !traceID.IsZero() {
+		if omitted, uncertain := v.summary.TraceStatus(traceID); omitted {
 			return nil, ErrTraceSummarized
 		} else if uncertain {
 			return nil, ErrTraceUncertainInSummary

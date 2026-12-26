@@ -145,26 +145,6 @@ func (s *Server) baselineCandidates(ctx context.Context, root model.Span, since 
 	if err != nil {
 		return nil, false, err
 	}
-	remaining := 2 * maxExplainSpans
-	var candidates [][]model.Span
-	for _, id := range ids {
-		if remaining == 0 {
-			limited = true
-			break
-		}
-		limit := min(remaining, maxExplainSpans)
-		spans, err := s.engine.FindTraceLimitContext(ctx, id, limit)
-		switch {
-		case errors.Is(err, storage.ErrTraceLimit):
-			limited = true
-			remaining -= limit
-			continue
-		case err != nil:
-			return nil, false, err
-		default:
-			remaining -= len(spans)
-		}
-		candidates = append(candidates, spans)
-	}
-	return candidates, limited, nil
+	candidates, truncated, err := s.engine.FindTraceCandidatesContext(ctx, ids, maxExplainSpans, 2*maxExplainSpans)
+	return candidates, limited || truncated, err
 }
