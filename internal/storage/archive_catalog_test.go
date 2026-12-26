@@ -570,6 +570,61 @@ func TestArchiveCatalogVersionPruningAndTTL(t *testing.T) {
 	}
 }
 
+func TestArchiveCatalogPruneRetriesInterruptedGeneration(t *testing.T) {
+	ctx := t.Context()
+	local, err := objstore.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &catalogHookStore{Store: local}
+	e, err := Open(t.TempDir(), Options{
+		ObjStore: store, CatalogRetainVersions: 1, DisableBackgroundCompaction: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	for range 2 {
+		if _, err := e.PublishArchiveCatalog(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	id := e.StoreID()
+	pointer := ArchiveCatalogPointerVersionKey(id, 1)
+	summary := ArchiveSummaryVersionKey(id, 1)
+	catalog := ArchiveCatalogVersionKey(id, 1)
+	if err := store.Put(ctx, summary, strings.NewReader("{}"), 2); err != nil {
+		t.Fatal(err)
+	}
+	interrupted := errors.New("interrupted summary delete")
+	store.onDelete = func(_ context.Context, key string) error {
+		if key == summary {
+			return interrupted
+		}
+		return nil
+	}
+	if _, err := e.EnforceRetention(time.Now()); !errors.Is(err, interrupted) {
+		t.Fatalf("first prune: %v", err)
+	}
+	if _, err := store.Stat(ctx, pointer); !errors.Is(err, objstore.ErrNotFound) {
+		t.Fatalf("version pointer should already be gone: %v", err)
+	}
+	for _, key := range []string{summary, catalog} {
+		if _, err := store.Stat(ctx, key); err != nil {
+			t.Fatalf("missing %s before retry: %v", key, err)
+		}
+	}
+	store.onDelete = nil
+	if _, err := e.EnforceRetention(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{pointer, summary, catalog} {
+		if _, err := store.Stat(ctx, key); !errors.Is(err, objstore.ErrNotFound) {
+			t.Errorf("expected %s gone after retry: %v", key, err)
+		}
+	}
+}
+
 func TestArchiveCatalogDisabledLeavesObjStoreUntouched(t *testing.T) {
 	dir := t.TempDir()
 	store, err := objstore.NewLocalStore(t.TempDir())

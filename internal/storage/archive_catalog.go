@@ -563,13 +563,6 @@ func (e *Engine) pruneArchiveCatalogVersionsLocked(ctx context.Context, now time
 	}
 
 	var firstErr error
-	deleteVersion := func(key string) {
-		if err := e.opts.ObjStore.Delete(ctx, key); err != nil && !errors.Is(err, objstore.ErrNotFound) {
-			if firstErr == nil {
-				firstErr = err
-			}
-		}
-	}
 	deleteSafeVersion := func(v versionObj) {
 		latestPtr, ptrErr := readArchivePointer(ctx, e.opts.ObjStore, e.storeID)
 		if ptrErr != nil {
@@ -581,9 +574,20 @@ func (e *Engine) pruneArchiveCatalogVersionsLocked(ctx context.Context, now time
 		if v.gen == latestPtr.Generation || v.gen >= activeGen {
 			return
 		}
-		deleteVersion(v.key)
-		deleteVersion(ArchiveCatalogPointerVersionKey(e.storeID, v.gen))
-		deleteVersion(ArchiveSummaryVersionKey(e.storeID, v.gen))
+		// Pruning discovers generations by catalog key. Keep it until both
+		// companion objects are gone so an interrupted prune can be retried.
+		for _, key := range []string{
+			ArchiveCatalogPointerVersionKey(e.storeID, v.gen),
+			ArchiveSummaryVersionKey(e.storeID, v.gen),
+			v.key,
+		} {
+			if err := e.opts.ObjStore.Delete(ctx, key); err != nil && !errors.Is(err, objstore.ErrNotFound) {
+				if firstErr == nil {
+					firstErr = err
+				}
+				return
+			}
+		}
 	}
 
 	for _, v := range superseded[keepByCount:] {
