@@ -2,8 +2,6 @@ name: Helm persistence smoke test
 
 on:
   workflow_dispatch:
-  push:
-    branches: [ci/helm-persistence-smoke]
 
 permissions:
   contents: read
@@ -57,10 +55,11 @@ jobs:
               jq -er 'select(.status.phase == "Bound") | [.metadata.uid, .spec.volumeName] | @tsv'
           }
 
-          check_health
+          go build -o "$RUNNER_TEMP/checkout-demo" ./examples/checkout-demo
           pod=$(current_pod)
           volume=$(bound_volume)
-          demo=$(go run ./examples/checkout-demo --mode=nplus1 --otlp-http "$otlp")
+          check_health
+          demo=$("$RUNNER_TEMP/checkout-demo" --mode=nplus1 --otlp-http "$otlp")
           echo "$demo"
           [[ $demo =~ trace_id=([0-9a-f]{32}) ]]
           trace_id=${BASH_REMATCH[1]}
