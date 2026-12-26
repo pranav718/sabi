@@ -1,13 +1,18 @@
 package storage
 
 import (
+	"bytes"
+	"io"
 	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"testing"
 	"time"
 
 	"github.com/pranav718/sabi/internal/index"
 	"github.com/pranav718/sabi/internal/model"
+	"github.com/pranav718/sabi/internal/objstore"
 )
 
 func BenchmarkSparseCandidates(b *testing.B) {
@@ -34,14 +39,40 @@ func BenchmarkSparseCandidates(b *testing.B) {
 			b.Fatalf("unexpected traces: %d, limited=%v, err=%v", len(got), limited, err)
 		}
 	}
+	// The index and footer are warm. Serve the exact same object via the S3
+	// client so the counters include HTTP attempts and response bodies.
+	f, err := store.Get(b.Context(), cr.manifestSeg.ObjectKey)
+	if err != nil {
+		b.Fatal(err)
+	}
+	data, err := io.ReadAll(f)
+	f.Close()
+	if err != nil {
+		b.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(20 * time.Millisecond)
+		http.ServeContent(w, r, "data.col", time.Time{}, bytes.NewReader(data))
+	}))
+	defer server.Close()
+	s3, err := objstore.NewS3Store(objstore.S3Config{
+		Endpoint: server.URL, Bucket: "bench", PathStyle: true, HTTPClient: server.Client(),
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	cr.store = s3
 	read()
-	cr.store = &latencyStore{inner: store, rtt: 20 * time.Millisecond}
-	calls, bytes := store.rngCalls.Load(), store.rngBytes.Load()
+	before := s3.RangeStats()
 	for b.Loop() {
 		read()
 	}
-	b.ReportMetric(float64(store.rngCalls.Load()-calls)/float64(b.N), "ranges/op")
-	b.ReportMetric(float64(store.rngBytes.Load()-bytes)/float64(b.N), "read-B/op")
+	after := s3.RangeStats()
+	if after.FullResponses != before.FullResponses || after.Attempts <= before.Attempts {
+		b.Fatalf("expected partial responses: %+v -> %+v", before, after)
+	}
+	b.ReportMetric(float64(after.Attempts-before.Attempts)/float64(b.N), "attempts/op")
+	b.ReportMetric(float64(after.BodyBytes-before.BodyBytes)/float64(b.N), "body-B/op")
 }
 
 func BenchmarkReadPaths(b *testing.B) {
