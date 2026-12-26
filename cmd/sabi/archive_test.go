@@ -380,3 +380,32 @@ func TestCLISummarizedArchiveOutputAndGuard(t *testing.T) {
 		t.Fatalf("expected HTTP 410 on dropped trace lookup, got %v", err)
 	}
 }
+
+func TestInvalidStoreURLsOmitCredentials(t *testing.T) {
+	const endpoint = "ftp://user:private-key@host"
+	_, serveErr := buildStorageOptions(serveOptions{s3Bucket: "bucket", s3Endpoint: endpoint}, nil)
+	_, endpointErr := openArchiveStore("s3://bucket", archiveFlags{s3Endpoint: endpoint})
+	_, uriErr := openArchiveStore("s3://user:private-key@bucket", archiveFlags{})
+	_, fileErr := openArchiveStore("file://user:private-key@host", archiveFlags{})
+	for _, err := range []error{serveErr, endpointErr, uriErr, fileErr} {
+		if err == nil || strings.Contains(err.Error(), "private-key") {
+			t.Errorf("unexpected store error %v", err)
+		}
+	}
+}
+
+func TestArchiveRejectsAmbiguousLocations(t *testing.T) {
+	t.Setenv("SABI_S3_ACCESS_KEY", "key")
+	t.Setenv("SABI_S3_SECRET_KEY", "secret")
+	dir := t.TempDir()
+	for _, target := range []string{"file://remote" + dir, "file://" + dir + "?other", "file://" + dir + "#other", "file://user:pass@localhost" + dir} {
+		if _, err := openArchiveStore(target, archiveFlags{}); err == nil {
+			t.Errorf("accepted %s", target)
+		}
+	}
+	for _, endpoint := range []string{"https://user:pass@host", "https://host?key=private-key", "https://host#part"} {
+		if _, err := openArchiveStore("s3://bucket", archiveFlags{s3Endpoint: endpoint}); err == nil || strings.Contains(err.Error(), "private-key") {
+			t.Errorf("endpoint error %v", err)
+		}
+	}
+}

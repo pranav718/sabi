@@ -192,25 +192,11 @@ func buildStorageOptions(opts serveOptions, logErr func(string, error)) (storage
 		}
 		store = s
 	case opts.s3Bucket != "":
-		if opts.s3Endpoint != "" {
-			u, err := url.Parse(opts.s3Endpoint)
-			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
-				return storage.Options{}, fmt.Errorf("invalid --s3-endpoint %q: must be an http or https URL with a host", opts.s3Endpoint)
-			}
-		} else if opts.s3Region == "" {
-			return storage.Options{}, errors.New("--s3-region is required when --s3-endpoint is not set")
-		}
-		accessKey, secretKey, err := resolveS3Credentials()
-		if err != nil {
-			return storage.Options{}, err
-		}
-		s, err := objstore.NewS3Store(objstore.S3Config{
+		s, err := openS3Store(objstore.S3Config{
 			Endpoint:  opts.s3Endpoint,
 			Region:    opts.s3Region,
 			Bucket:    opts.s3Bucket,
 			Prefix:    opts.s3Prefix,
-			AccessKey: accessKey,
-			SecretKey: secretKey,
 			PathStyle: opts.s3PathStyle,
 		})
 		if err != nil {
@@ -238,6 +224,24 @@ func buildStorageOptions(opts serveOptions, logErr func(string, error)) (storage
 		CatalogRetainVersions:       16,
 		OnError:                     logErr,
 	}, nil
+}
+
+func openS3Store(cfg objstore.S3Config) (*objstore.S3Store, error) {
+	if cfg.Endpoint != "" {
+		u, err := url.Parse(cfg.Endpoint)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
+			u.User != nil || u.ForceQuery || u.RawQuery != "" || strings.Contains(cfg.Endpoint, "#") {
+			return nil, errors.New("invalid --s3-endpoint: expected an HTTP or HTTPS URL without credentials, query or fragment")
+		}
+	} else if cfg.Region == "" {
+		return nil, errors.New("--s3-region is required when --s3-endpoint is not set")
+	}
+	var err error
+	cfg.AccessKey, cfg.SecretKey, err = resolveS3Credentials()
+	if err != nil {
+		return nil, err
+	}
+	return objstore.NewS3Store(cfg)
 }
 
 func resolveS3Credentials() (string, string, error) {

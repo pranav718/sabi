@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -75,29 +74,13 @@ func openArchiveStore(target string, af archiveFlags) (objstore.Store, error) {
 			bucket = u.Hostname()
 		}
 		if err != nil || bucket == "" || u.Host != bucket || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(target, "#") {
-			return nil, fmt.Errorf("invalid s3:// archive URI %q: expected s3://bucket[/prefix]", target)
+			return nil, errors.New("invalid s3:// archive URI: expected s3://bucket[/prefix]")
 		}
-		endpoint := strings.TrimSpace(af.s3Endpoint)
-		region := strings.TrimSpace(af.s3Region)
-		if endpoint != "" {
-			eu, err := url.Parse(endpoint)
-			if err != nil || (eu.Scheme != "http" && eu.Scheme != "https") || eu.Hostname() == "" {
-				return nil, fmt.Errorf("invalid --s3-endpoint %q: must be an http or https URL with a host", af.s3Endpoint)
-			}
-		} else if region == "" {
-			return nil, errors.New("--s3-region is required when --s3-endpoint is not set")
-		}
-		accessKey, secretKey, err := resolveS3Credentials()
-		if err != nil {
-			return nil, err
-		}
-		return objstore.NewS3Store(objstore.S3Config{
-			Endpoint:  endpoint,
-			Region:    region,
+		return openS3Store(objstore.S3Config{
+			Endpoint:  strings.TrimSpace(af.s3Endpoint),
+			Region:    strings.TrimSpace(af.s3Region),
 			Bucket:    bucket,
 			Prefix:    strings.TrimPrefix(u.Path, "/"),
-			AccessKey: accessKey,
-			SecretKey: secretKey,
 			PathStyle: af.s3PathStyle,
 		})
 	}
@@ -108,8 +91,9 @@ func openArchiveStore(target string, af archiveFlags) (objstore.Store, error) {
 	dir := target
 	if strings.HasPrefix(strings.ToLower(target), "file://") {
 		u, err := url.Parse(target)
-		if err != nil || u.Path == "" {
-			return nil, fmt.Errorf("invalid file:// archive URI %q", target)
+		if err != nil || u.Path == "" || (u.Host != "" && !strings.EqualFold(u.Host, "localhost")) ||
+			u.User != nil || u.ForceQuery || u.RawQuery != "" || strings.Contains(target, "#") {
+			return nil, errors.New("invalid file:// archive URI: expected a local path without credentials, query or fragment")
 		}
 		dir = u.Path
 	}
