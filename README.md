@@ -182,8 +182,6 @@ The four tools are read-only. Try asking the agent to find checkouts over 100 ms
 
 ![Sabi writes incoming telemetry to a write-ahead log and memory, then flushes it to local segments. Queries read memory, local segments, and an optional archive. Live spans stream over WebSocket.](docs/images/architecture.png)
 
-[Editable Excalidraw diagram](docs/images/architecture.excalidraw)
-
 1. **Receive a batch.** Sabi [decodes OTLP](internal/ingest), appends the records to the write-ahead log (WAL), and adds them to an in-memory table. After a successful write, Sabi sends new spans to live tail subscribers.
 2. **Write a segment.** By default, Sabi flushes the table at 16 MiB or every 30 seconds. The [segment writer](internal/storage/segment_writer.go) groups up to 4,096 rows at a time and compresses the columns with Zstandard. Background compaction merges smaller segments.
 3. **Answer a query.** Recent writes are searchable before the next flush. On disk, a [bitmap index](internal/index/segment_index.go) can identify rows that match `service=web`. A query for the 95th percentile can then [read durations](internal/storage/projection.go) without loading every span attribute.
