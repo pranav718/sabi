@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -244,6 +245,60 @@ func TestRunWithLoopbackS3(t *testing.T) {
 	}
 	if strings.Contains(string(raw), accessKey) || strings.Contains(string(raw), secretKey) {
 		t.Fatal("results leaked S3 credentials")
+	}
+}
+
+func TestS3ReadMetricsIncludeRetryAndIgnoredRange(t *testing.T) {
+	fx, err := buildFixture(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(fx.dataPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int64
+	var prefix atomic.Int64
+	const retryBody = "retry"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.Header.Get("Authorization"), "SignedHeaders=host;range;") {
+			t.Error("Range header not signed")
+		}
+		switch calls.Add(1) {
+		case 1:
+			offset, _, ok := strings.Cut(strings.TrimPrefix(r.Header.Get("Range"), "bytes="), "-")
+			n, err := strconv.ParseInt(offset, 10, 64)
+			if !ok || err != nil || n <= 0 {
+				t.Error("expected a nonzero range offset")
+			}
+			prefix.Store(n)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			io.WriteString(w, retryBody)
+			return
+		case 2:
+			want := "bytes=" + strconv.FormatInt(prefix.Load(), 10) + "-" + strconv.FormatInt(fx.sizeBytes-1, 10)
+			if got := r.Header.Get("Range"); got != want {
+				t.Errorf("retry Range %q, want %q", got, want)
+			}
+			r.Header.Del("Range")
+		}
+		http.ServeContent(w, r, fx.localKey, time.Time{}, bytes.NewReader(data))
+	}))
+	defer srv.Close()
+	store, err := objstore.NewS3Store(objstore.S3Config{Endpoint: srv.URL, Bucket: "bench", PathStyle: true, AccessKey: "key", SecretKey: "secret", RetryDelay: time.Microsecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := measureBackend(t.Context(), store, fx.manifestSegment(fx.localKey), fx, BackendS3, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh, warm := res.Fresh, res.Warm
+	if !fresh.Correct || fresh.HTTPAttempts != fresh.Requests+1 || fresh.FullResponses != 1 || fresh.ResponseBodyBytes != fresh.Bytes+prefix.Load()+int64(len(retryBody)) {
+		t.Fatalf("fresh metrics %+v, prefix %d", fresh, prefix.Load())
+	}
+	if !warm.Correct || warm.HTTPAttempts != warm.Requests || warm.FullResponses != 0 || warm.ResponseBodyBytes != warm.Bytes {
+		t.Fatalf("warm metrics %+v", warm)
 	}
 }
 

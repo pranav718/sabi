@@ -47,12 +47,15 @@ const (
 
 // ReadMetrics captures a single cold trace lookup through ColdSegmentReader.
 type ReadMetrics struct {
-	Requests      int64         `json:"requests"`
-	Bytes         int64         `json:"bytes"`
-	Duration      time.Duration `json:"duration_ns"`
-	Spans         int           `json:"spans"`
-	ExpectedSpans int           `json:"expected_spans"`
-	Correct       bool          `json:"correct"`
+	Requests          int64         `json:"requests"`
+	Bytes             int64         `json:"bytes"`
+	HTTPAttempts      int64         `json:"http_attempts,omitempty"`
+	ResponseBodyBytes int64         `json:"response_body_bytes,omitempty"`
+	FullResponses     int64         `json:"full_responses,omitempty"`
+	Duration          time.Duration `json:"duration_ns"`
+	Spans             int           `json:"spans"`
+	ExpectedSpans     int           `json:"expected_spans"`
+	Correct           bool          `json:"correct"`
 }
 
 // Result holds fresh and warm index trace read measurements for one backend.
@@ -278,21 +281,24 @@ func measureBackend(ctx context.Context, inner objstore.Store, ms storage.Manife
 }
 
 func measureRead(ctx context.Context, reader *storage.ColdSegmentReader, counted *countingStore, fx *fixture) (ReadMetrics, error) {
-	reqBefore, bytesBefore := counted.snapshot()
+	reqBefore, bytesBefore, s3Before := counted.snapshot()
 	start := time.Now()
 	got, err := reader.FindSpansByTraceID(ctx, fx.traceID)
 	dur := time.Since(start)
-	reqAfter, bytesAfter := counted.snapshot()
+	reqAfter, bytesAfter, s3After := counted.snapshot()
 	if err != nil {
 		return ReadMetrics{}, err
 	}
 	return ReadMetrics{
-		Requests:      reqAfter - reqBefore,
-		Bytes:         bytesAfter - bytesBefore,
-		Duration:      dur,
-		Spans:         len(got),
-		ExpectedSpans: len(fx.targetSpans),
-		Correct:       reflect.DeepEqual(got, fx.targetSpans),
+		Requests:          reqAfter - reqBefore,
+		Bytes:             bytesAfter - bytesBefore,
+		HTTPAttempts:      s3After.Attempts - s3Before.Attempts,
+		ResponseBodyBytes: s3After.BodyBytes - s3Before.BodyBytes,
+		FullResponses:     s3After.FullResponses - s3Before.FullResponses,
+		Duration:          dur,
+		Spans:             len(got),
+		ExpectedSpans:     len(fx.targetSpans),
+		Correct:           reflect.DeepEqual(got, fx.targetSpans),
 	}, nil
 }
 
@@ -421,8 +427,12 @@ type countingStore struct {
 	bytes    atomic.Int64
 }
 
-func (c *countingStore) snapshot() (requests, bytes int64) {
-	return c.requests.Load(), c.bytes.Load()
+func (c *countingStore) snapshot() (int64, int64, objstore.RangeStats) {
+	var stats objstore.RangeStats
+	if s3, ok := c.Store.(*objstore.S3Store); ok {
+		stats = s3.RangeStats()
+	}
+	return c.requests.Load(), c.bytes.Load(), stats
 }
 
 func (c *countingStore) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {

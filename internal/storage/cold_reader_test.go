@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pranav718/sabi/internal/model"
@@ -287,4 +288,64 @@ func TestColdRecordsOwnDecodedValues(t *testing.T) {
 	if !reflect.DeepEqual(gotMetrics, metrics) {
 		t.Fatal("metric data changed across cold reads")
 	}
+}
+
+func TestColdConcurrentIndexLoads(t *testing.T) {
+	warmed, store, _ := coldFixture(t)
+	start := store.rngCalls.Load()
+	synctest.Test(t, func(t *testing.T) {
+		reader := NewColdSegmentReader(&latencyStore{inner: store, rtt: time.Second}, warmed.manifestSeg)
+		defer reader.DecRef()
+		leader, cancelLeader := context.WithCancel(t.Context())
+		defer cancelLeader()
+		leaderDone := make(chan error, 1)
+		go func() { _, err := reader.SpanIndex(leader); leaderDone <- err }()
+		synctest.Wait() // The first request is blocked in Stat.
+		waiter, cancelWaiter := context.WithCancel(t.Context())
+		defer cancelWaiter()
+		waiterDone := make(chan error, 1)
+		go func() { _, err := reader.SpanIndex(waiter); waiterDone <- err }()
+		const queries = 8
+		results := make(chan error, queries)
+		for i := range queries {
+			go func() {
+				if i%2 == 0 {
+					idx, err := reader.SpanIndex(t.Context())
+					if err == nil && (idx == nil || idx.RowCount != warmed.manifestSeg.SpanCount) {
+						t.Error("missing span index")
+					}
+					results <- err
+				} else {
+					idx, err := reader.LogIndex(t.Context())
+					if err == nil && (idx == nil || idx.RowCount != warmed.manifestSeg.LogCount) {
+						t.Error("missing log index")
+					}
+					results <- err
+				}
+			}()
+		}
+		synctest.Wait()
+		cancelWaiter()
+		synctest.Wait()
+		select {
+		case err := <-waiterDone:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("waiter: %v", err)
+			}
+		default:
+			t.Fatal("canceled waiter still blocked on the loader")
+		}
+		cancelLeader()
+		if err := <-leaderDone; !errors.Is(err, context.Canceled) {
+			t.Fatalf("loader: %v", err)
+		}
+		for range queries {
+			if err := <-results; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if n := store.rngCalls.Load() - start; n != 4 {
+			t.Fatalf("got %d ranges, want one trailer, footer, span index and log index", n)
+		}
+	})
 }
