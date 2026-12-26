@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -56,8 +57,18 @@ func (s *Server) failStorage(w http.ResponseWriter, err error, fallback string) 
 	fail(w, http.StatusInternalServerError, fallback)
 }
 
-func window(w http.ResponseWriter, r *http.Request) (int64, int64, bool) {
-	params := r.URL.Query()
+func window(w http.ResponseWriter, r *http.Request) (url.Values, int64, int64) {
+	params, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		fail(w, 400, "invalid query parameters")
+		return nil, 0, 0
+	}
+	for key, values := range params {
+		if len(values) > 1 {
+			fail(w, 400, "duplicate query parameter: "+key)
+			return nil, 0, 0
+		}
+	}
 	var bounds [2]int64
 	for i, key := range []string{"start", "end"} {
 		if !params.Has(key) {
@@ -66,19 +77,18 @@ func window(w http.ResponseWriter, r *http.Request) (int64, int64, bool) {
 		v, err := strconv.ParseInt(params.Get(key), 10, 64)
 		if err != nil || v < 0 {
 			fail(w, 400, key+" must be Unix nanoseconds")
-			return 0, 0, false
+			return nil, 0, 0
 		}
 		bounds[i] = v
 	}
 	if params.Has("end") && bounds[0] > bounds[1] {
 		fail(w, 400, "start exceeds end")
-		return 0, 0, false
+		return nil, 0, 0
 	}
-	return bounds[0], bounds[1], true
+	return params, bounds[0], bounds[1]
 }
 
-func parseLimit(w http.ResponseWriter, r *http.Request, defaultLimit int) (int, bool) {
-	params := r.URL.Query()
+func parseLimit(w http.ResponseWriter, params url.Values, defaultLimit int) (int, bool) {
 	if !params.Has("limit") {
 		return defaultLimit, true
 	}
@@ -91,15 +101,14 @@ func parseLimit(w http.ResponseWriter, r *http.Request, defaultLimit int) (int, 
 }
 
 func (s *Server) search(w http.ResponseWriter, r *http.Request) {
-	start, end, ok := window(w, r)
+	params, start, end := window(w, r)
+	if params == nil {
+		return
+	}
+	limit, ok := parseLimit(w, params, 100)
 	if !ok {
 		return
 	}
-	limit, ok := parseLimit(w, r, 100)
-	if !ok {
-		return
-	}
-	params := r.URL.Query()
 	raw := params.Get("q")
 	if len(raw) > 8192 {
 		fail(w, 400, "query exceeds 8192 bytes")
@@ -285,15 +294,14 @@ func (s *Server) getTraceLogs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
-	start, end, ok := window(w, r)
+	params, start, end := window(w, r)
+	if params == nil {
+		return
+	}
+	limit, ok := parseLimit(w, params, 100)
 	if !ok {
 		return
 	}
-	limit, ok := parseLimit(w, r, 100)
-	if !ok {
-		return
-	}
-	params := r.URL.Query()
 	body := params.Get("q")
 	if body == "" {
 		body = params.Get("body")
@@ -341,15 +349,14 @@ func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
-	start, end, ok := window(w, r)
+	params, start, end := window(w, r)
+	if params == nil {
+		return
+	}
+	limit, ok := parseLimit(w, params, 100)
 	if !ok {
 		return
 	}
-	limit, ok := parseLimit(w, r, 100)
-	if !ok {
-		return
-	}
-	params := r.URL.Query()
 	metrics, matched, err := s.engine.QueryMetricsLimitContext(r.Context(), storage.MetricQuery{
 		MinTime: start,
 		MaxTime: end,
@@ -390,12 +397,17 @@ func (s *Server) diff(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	respond(w, 200, wire.Diff(trace.DiffSpans(a, b)))
+	diff := trace.DiffSpans(a, b)
+	if diff.Overflow {
+		fail(w, http.StatusUnprocessableEntity, "trace diff duration exceeds int64 nanoseconds")
+		return
+	}
+	respond(w, 200, wire.Diff(diff))
 }
 
 func (s *Server) topology(w http.ResponseWriter, r *http.Request) {
-	start, end, ok := window(w, r)
-	if !ok {
+	params, start, end := window(w, r)
+	if params == nil {
 		return
 	}
 	spans, err := s.engine.TopologySpansContext(r.Context(), start, end)
@@ -407,8 +419,8 @@ func (s *Server) topology(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) services(w http.ResponseWriter, r *http.Request) {
-	start, end, ok := window(w, r)
-	if !ok {
+	params, start, end := window(w, r)
+	if params == nil {
 		return
 	}
 	services, err := s.engine.ServiceNamesContext(r.Context(), start, end)
@@ -417,7 +429,12 @@ func (s *Server) services(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := map[string]any{"services": services}
-	if sum, ok, err := s.engine.ArchiveSummaryDataContext(r.Context()); err == nil && ok && sum.DroppedTraces > 0 &&
+	sum, ok, err := s.engine.ArchiveSummaryDataContext(r.Context())
+	if err != nil {
+		s.failStorage(w, err, "service lookup failed")
+		return
+	}
+	if ok && sum.DroppedTraces > 0 &&
 		(start == 0 || start <= sum.WindowEnd) && (end == 0 || end >= sum.WindowStart) {
 		resp["summarized"] = true
 		resp["summary_window"] = [2]int64{sum.WindowStart, sum.WindowEnd}
@@ -452,7 +469,7 @@ type statsResponse struct {
 func (s *Server) healthz(w http.ResponseWriter, r *http.Request) {
 	st := s.engine.Stats()
 	if st.Degraded {
-		respond(w, http.StatusServiceUnavailable, map[string]string{"status": "degraded", "error": st.LastError})
+		respond(w, http.StatusServiceUnavailable, map[string]string{"status": "degraded", "error": "storage degraded, see /api/stats"})
 		return
 	}
 	respond(w, http.StatusOK, map[string]string{"status": "ok"})

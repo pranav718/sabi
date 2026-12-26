@@ -126,13 +126,20 @@ func TestArchiveAPIErrors(t *testing.T) {
 	}
 
 	cur := now
+	var reads, expireAt int
 	roStore, err := objstore.NewReadOnlyLocalStore(objDir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	arch, err := storage.OpenArchive(ctx, roStore, storage.ArchiveOptions{
 		StoreID: storeID,
-		Now:     func() time.Time { return cur },
+		Now: func() time.Time {
+			reads++
+			if reads == expireAt {
+				cur = now.Add(2 * time.Minute)
+			}
+			return cur
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -150,6 +157,12 @@ func TestArchiveAPIErrors(t *testing.T) {
 	get(t, s, "/api/logs?service=web", 200, nil)
 	get(t, s, "/api/metrics?name=req.count", 200, nil)
 
+	// The service list must not be returned if the summary check fails.
+	reads = 0
+	get(t, s, "/api/services", 200, nil)
+	expireAt = reads
+	reads = 0
+	get(t, s, "/api/services", 500, nil)
 	cur = now.Add(2 * time.Minute)
 	for _, path := range []string{
 		"/api/search?q=service%3Dweb",
@@ -558,6 +571,9 @@ func TestHealthzDegradedOnStickyWALError(t *testing.T) {
 
 	var st statsResponse
 	get(t, s, "/api/stats", 200, &st)
+	if strings.Contains(health["error"], dir) {
+		t.Fatal("public health check exposed the WAL path")
+	}
 	if !st.Degraded || st.WALErrors < 1 || st.LastError == "" {
 		t.Fatalf("unexpected degraded stats on WAL error: %+v", st)
 	}
@@ -1014,4 +1030,27 @@ func TestSummarizedArchiveAPI(t *testing.T) {
 	if explainResp["baseline"] != nil {
 		t.Fatalf("expected baseline skipped on summarized archive explain: %+v", explainResp)
 	}
+}
+
+func TestMalformedQueryDoesNotDropFilters(t *testing.T) {
+	s := fixture(t)
+	for _, path := range []string{
+		"/api/search?q=service%ZZ", "/api/search?start=100&start=200",
+		"/api/logs?trace_id=%ZZ", "/api/metrics?name=%ZZ",
+		"/api/services?end=%ZZ", "/api/topology?start=%ZZ",
+	} {
+		t.Run(path, func(t *testing.T) { get(t, s, path, 400, nil) })
+	}
+}
+
+func TestDiffRejectsUnrepresentableTotal(t *testing.T) {
+	s := fixture(t)
+	id := model.TraceID{3}
+	a := model.Span{TraceID: id, SpanID: model.SpanID{1}, ServiceName: "db", Name: "query", StartTime: 1, EndTime: math.MaxInt64}
+	b := a
+	b.SpanID = model.SpanID{2}
+	if err := s.WriteSpans(t.Context(), []model.Span{a, b}); err != nil {
+		t.Fatal(err)
+	}
+	get(t, s, "/api/diff?base="+model.TraceID{1}.String()+"&target="+id.String(), 422, nil)
 }

@@ -2,6 +2,7 @@ package trace
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -59,6 +60,7 @@ type DiffNode struct {
 }
 
 type TraceDiff struct {
+	Overflow         bool `json:"-"`
 	BaseTraceID      model.TraceID
 	TargetTraceID    model.TraceID
 	BaseDurationNs   int64
@@ -91,6 +93,7 @@ func DiffTrees(base, target *TraceTree) *TraceDiff {
 		BaseDurationNs:   base.DurationNanos,
 		TargetDurationNs: target.DurationNanos,
 		DurationDeltaNs:  target.DurationNanos - base.DurationNanos,
+		Overflow:         base.DurationNanos < 0 || target.DurationNanos < 0,
 		BaseSpans:        base.TotalSpans,
 		TargetSpans:      target.TotalSpans,
 	}
@@ -111,9 +114,14 @@ type spanStats struct {
 	children []*SpanNode
 }
 
-func (s *spanStats) add(n *SpanNode) {
+func (s *spanStats) add(n *SpanNode, summary *TraceDiff) {
 	s.count++
-	s.totalNs += n.Span.DurationNanos()
+	if d := n.Span.DurationNanos(); d > math.MaxInt64-s.totalNs {
+		summary.Overflow = true
+		s.totalNs = math.MaxInt64
+	} else {
+		s.totalNs += d
+	}
 	if n.Span.Status == model.StatusError {
 		s.errors++
 	}
@@ -156,10 +164,10 @@ func alignLevel(baseNodes, targetNodes []*SpanNode, depth int, summary *TraceDif
 		return &groups[len(groups)-1]
 	}
 	for _, n := range baseNodes {
-		group(n).base.add(n)
+		group(n).base.add(n, summary)
 	}
 	for _, n := range targetNodes {
-		group(n).target.add(n)
+		group(n).target.add(n, summary)
 	}
 
 	out := make([]*DiffNode, len(groups))

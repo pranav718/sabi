@@ -29,7 +29,7 @@ func (s *Server) recentChanges(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	limit, ok := parseLimit(w, r, 20)
+	limit, ok := parseLimit(w, params, 20)
 	if !ok {
 		return
 	}

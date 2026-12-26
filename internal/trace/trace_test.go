@@ -1,6 +1,7 @@
 package trace
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -361,5 +362,15 @@ func TestBuildTreeZeroDurationRootWithChild(t *testing.T) {
 	})
 	if tree.StartTime != 100 || tree.EndTime != 500 || tree.DurationNanos != 400 {
 		t.Fatalf("unexpected tree timing for zero-duration root: start=%d end=%d dur=%d", tree.StartTime, tree.EndTime, tree.DurationNanos)
+	}
+}
+
+func TestClockSkewNearTimestampLimit(t *testing.T) {
+	tree := BuildTree([]model.Span{
+		{SpanID: model.SpanID{1}, StartTime: math.MaxInt64 - 10, EndTime: math.MaxInt64},
+		{SpanID: model.SpanID{2}, ParentSpanID: model.SpanID{1}, StartTime: 1, EndTime: 30},
+	})
+	if got := tree.Roots[0].Children[0].DisplayEnd; got != math.MaxInt64 {
+		t.Fatalf("adjusted child end = %d", got)
 	}
 }

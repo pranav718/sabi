@@ -119,3 +119,13 @@ func TestPathBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestZeroDurationRootCrossingWindow(t *testing.T) {
+	w, _ := CompletedWindows(time.Unix(3600, 0), time.Minute)
+	spans := request(1, w.SplitNS-1, "checkout", "", 1)
+	spans[0].EndTime = spans[0].StartTime
+	report, err := w.Detect([][]model.Span{spans})
+	if err != nil || report.Included != 0 || report.Excluded != 1 {
+		t.Fatal(report, err)
+	}
+}
