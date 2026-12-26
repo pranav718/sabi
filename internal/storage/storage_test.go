@@ -1490,6 +1490,113 @@ func TestEngineMaintenanceRestoresManifestSyncDegradedState(t *testing.T) {
 	}
 }
 
+// Recompute the footer checksum so a malformed block reaches the range and
+// decompression checks instead of failing the outer checksum.
+func writeTestSegmentFooter(t *testing.T, data []byte, meta SegmentMeta) string {
+	t.Helper()
+	trailer := len(data) - segmentTrailerSize
+	payloadEnd := trailer - int(binary.LittleEndian.Uint32(data[trailer:]))
+	footer, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rebuilt := append(data[:payloadEnd:payloadEnd], footer...)
+	rebuilt = binary.LittleEndian.AppendUint32(rebuilt, uint32(len(footer)))
+	rebuilt = binary.LittleEndian.AppendUint32(rebuilt, crc32.Checksum(footer, segCastagnoli))
+	rebuilt = append(rebuilt, segmentFooterMagic...)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, segmentDataFile), rebuilt, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestCorruptSegmentQueriesReleaseViews(t *testing.T) {
+	span := makeTimedSpan(1, time.Unix(100, 0), "web")
+	dir, meta, err := WriteSegmentData(t.TempDir(), 1, []model.Span{span}, nil, nil, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, segmentDataFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := granuleBlockName(colSpanTraceID, 0)
+	block := meta.Blocks[key]
+	for _, tc := range []struct {
+		name         string
+		mutate       func(*BlockRange)
+		rejectFooter bool
+	}{
+		{"bad checksum", func(b *BlockRange) { b.CRC32 ^= 1 }, false},
+		{"truncated frame", func(b *BlockRange) {
+			b.Length--
+			b.CRC32 = crc32.Checksum(data[b.Offset:b.Offset+b.Length], segCastagnoli)
+		}, false},
+		{"overflowing length", func(b *BlockRange) { b.Length = math.MaxUint64 }, true},
+		{"oversized output", func(b *BlockRange) { b.UncompressedLen = encoding.DefaultMaxDecompressSize + 1 }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			br := block
+			tc.mutate(&br)
+			meta.Blocks[key] = br
+			dir := writeTestSegmentFooter(t, data, meta)
+			check := func(e *Engine) {
+				t.Helper()
+				if _, _, err := e.QuerySpansLimitContext(t.Context(), 0, 0, nil, 1); !errors.Is(err, ErrCorruptSegment) {
+					t.Errorf("span query: %v", err)
+				}
+				if _, _, err := e.FindTraceCandidatesContext(t.Context(), []model.TraceID{span.TraceID}, 1, 1); !errors.Is(err, ErrCorruptSegment) {
+					t.Errorf("trace candidates: %v", err)
+				}
+			}
+			sr, err := OpenSegment(dir)
+			if tc.rejectFooter {
+				if sr != nil {
+					sr.Close()
+				}
+				if !errors.Is(err, ErrCorruptSegment) {
+					t.Errorf("open malformed segment: %v", err)
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				check(&Engine{segments: []*SegmentReader{sr}})
+				if err := sr.Close(); err != nil || sr.refs.Load() != 0 {
+					t.Errorf("local refs=%d after close: %v", sr.refs.Load(), err)
+				}
+			}
+			store, err := objstore.NewLocalStore(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cr := NewColdSegmentReader(store, ManifestSegment{ObjectKey: segmentDataFile, SpanCount: 1, Tier: TierCold})
+			check(&Engine{coldSegments: []*ColdSegmentReader{cr}})
+			cr.DecRef()
+			if n := cr.refs.Load(); n != 0 {
+				t.Errorf("cold refs=%d after release", n)
+			}
+		})
+	}
+}
+
+func TestTruncatedColdObjectAfterMetadataLoad(t *testing.T) {
+	spans := coldSpans(2)
+	cr, store := coldReaderFor(t, spans, nil, nil)
+	if err := store.Put(t.Context(), cr.manifestSeg.ObjectKey, strings.NewReader(segmentHeaderMagic), int64(len(segmentHeaderMagic))); err != nil {
+		t.Fatal(err)
+	}
+	e := &Engine{coldSegments: []*ColdSegmentReader{cr}}
+	if _, _, err := e.FindTraceCandidatesContext(t.Context(), []model.TraceID{spans[0].TraceID}, 1, 1); !errors.Is(err, ErrCorruptSegment) {
+		t.Errorf("truncated cold data range: %v", err)
+	}
+	cr.DecRef()
+	if n := cr.refs.Load(); n != 0 {
+		t.Errorf("cold refs=%d after release", n)
+	}
+}
+
 func TestCorruptUncompressedLenRejected(t *testing.T) {
 	dir := t.TempDir()
 	segDir, meta, err := WriteSegmentData(dir, 1, []model.Span{makeSpan(1)}, nil, nil, 1, 1)
@@ -1500,9 +1607,6 @@ func TestCorruptUncompressedLenRejected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	footerLen := int(binary.LittleEndian.Uint32(origBytes[len(origBytes)-segmentTrailerSize : len(origBytes)-segmentTrailerSize+4]))
-	payloadEnd := len(origBytes) - segmentTrailerSize - footerLen
 
 	var targetKey string
 	for k := range meta.Blocks {
@@ -1519,20 +1623,7 @@ func TestCorruptUncompressedLenRejected(t *testing.T) {
 			}
 			corruptMeta.Blocks[k] = v
 		}
-		footerJSON, err := json.Marshal(corruptMeta)
-		if err != nil {
-			t.Fatal(err)
-		}
-		rebuilt := append([]byte(nil), origBytes[:payloadEnd]...)
-		rebuilt = append(rebuilt, footerJSON...)
-		rebuilt = binary.LittleEndian.AppendUint32(rebuilt, uint32(len(footerJSON)))
-		rebuilt = binary.LittleEndian.AppendUint32(rebuilt, crc32.Checksum(footerJSON, segCastagnoli))
-		rebuilt = append(rebuilt, segmentFooterMagic...)
-
-		sub := t.TempDir()
-		if err := os.WriteFile(filepath.Join(sub, segmentDataFile), rebuilt, 0o644); err != nil {
-			t.Fatal(err)
-		}
+		sub := writeTestSegmentFooter(t, origBytes, corruptMeta)
 		if sr, err := OpenSegment(sub); !errors.Is(err, ErrCorruptSegment) {
 			if sr != nil {
 				_ = sr.Close()

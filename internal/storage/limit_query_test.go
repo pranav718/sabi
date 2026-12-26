@@ -186,16 +186,36 @@ func TestQueryViewExcludesIrrelevantSegments(t *testing.T) {
 		{ID: 3, MinTime: 20, MaxTime: 21, LogCount: 1},
 		{ID: 4, MinTime: 10, MaxTime: 20, MetricCount: 1},
 		{ID: 5, MinTime: 21, MaxTime: 25, SpanCount: 1, LogCount: 1, MetricCount: 1},
+		{ID: 6, MinTime: 10, MaxTime: 20},
 	} {
 		sr := &SegmentReader{meta: SegmentMeta{ID: m.ID, MinTime: m.MinTime, MaxTime: m.MaxTime, SpanCount: m.SpanCount, LogCount: m.LogCount, MetricCount: m.MetricCount}}
 		sr.refs.Store(1)
 		e.segments = append(e.segments, sr)
 		e.coldSegments = append(e.coldSegments, NewColdSegmentReader(nil, m))
 	}
-	for signal, want := range map[byte]uint64{batchTagSpans: 2, batchTagLogs: 3, batchTagMetrics: 4} {
-		local, cold, _, _, err := e.acquireQueryView(signal, 10, 20)
-		if err != nil || len(local) != 1 || len(cold) != 1 || local[0].meta.ID != want || cold[0].manifestSeg.ID != want {
-			t.Fatalf("signal %d: got %d local and %d cold, err=%v", signal, len(local), len(cold), err)
+	for _, tc := range []struct {
+		signal     byte
+		start, end int64
+		want       []uint64
+	}{
+		{batchTagSpans, 10, 20, []uint64{2}},
+		{batchTagLogs, 10, 20, []uint64{3}},
+		{batchTagMetrics, 10, 20, []uint64{4}},
+		{batchTagMetrics, 10, 10, []uint64{4}},
+		{batchTagMetrics, 20, 20, []uint64{4}},
+		{batchTagSpans, 0, 10, []uint64{1, 2}},
+		{batchTagLogs, 20, 0, []uint64{3, 5}},
+		{batchTagMetrics, 0, 0, []uint64{1, 4, 5}},
+		{0, 0, 0, []uint64{1, 2, 3, 4, 5, 6}},
+	} {
+		local, cold, _, _, err := e.acquireQueryView(tc.signal, tc.start, tc.end)
+		if err != nil || len(local) != len(tc.want) || len(cold) != len(tc.want) {
+			t.Fatalf("%+v: got %d local and %d cold, err=%v", tc, len(local), len(cold), err)
+		}
+		for i, id := range tc.want {
+			if local[i].meta.ID != id || cold[i].manifestSeg.ID != id {
+				t.Errorf("%+v: index %d got local %d and cold %d", tc, i, local[i].meta.ID, cold[i].manifestSeg.ID)
+			}
 		}
 		releaseSegments(local)
 		releaseColdSegments(cold)
@@ -209,8 +229,24 @@ func TestQueryViewExcludesIrrelevantSegments(t *testing.T) {
 
 func TestQueryViewPreservesArchiveChecks(t *testing.T) {
 	store := &archiveCatalogStore{cat: &ArchiveCatalog{ExpiresAt: 1}, now: func() time.Time { return time.Unix(1, 0) }}
-	e := &Engine{coldSegments: []*ColdSegmentReader{NewColdSegmentReader(store, ManifestSegment{})}}
-	if _, _, err := e.QueryMetricsLimitContext(t.Context(), MetricQuery{MinTime: 100}); !errors.Is(err, ErrArchiveExpired) {
-		t.Fatalf("expected archive expiry, got %v", err)
+	for _, m := range []ManifestSegment{
+		{},
+		{MinTime: 1, MaxTime: 99, SpanCount: 1, LogCount: 1, MetricCount: 1},
+	} {
+		cr := NewColdSegmentReader(store, m)
+		e := &Engine{coldSegments: []*ColdSegmentReader{cr}}
+		_, _, spans := e.QuerySpansLimitContext(t.Context(), 100, 0, nil, 1)
+		_, _, logs := e.QueryLogsLimitContext(t.Context(), LogQuery{MinTime: 100, Limit: 1})
+		_, _, metrics := e.QueryMetricsLimitContext(t.Context(), MetricQuery{MinTime: 100, Limit: 1})
+		_, _, traces := e.FindTraceCandidatesContext(t.Context(), []model.TraceID{{1}}, 1, 1)
+		for op, err := range map[string]error{"spans": spans, "logs": logs, "metrics": metrics, "traces": traces} {
+			if !errors.Is(err, ErrArchiveExpired) {
+				t.Errorf("%s: expected archive expiry for %+v, got %v", op, m, err)
+			}
+		}
+		cr.DecRef()
+		if n := cr.refs.Load(); n != 0 {
+			t.Errorf("archive reader refs=%d", n)
+		}
 	}
 }
