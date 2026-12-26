@@ -149,7 +149,7 @@ func (e *Engine) QuerySpansLimitContext(ctx context.Context, minTime, maxTime in
 		return nil, 0, err
 	}
 
-	segs, coldSegs, flushing, active, err := e.acquireReadView()
+	segs, coldSegs, flushing, active, err := e.acquireQueryView(batchTagSpans, minTime, maxTime)
 	if err != nil {
 		return nil, 0, err
 	}

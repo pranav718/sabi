@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"fmt"
 	"slices"
 
 	"github.com/pranav718/sabi/internal/encoding"
@@ -35,26 +36,61 @@ func (l granuleLayout) suffix(g int) string {
 	return granuleBlockName("", g)
 }
 
+type granuleDecoder[T any] func(func(string) ([]byte, error), []T, int) ([]T, error)
+
 type granuleReader[T any] struct {
 	granuleLayout
 	meta    *SegmentMeta
 	open    columnReader
 	workers int
 	cols    []string
-	decode  func(func(string) ([]byte, error), []T) error
+	decode  granuleDecoder[T]
 }
 
 func logReader(m *SegmentMeta, open columnReader, workers int) granuleReader[model.LogRecord] {
 	return granuleReader[model.LogRecord]{
-		newGranuleLayout(m.LogCount, m.LogGranules, m.LogGranuleRows), m, open, workers, logAllCols, decodeLogRecords,
+		newGranuleLayout(m.LogCount, m.LogGranules, m.LogGranuleRows), m, open, workers, logAllCols,
+		func(read func(string) ([]byte, error), dst []model.LogRecord, n int) ([]model.LogRecord, error) {
+			dst = granuleBuffer(dst, n)
+			return dst, decodeLogRecords(read, dst)
+		},
 	}
 }
+
+var allMetrics = metricDecoder("")
 
 var metricAllCols = []string{colMetricTS, colMetricVal, colMetricName, colMetricService, colMetricType, colMetricAttrs}
 
 func metricReader(m *SegmentMeta, open columnReader, workers int) granuleReader[model.MetricPoint] {
 	return granuleReader[model.MetricPoint]{
-		newGranuleLayout(m.MetricCount, m.MetricGranules, m.MetricGranuleRows), m, open, workers, metricAllCols, decodeMetricPoints,
+		newGranuleLayout(m.MetricCount, m.MetricGranules, m.MetricGranuleRows), m, open, workers, metricAllCols, allMetrics,
+	}
+}
+
+func granuleBuffer[T any](dst []T, n int) []T {
+	if cap(dst) < n {
+		return make([]T, n)
+	}
+	return dst[:n]
+}
+
+// Check names before allocating points or decoding values and attributes.
+// Cold readers still fetch contiguous columns in one range on both hits and misses.
+func metricDecoder(name string) granuleDecoder[model.MetricPoint] {
+	return func(read func(string) ([]byte, error), dst []model.MetricPoint, n int) ([]model.MetricPoint, error) {
+		raw, err := read(colMetricName)
+		if err != nil {
+			return nil, err
+		}
+		names, err := encoding.DecodeDict(raw)
+		if err != nil || len(names) != n {
+			return nil, fmt.Errorf("%w: bad metric names", ErrCorruptSegment)
+		}
+		if name != "" && !slices.Contains(names, name) {
+			return nil, nil
+		}
+		dst = granuleBuffer(dst, n)
+		return dst, decodeMetricPoints(read, dst, names)
 	}
 }
 
@@ -63,21 +99,17 @@ func (r granuleReader[T]) read(ctx context.Context, g int, dst []T) ([]T, error)
 	if n == 0 {
 		return dst[:0], nil
 	}
-	if cap(dst) < n {
-		dst = make([]T, n)
-	} else {
-		dst = dst[:n]
-	}
 	scratch := encoding.GetScratchBuf(4096)
 	defer encoding.PutScratchBuf(scratch)
 	read, err := r.open(ctx, r.meta, scratch, r.suffix(g), r.cols...)
 	if err != nil {
 		return nil, err
 	}
-	if err := r.decode(read, dst); err != nil {
+	out, err := r.decode(read, dst, n)
+	if err != nil {
 		return nil, err
 	}
-	return dst, nil
+	return out, nil
 }
 
 // Decode directly into disjoint output slices, stopping at the last

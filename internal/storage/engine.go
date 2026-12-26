@@ -666,7 +666,19 @@ func (e *Engine) FindTraceLimitContext(ctx context.Context, traceID model.TraceI
 	for _, matched := range coldBatches {
 		out = append(out, matched...)
 	}
-	for _, sr := range segs {
+	view := localTraceView{segs, flushing, active, e.archiveSummary}
+	return view.appendTrace(ctx, out, traceID, limit, remaining)
+}
+
+// Single and batched lookups share the indexed local and in-memory paths.
+type localTraceView struct {
+	segments         []*SegmentReader
+	flushing, active *Memtable
+	summary          *ArchiveSummary
+}
+
+func (v localTraceView) appendTrace(ctx context.Context, out []model.Span, traceID model.TraceID, limit int, remaining *atomic.Int64) ([]model.Span, error) {
+	for _, sr := range v.segments {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -676,10 +688,11 @@ func (e *Engine) FindTraceLimitContext(ctx context.Context, traceID model.TraceI
 		}
 		out = append(out, matched...)
 	}
-	for _, mem := range []*Memtable{flushing, active} {
+	for _, mem := range []*Memtable{v.flushing, v.active} {
 		if mem == nil {
 			continue
 		}
+		var err error
 		out, err = mem.appendTrace(ctx, out, traceID, limit)
 		if err != nil {
 			return nil, err
@@ -688,8 +701,8 @@ func (e *Engine) FindTraceLimitContext(ctx context.Context, traceID model.TraceI
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if len(out) == 0 && e.archiveSummary != nil && !traceID.IsZero() {
-		if omitted, uncertain := e.archiveSummary.TraceStatus(traceID); omitted {
+	if len(out) == 0 && v.summary != nil && !traceID.IsZero() {
+		if omitted, uncertain := v.summary.TraceStatus(traceID); omitted {
 			return nil, ErrTraceSummarized
 		} else if uncertain {
 			return nil, ErrTraceUncertainInSummary
@@ -706,7 +719,7 @@ func (e *Engine) QuerySpansContext(ctx context.Context, minTime, maxTime int64, 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	segs, coldSegs, flushing, active, err := e.acquireReadView()
+	segs, coldSegs, flushing, active, err := e.acquireQueryView(batchTagSpans, minTime, maxTime)
 	if err != nil {
 		return nil, err
 	}
@@ -1308,6 +1321,24 @@ func (e *Engine) drainFlushingSlot() {
 }
 
 func (e *Engine) acquireReadView() ([]*SegmentReader, []*ColdSegmentReader, *Memtable, *Memtable, error) {
+	return e.acquireQueryView(0, 0, 0)
+}
+
+// A zero signal includes every segment. Filter immutable metadata under the
+// engine lock so excluded segments need neither a reference nor a cold job.
+func (e *Engine) acquireQueryView(signal byte, start, end int64) ([]*SegmentReader, []*ColdSegmentReader, *Memtable, *Memtable, error) {
+	matches := func(minTime, maxTime int64, spans, logs, metrics uint32) bool {
+		switch signal {
+		case batchTagSpans:
+			return !outsideTimeWindow(spans, minTime, maxTime, start, end)
+		case batchTagLogs:
+			return !outsideTimeWindow(logs, minTime, maxTime, start, end)
+		case batchTagMetrics:
+			return !outsideTimeWindow(metrics, minTime, maxTime, start, end)
+		default:
+			return true
+		}
+	}
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	if e.closed {
@@ -1316,19 +1347,28 @@ func (e *Engine) acquireReadView() ([]*SegmentReader, []*ColdSegmentReader, *Mem
 	if e.archiveCatalog != nil && e.archiveCatalog.ExpiresAt > 0 && e.opts.Now().UnixNano() >= e.archiveCatalog.ExpiresAt {
 		return nil, nil, nil, nil, fmt.Errorf("%w: generation %d expired", ErrArchiveExpired, e.archiveCatalog.Generation)
 	}
-	segs := make([]*SegmentReader, 0, len(e.segments))
+	var segs []*SegmentReader
+	var coldSegs []*ColdSegmentReader
+	if start == 0 && end == 0 {
+		segs = make([]*SegmentReader, 0, len(e.segments))
+		coldSegs = make([]*ColdSegmentReader, 0, len(e.coldSegments))
+	}
 	for _, sr := range e.segments {
-		if sr.IncRef() {
+		m := &sr.meta
+		if (signal == 0 || matches(m.MinTime, m.MaxTime, m.SpanCount, m.LogCount, m.MetricCount)) && sr.IncRef() {
 			segs = append(segs, sr)
 		}
 	}
-	var coldSegs []*ColdSegmentReader
-	if len(e.coldSegments) > 0 {
-		coldSegs = make([]*ColdSegmentReader, 0, len(e.coldSegments))
-		for _, cr := range e.coldSegments {
-			if cr.IncRef() {
-				coldSegs = append(coldSegs, cr)
+	for _, cr := range e.coldSegments {
+		m := &cr.manifestSeg
+		if signal != 0 && !matches(m.MinTime, m.MaxTime, m.SpanCount, m.LogCount, m.MetricCount) {
+			// Archive readers still check access and verify zero counts against the footer.
+			if _, checked := cr.store.(storeAccessChecker); !checked {
+				continue
 			}
+		}
+		if cr.IncRef() {
+			coldSegs = append(coldSegs, cr)
 		}
 	}
 	return segs, coldSegs, e.flushing, e.active, nil

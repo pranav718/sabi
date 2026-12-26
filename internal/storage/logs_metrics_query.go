@@ -265,7 +265,7 @@ func (e *Engine) QueryLogsLimitContext(ctx context.Context, q LogQuery) ([]model
 		return nil, 0, err
 	}
 
-	segs, coldSegs, flushing, active, err := e.acquireReadView()
+	segs, coldSegs, flushing, active, err := e.acquireQueryView(batchTagLogs, q.MinTime, q.MaxTime)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -428,6 +428,9 @@ func querySegmentMetrics(ctx context.Context, r granuleReader[model.MetricPoint]
 		out, err := r.prefix(ctx, limit)
 		return out, r.total, err
 	}
+	if wantName != "" {
+		r.decode = metricDecoder(wantName)
+	}
 	return filterGranules(ctx, r, limit, func(m *model.MetricPoint) bool { return q.matches(m, wantName, wantSvc) }, nil)
 }
 
@@ -451,7 +454,7 @@ func (e *Engine) QueryMetricsLimitContext(ctx context.Context, q MetricQuery) ([
 		return nil, 0, err
 	}
 
-	segs, coldSegs, flushing, active, err := e.acquireReadView()
+	segs, coldSegs, flushing, active, err := e.acquireQueryView(batchTagMetrics, q.MinTime, q.MaxTime)
 	if err != nil {
 		return nil, 0, err
 	}

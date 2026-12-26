@@ -144,6 +144,20 @@ func TestParallelColdEngineMultiSegmentParity(t *testing.T) {
 		t.Fatalf("expected concurrent segment reads in FindTraceContext, got maxInflight=%d", lat.maxInflight.Load())
 	}
 
+	secondID := spans[len(spans)-1].TraceID
+	second, err := e.FindTraceContext(ctx, secondID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lat.maxInflight.Store(0)
+	batch, limited, err := e.FindTraceCandidatesContext(ctx, []model.TraceID{secondID, targetID}, len(spans), len(spans))
+	if err != nil || limited || !reflect.DeepEqual(batch, [][]model.Span{second, wantTrace}) {
+		t.Fatalf("candidate order or contents changed across cold segments: %v", err)
+	}
+	if lat.maxInflight.Load() < 2 {
+		t.Fatal("candidate reads did not overlap across cold segments")
+	}
+
 	lat.maxInflight.Store(0)
 	svcs, err := e.ServiceNamesContext(ctx, 0, 0)
 	if err != nil || len(svcs) == 0 {
