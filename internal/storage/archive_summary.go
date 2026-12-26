@@ -281,7 +281,7 @@ func canonicalStoreIdentity(s objstore.Store) (kind string, id string, ok bool) 
 	s = unwrapStore(s)
 	switch v := s.(type) {
 	case *objstore.LocalStore:
-		resolved, err := evalSymlinksExistingPath(v.Root())
+		resolved, err := objstore.ResolveLocalRoot(v.Root())
 		if err != nil {
 			resolved = filepath.Clean(v.Root())
 		}
@@ -324,11 +324,11 @@ func storesOverlap(a, b objstore.Store) bool {
 }
 
 func localPathsOverlap(a, b string) bool {
-	ra, err := evalSymlinksExistingPath(a)
+	ra, err := objstore.ResolveLocalRoot(a)
 	if err != nil {
 		ra = filepath.Clean(a)
 	}
-	rb, err := evalSymlinksExistingPath(b)
+	rb, err := objstore.ResolveLocalRoot(b)
 	if err != nil {
 		rb = filepath.Clean(b)
 	}
@@ -374,33 +374,6 @@ func localInodeIdentity(path string) (dev uint64, ino uint64, rel string, ok boo
 		parent := filepath.Dir(cur)
 		if parent == cur {
 			return 0, 0, "", false
-		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
-	}
-}
-
-func evalSymlinksExistingPath(path string) (string, error) {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
-	}
-	var tail []string
-	cur := abs
-	for {
-		resolved, err := filepath.EvalSymlinks(cur)
-		if err == nil {
-			for i := len(tail) - 1; i >= 0; i-- {
-				resolved = filepath.Join(resolved, tail[i])
-			}
-			return filepath.Clean(resolved), nil
-		}
-		if !os.IsNotExist(err) {
-			return "", err
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return abs, nil
 		}
 		tail = append(tail, filepath.Base(cur))
 		cur = parent

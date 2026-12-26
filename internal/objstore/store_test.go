@@ -768,3 +768,43 @@ func TestObjStoreAuditRegressions(t *testing.T) {
 		t.Fatalf("unexpected List RawQuery: %q", sawListRawQuery)
 	}
 }
+
+func TestLocalListSkipsUnrelatedSubtrees(t *testing.T) {
+	store, err := NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = "stores/a/catalog/versions/v-1"
+	if err := store.Put(t.Context(), key, strings.NewReader("x"), 1); err != nil {
+		t.Fatal(err)
+	}
+	segments := filepath.Join(store.Root(), "stores/a/segments")
+	if err := os.Mkdir(segments, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(segments, 0o700)
+	for _, prefix := range []string{"stores/a/catalog/versions/", "stores/a/cat", "stores/a/catalog/versions/v"} {
+		got, err := store.List(t.Context(), prefix)
+		if err != nil || len(got) != 1 || got[0].Key != key {
+			t.Errorf("List(%q) = %v, %v", prefix, got, err)
+		}
+	}
+}
+
+func TestResolveLocalRootWithMissingSuffix(t *testing.T) {
+	root := t.TempDir()
+	link := filepath.Join(t.TempDir(), "store")
+	if err := os.Symlink(root, link); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, suffix := range []string{"", "missing/child"} {
+		got, err := ResolveLocalRoot(filepath.Join(link, suffix))
+		if want := filepath.Join(resolved, suffix); err != nil || got != want {
+			t.Errorf("ResolveLocalRoot(%q) = %q, %v, want %q", suffix, got, err, want)
+		}
+	}
+}

@@ -19,6 +19,35 @@ type LocalStore struct {
 	readOnly bool
 }
 
+// ResolveLocalRoot resolves symlinks in the existing part of a local store
+// path so callers can compare roots before creating an output directory.
+func ResolveLocalRoot(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	var tail []string
+	cur := abs
+	for {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return filepath.Clean(resolved), nil
+		}
+		if !os.IsNotExist(err) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs, nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
 func NewLocalStore(root string) (*LocalStore, error) {
 	abs, err := filepath.Abs(root)
 	if err != nil {
@@ -331,10 +360,10 @@ func (l *LocalStore) List(ctx context.Context, prefix string) ([]ObjectInfo, err
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if d.IsDir() || d.Type()&fs.ModeSymlink != 0 {
+		if p == l.root || d.Type()&fs.ModeSymlink != 0 {
 			return nil
 		}
-		if strings.HasPrefix(d.Name(), ".put-") && strings.HasSuffix(d.Name(), ".tmp") {
+		if !d.IsDir() && strings.HasPrefix(d.Name(), ".put-") && strings.HasSuffix(d.Name(), ".tmp") {
 			return nil
 		}
 		rel, err := filepath.Rel(l.root, p)
@@ -342,7 +371,14 @@ func (l *LocalStore) List(ctx context.Context, prefix string) ([]ObjectInfo, err
 			return err
 		}
 		key := filepath.ToSlash(rel)
-		if cleanedPrefix != "" && !strings.HasPrefix(key, cleanedPrefix) {
+		if !strings.HasPrefix(key, cleanedPrefix) {
+			// A directory can also be an ancestor of the requested prefix.
+			if d.IsDir() && !strings.HasPrefix(cleanedPrefix, key+"/") {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
 			return nil
 		}
 		info, err := d.Info()
