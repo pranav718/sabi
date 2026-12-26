@@ -358,7 +358,7 @@ func decodeLogRecords(read func(string) ([]byte, error), out []model.LogRecord) 
 	return nil
 }
 
-func decodeMetricPoints(read func(string) ([]byte, error), out []model.MetricPoint) error {
+func decodeMetricPoints(read func(string) ([]byte, error), out []model.MetricPoint, names []string) error {
 	n := len(out)
 	rawTS, err := read(colMetricTS)
 	if err != nil {
@@ -376,15 +376,6 @@ func decodeMetricPoints(read func(string) ([]byte, error), out []model.MetricPoi
 	vals, err := encoding.DecodeFloats(rawVal)
 	if err != nil || len(vals) != n {
 		return fmt.Errorf("%w: bad metric values", ErrCorruptSegment)
-	}
-
-	rawName, err := read(colMetricName)
-	if err != nil {
-		return err
-	}
-	names, err := encoding.DecodeDict(rawName)
-	if err != nil || len(names) != n {
-		return fmt.Errorf("%w: bad metric names", ErrCorruptSegment)
 	}
 
 	rawSvc, err := read(colMetricService)

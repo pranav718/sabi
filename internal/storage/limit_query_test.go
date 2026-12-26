@@ -177,3 +177,40 @@ func TestRecentRootsSearchByTimeWithinBudget(t *testing.T) {
 		}
 	}
 }
+
+func TestQueryViewExcludesIrrelevantSegments(t *testing.T) {
+	e := new(Engine)
+	for _, m := range []ManifestSegment{
+		{ID: 1, MinTime: 1, MaxTime: 9, SpanCount: 1, LogCount: 1, MetricCount: 1},
+		{ID: 2, MinTime: 2, MaxTime: 10, SpanCount: 1},
+		{ID: 3, MinTime: 20, MaxTime: 21, LogCount: 1},
+		{ID: 4, MinTime: 10, MaxTime: 20, MetricCount: 1},
+		{ID: 5, MinTime: 21, MaxTime: 25, SpanCount: 1, LogCount: 1, MetricCount: 1},
+	} {
+		sr := &SegmentReader{meta: SegmentMeta{ID: m.ID, MinTime: m.MinTime, MaxTime: m.MaxTime, SpanCount: m.SpanCount, LogCount: m.LogCount, MetricCount: m.MetricCount}}
+		sr.refs.Store(1)
+		e.segments = append(e.segments, sr)
+		e.coldSegments = append(e.coldSegments, NewColdSegmentReader(nil, m))
+	}
+	for signal, want := range map[byte]uint64{batchTagSpans: 2, batchTagLogs: 3, batchTagMetrics: 4} {
+		local, cold, _, _, err := e.acquireQueryView(signal, 10, 20)
+		if err != nil || len(local) != 1 || len(cold) != 1 || local[0].meta.ID != want || cold[0].manifestSeg.ID != want {
+			t.Fatalf("signal %d: got %d local and %d cold, err=%v", signal, len(local), len(cold), err)
+		}
+		releaseSegments(local)
+		releaseColdSegments(cold)
+	}
+	for i, sr := range e.segments {
+		if sr.refs.Load() != 1 || e.coldSegments[i].refs.Load() != 1 {
+			t.Fatal("unbalanced query references")
+		}
+	}
+}
+
+func TestQueryViewPreservesArchiveChecks(t *testing.T) {
+	store := &archiveCatalogStore{cat: &ArchiveCatalog{ExpiresAt: 1}, now: func() time.Time { return time.Unix(1, 0) }}
+	e := &Engine{coldSegments: []*ColdSegmentReader{NewColdSegmentReader(store, ManifestSegment{})}}
+	if _, _, err := e.QueryMetricsLimitContext(t.Context(), MetricQuery{MinTime: 100}); !errors.Is(err, ErrArchiveExpired) {
+		t.Fatalf("expected archive expiry, got %v", err)
+	}
+}

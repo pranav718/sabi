@@ -90,6 +90,7 @@ func TestLogMetricGranuleReads(t *testing.T) {
 		logs[i] = makeTimedLog(i, ts, "web")
 		metrics[i] = makeTimedMetric(i, ts, "web")
 	}
+	metrics[n-1].Name = "tail"
 	logs[0].TraceID = target
 	logs[1].TraceID = model.TraceID{43}
 	logs[n-1].TraceID = target
@@ -187,6 +188,15 @@ func TestLogMetricGranuleReads(t *testing.T) {
 	points, total, err = cr.QueryMetricsLimit(ctx, MetricQuery{MinTime: metrics[MetricGranuleRows].Timestamp}, 2)
 	if err != nil || total != n-MetricGranuleRows || !reflect.DeepEqual(points, metrics[MetricGranuleRows:MetricGranuleRows+2]) {
 		t.Fatalf("metric filter: %d/%d %v", len(points), total, err)
+	}
+	before = counted.rngCalls.Load()
+	points, total, err = cr.QueryMetricsLimit(ctx, MetricQuery{Name: " tail ", Service: "WEB"}, 1)
+	if err != nil || total != 1 || !reflect.DeepEqual(points, metrics[n-1:]) || counted.rngCalls.Load()-before != 3 {
+		t.Fatalf("metric name filter: %d/%d %v", len(points), total, err)
+	}
+	points, total, err = sr.QueryMetricsLimit(MetricQuery{Name: "tail"}, 0)
+	if err != nil || total != 1 || len(points) != 0 {
+		t.Fatalf("metric name count: %d/%d %v", len(points), total, err)
 	}
 	before = counted.rngCalls.Load()
 	got, total, err = cr.QueryLogsLimit(ctx, LogQuery{TraceID: target}, nil, 0)
