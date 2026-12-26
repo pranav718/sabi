@@ -297,6 +297,7 @@ func TestDockerComposeLiveSmoke(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Compose smoke test requested: %v", err)
 	}
+	t.Parallel()
 	root := repoRoot(t)
 	composeFile := filepath.Join(root, "deploy", "docker-compose.yml")
 	project := fmt.Sprintf("sabi-smoke-%d", time.Now().UnixNano())

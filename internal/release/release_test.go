@@ -33,6 +33,7 @@ type releaseArtifactInfo struct {
 }
 
 func TestReleaseScriptAllTargetsAndChecksums(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	script := filepath.Join(root, "scripts", "release.sh")
 	outDir := t.TempDir()
@@ -98,7 +99,7 @@ func TestReleaseScriptAllTargetsAndChecksums(t *testing.T) {
 		expectedTargets[target] = false
 	}
 
-	var hostArchive string
+	var hostBin string
 	for _, art := range manifest.Artifacts {
 		targetKey := art.OS + "/" + art.Arch
 		if _, ok := expectedTargets[targetKey]; !ok {
@@ -130,14 +131,16 @@ func TestReleaseScriptAllTargetsAndChecksums(t *testing.T) {
 			t.Fatalf("%s SHA256SUMS = %s, actual = %s", art.Archive, sums[art.Archive], gotDigest)
 		}
 
-		binSize := inspectArchiveBinary(t, archivePath)
+		var extractTo string
+		if art.OS == runtime.GOOS && art.Arch == runtime.GOARCH {
+			hostBin = filepath.Join(t.TempDir(), "sabi")
+			extractTo = hostBin
+		}
+		binSize := inspectArchiveBinary(t, archivePath, extractTo)
 		if binSize != art.InstalledBytes {
 			t.Fatalf("%s archived sabi size = %d, manifest installed_bytes = %d", art.Archive, binSize, art.InstalledBytes)
 		}
 
-		if art.OS == runtime.GOOS && art.Arch == runtime.GOARCH {
-			hostArchive = archivePath
-		}
 		t.Logf("%s: download=%d bytes, installed=%d bytes, sha256=%s", targetKey, art.DownloadBytes, art.InstalledBytes, art.SHA256[:12])
 	}
 
@@ -147,11 +150,9 @@ func TestReleaseScriptAllTargetsAndChecksums(t *testing.T) {
 		}
 	}
 
-	if hostArchive == "" {
+	if hostBin == "" {
 		t.Skipf("host target %s/%s not in release matrix", runtime.GOOS, runtime.GOARCH)
 	}
-	extractDir := t.TempDir()
-	hostBin := extractArchiveBinary(t, hostArchive, extractDir)
 	out, err := runSabiCLI(t, hostBin, nil, "version")
 	if err != nil {
 		t.Fatalf("extracted sabi version failed: %v\n%s", err, out)
@@ -179,7 +180,7 @@ func fileSHA256(t *testing.T, path string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func inspectArchiveBinary(t *testing.T, archivePath string) int64 {
+func inspectArchiveBinary(t *testing.T, archivePath, extractTo string) int64 {
 	t.Helper()
 	f, err := os.Open(archivePath)
 	if err != nil {
@@ -208,6 +209,20 @@ func inspectArchiveBinary(t *testing.T, archivePath string) int64 {
 			if hdr.Mode&0o111 == 0 {
 				t.Fatalf("%s: sabi binary is not executable (mode %o)", archivePath, hdr.Mode)
 			}
+			if extractTo != "" {
+				out, err := os.OpenFile(extractTo, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o755)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, copyErr := io.Copy(out, tr)
+				closeErr := out.Close()
+				if copyErr != nil {
+					t.Fatal(copyErr)
+				}
+				if closeErr != nil {
+					t.Fatal(closeErr)
+				}
+			}
 			continue
 		}
 		t.Fatalf("%s: unexpected archive entry %q", archivePath, hdr.Name)
@@ -218,48 +233,8 @@ func inspectArchiveBinary(t *testing.T, archivePath string) int64 {
 	return size
 }
 
-func extractArchiveBinary(t *testing.T, archivePath, destDir string) string {
-	t.Helper()
-	f, err := os.Open(archivePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	gr, err := gzip.NewReader(f)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer gr.Close()
-	tr := tar.NewReader(gr)
-	for {
-		hdr, err := tr.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		if hdr.Name == "sabi" {
-			dst := filepath.Join(destDir, "sabi")
-			out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := io.Copy(out, tr); err != nil {
-				_ = out.Close()
-				t.Fatal(err)
-			}
-			if err := out.Close(); err != nil {
-				t.Fatal(err)
-			}
-			return dst
-		}
-	}
-	t.Fatalf("sabi binary not found in %s", archivePath)
-	return ""
-}
-
 func TestReleaseScriptValidationFailurePropagationAndMakeOverrides(t *testing.T) {
+	t.Parallel()
 	root := repoRoot(t)
 	script := filepath.Join(root, "scripts", "release.sh")
 	hostTarget := runtime.GOOS + "/" + runtime.GOARCH
@@ -288,6 +263,7 @@ func TestReleaseScriptValidationFailurePropagationAndMakeOverrides(t *testing.T)
 
 	// 1b. SOURCE_DATE_EPOCH=0 must resolve reproducibly to 1970-01-01T00:00:00Z.
 	t.Run("source-date-epoch-zero", func(t *testing.T) {
+		t.Parallel()
 		outA := t.TempDir()
 		outB := t.TempDir()
 		runZero := func(outDir string) (releaseSizesManifest, string) {
@@ -329,6 +305,7 @@ func TestReleaseScriptValidationFailurePropagationAndMakeOverrides(t *testing.T)
 
 	// 1c. A failed multi-target build must not overwrite previously published archives or break SHA256SUMS.
 	t.Run("failed-multi-target-preserves-existing", func(t *testing.T) {
+		t.Parallel()
 		outDir := t.TempDir()
 		okCmd := exec.Command("sh", script)
 		okCmd.Dir = root
@@ -397,6 +374,7 @@ func TestReleaseScriptValidationFailurePropagationAndMakeOverrides(t *testing.T)
 	// 2. Failing tar or hash command must fail release.sh and leave no manifests.
 	for _, failTool := range []string{"tar", "hash"} {
 		t.Run("fail-"+failTool, func(t *testing.T) {
+			t.Parallel()
 			fakeBin := t.TempDir()
 			outDir := t.TempDir()
 			if failTool == "tar" {
