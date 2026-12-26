@@ -96,7 +96,8 @@ func checkQuickstart(t *testing.T, bin string) {
 		t.Fatalf("OTLP/HTTP healthy checkout: got %d, want 200", code)
 	}
 	authGRPCCtx := metadata.AppendToOutgoingContext(t.Context(), "authorization", "Bearer "+token)
-	if _, err := grpcClient.Export(authGRPCCtx, buildCheckoutTraceRequest(slowTID, 12, now.Add(500*time.Millisecond))); err != nil {
+	slowReq := buildCheckoutTraceRequest(slowTID, 12, now.Add(500*time.Millisecond))
+	if _, err := grpcClient.Export(authGRPCCtx, slowReq); err != nil {
 		t.Fatalf("OTLP/gRPC 12-call checkout: %v", err)
 	}
 
@@ -143,6 +144,7 @@ func checkQuickstart(t *testing.T, bin string) {
 	// Restart on the same data directory and confirm the checkout traces persist.
 	restarted := startSabiServe(t, bin, dataDir, serverEnv, "--alerts-config", alertsPath)
 	waitHealthz(t, client, restarted.apiURL(false))
+	checkPersistedCheckout(t, client, restarted.apiURL(false), token, slowTID, slowReq)
 
 	afterTraceOut, err := runSabiCLI(t, bin, serverEnv, "trace", "--addr", restarted.apiURL(false), slowTID.String())
 	if err != nil {
@@ -335,19 +337,33 @@ func TestDockerComposeLiveSmoke(t *testing.T) {
 	runCompose("up", "-d", "--no-build", "--force-recreate", "sabi")
 	waitHealthz(t, client, "http://127.0.0.1:8080")
 
-	code, body, _ := doAuthGET(t, client, "http://127.0.0.1:8080/api/traces/"+tid.String(), "")
+	checkPersistedCheckout(t, client, "http://127.0.0.1:8080", "", tid, req)
+}
+
+func checkPersistedCheckout(t *testing.T, client *http.Client, addr, token string, tid model.TraceID, req *coltrace.ExportTraceServiceRequest) {
+	t.Helper()
+	code, body, _ := doAuthGET(t, client, addr+"/api/traces/"+tid.String(), token)
+	spans := req.ResourceSpans[0].ScopeSpans[0].Spans
 	var tree struct {
 		TraceID    string `json:"trace_id"`
 		TotalSpans int    `json:"total_spans"`
 		Roots      []struct {
 			Name     string
-			Children []struct{ Name string }
+			Children []struct {
+				Name   string
+				SpanID string `json:"span_id"`
+			}
 		}
 	}
 	if code != http.StatusOK || json.Unmarshal(body, &tree) != nil ||
-		tree.TraceID != tid.String() || tree.TotalSpans != 3 || len(tree.Roots) != 1 ||
-		tree.Roots[0].Name != "POST /checkout" || len(tree.Roots[0].Children) != 2 ||
-		tree.Roots[0].Children[0].Name != "SELECT item" || tree.Roots[0].Children[1].Name != "SELECT item" {
-		t.Fatalf("compose trace readback after recreation: status=%d body=%s", code, body)
+		tree.TraceID != tid.String() || tree.TotalSpans != len(spans) || len(tree.Roots) != 1 ||
+		tree.Roots[0].Name != "POST /checkout" || len(tree.Roots[0].Children) != len(spans)-1 {
+		t.Fatalf("checkout trace after restart: status=%d body=%s", code, body)
+	}
+	for i, child := range tree.Roots[0].Children {
+		want := spans[i+1]
+		if child.Name != want.Name || child.SpanID != model.SpanID(want.SpanId).String() {
+			t.Fatalf("checkout child %d after restart: got %+v, want %s (%x)", i, child, want.Name, want.SpanId)
+		}
 	}
 }
