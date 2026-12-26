@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"maps"
@@ -20,15 +21,16 @@ type ColdSegmentReader struct {
 	store       objstore.Store
 	manifestSeg ManifestSegment
 
-	refs          atomic.Int64
-	mu            sync.Mutex
-	onRelease     func()
-	meta          *SegmentMeta
-	footerBytes   int64
-	spanIdx       *index.SegmentIndex
-	spanIdxLoaded bool
-	logIdx        *index.SegmentIndex
-	logIdxLoaded  bool
+	refs        atomic.Int64
+	mu          sync.Mutex
+	onRelease   func()
+	meta        *SegmentMeta
+	metaLoad    coldLoad
+	footerBytes int64
+	spanIdx     *index.SegmentIndex
+	spanLoad    coldLoad
+	logIdx      *index.SegmentIndex
+	logLoad     coldLoad
 }
 
 func NewColdSegmentReader(store objstore.Store, ms ManifestSegment) *ColdSegmentReader {
@@ -113,24 +115,72 @@ func (cr *ColdSegmentReader) FooterBytes(ctx context.Context) (int64, error) {
 	if _, err := cr.loadMeta(ctx); err != nil {
 		return 0, err
 	}
-	cr.mu.Lock()
-	n := cr.footerBytes
-	cr.mu.Unlock()
-	return n, nil
+	return cr.footerBytes, nil
+}
+
+type coldLoad struct {
+	loaded  bool
+	pending *coldRequest
+}
+
+type coldRequest struct {
+	done chan struct{}
+	err  error
+}
+
+// Share concurrent misses without holding the reader lock across I/O. A
+// canceled loader must not cancel other queries waiting on the same object.
+func cachedColdRead[T any](ctx context.Context, cr *ColdSegmentReader, state *coldLoad, dst **T, fetch func() (*T, error)) (*T, error) {
+	for {
+		if err := cr.checkAccess(); err != nil {
+			return nil, err
+		}
+		cr.mu.Lock()
+		if state.loaded {
+			v := *dst
+			cr.mu.Unlock()
+			return v, nil
+		}
+		if req := state.pending; req != nil {
+			cr.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-req.done:
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				if req.err != nil && !errors.Is(req.err, context.Canceled) && !errors.Is(req.err, context.DeadlineExceeded) {
+					return nil, req.err
+				}
+				continue
+			}
+		}
+		req := &coldRequest{done: make(chan struct{})}
+		state.pending = req
+		cr.mu.Unlock()
+
+		v, err := fetch()
+		cr.mu.Lock()
+		if err == nil {
+			*dst = v
+			state.loaded = true
+		}
+		state.pending = nil
+		req.err = err
+		close(req.done)
+		cr.mu.Unlock()
+		return v, err
+	}
 }
 
 func (cr *ColdSegmentReader) loadMeta(ctx context.Context) (*SegmentMeta, error) {
-	if err := cr.checkAccess(); err != nil {
-		return nil, err
-	}
-	cr.mu.Lock()
-	if cr.meta != nil {
-		m := cr.meta
-		cr.mu.Unlock()
-		return m, nil
-	}
-	cr.mu.Unlock()
+	return cachedColdRead(ctx, cr, &cr.metaLoad, &cr.meta, func() (*SegmentMeta, error) {
+		return cr.readMeta(ctx)
+	})
+}
 
+func (cr *ColdSegmentReader) readMeta(ctx context.Context) (*SegmentMeta, error) {
 	size := cr.manifestSeg.SizeBytes
 	if size <= 0 {
 		st, err := cr.store.Stat(ctx, cr.manifestSeg.ObjectKey)
@@ -191,14 +241,8 @@ func (cr *ColdSegmentReader) loadMeta(ctx context.Context) (*SegmentMeta, error)
 		}
 	}
 
-	cr.mu.Lock()
-	if cr.meta == nil {
-		cr.meta = &meta
-		cr.footerBytes = int64(footerLen) + segmentTrailerSize
-	}
-	m := cr.meta
-	cr.mu.Unlock()
-	return m, nil
+	cr.footerBytes = int64(footerLen) + segmentTrailerSize
+	return &meta, nil
 }
 
 func (cr *ColdSegmentReader) readBlock(ctx context.Context, meta *SegmentMeta, name string, scratch *[]byte) ([]byte, error) {
@@ -241,28 +285,26 @@ func decodeColdBlock(name string, br BlockRange, comp []byte, scratch *[]byte) (
 }
 
 func (cr *ColdSegmentReader) SpanIndex(ctx context.Context) (*index.SegmentIndex, error) {
-	return cr.loadIndex(ctx, cr.manifestSeg.SpanCount, colSpanIndex, func(m *SegmentMeta) uint32 { return m.SpanCount }, &cr.spanIdxLoaded, &cr.spanIdx)
+	return cr.loadIndex(ctx, cr.manifestSeg.SpanCount, colSpanIndex, func(m *SegmentMeta) uint32 { return m.SpanCount }, &cr.spanLoad, &cr.spanIdx)
 }
 
 func (cr *ColdSegmentReader) LogIndex(ctx context.Context) (*index.SegmentIndex, error) {
-	return cr.loadIndex(ctx, cr.manifestSeg.LogCount, colLogIndex, func(m *SegmentMeta) uint32 { return m.LogCount }, &cr.logIdxLoaded, &cr.logIdx)
+	return cr.loadIndex(ctx, cr.manifestSeg.LogCount, colLogIndex, func(m *SegmentMeta) uint32 { return m.LogCount }, &cr.logLoad, &cr.logIdx)
 }
 
-func (cr *ColdSegmentReader) loadIndex(ctx context.Context, count uint32, blockName string, metaCount func(*SegmentMeta) uint32, loaded *bool, dst **index.SegmentIndex) (*index.SegmentIndex, error) {
-	if err := cr.checkAccess(); err != nil {
-		return nil, err
-	}
+func (cr *ColdSegmentReader) loadIndex(ctx context.Context, count uint32, blockName string, metaCount func(*SegmentMeta) uint32, state *coldLoad, dst **index.SegmentIndex) (*index.SegmentIndex, error) {
 	if count == 0 {
+		if err := cr.checkAccess(); err != nil {
+			return nil, err
+		}
 		return nil, cr.verifyArchiveMeta(ctx)
 	}
-	cr.mu.Lock()
-	if *loaded {
-		idx := *dst
-		cr.mu.Unlock()
-		return idx, nil
-	}
-	cr.mu.Unlock()
+	return cachedColdRead(ctx, cr, state, dst, func() (*index.SegmentIndex, error) {
+		return cr.readIndex(ctx, count, blockName, metaCount)
+	})
+}
 
+func (cr *ColdSegmentReader) readIndex(ctx context.Context, count uint32, blockName string, metaCount func(*SegmentMeta) uint32) (*index.SegmentIndex, error) {
 	meta, err := cr.loadMeta(ctx)
 	if err != nil {
 		return nil, err
@@ -272,9 +314,6 @@ func (cr *ColdSegmentReader) loadIndex(ctx context.Context, count uint32, blockN
 		return nil, fmt.Errorf("%w: manifest/footer count mismatch %d != %d", ErrCorruptSegment, count, wantCount)
 	}
 	if _, ok := meta.Blocks[blockName]; !ok {
-		cr.mu.Lock()
-		*loaded = true
-		cr.mu.Unlock()
 		return nil, nil
 	}
 	raw, err := cr.readBlock(ctx, meta, blockName, nil)
@@ -289,14 +328,6 @@ func (cr *ColdSegmentReader) loadIndex(ctx context.Context, count uint32, blockN
 		return nil, fmt.Errorf("%w: index row count %d != %d", ErrCorruptSegment, idx.RowCount, wantCount)
 	}
 
-	cr.mu.Lock()
-	if !*loaded {
-		*dst = idx
-		*loaded = true
-	} else {
-		idx = *dst
-	}
-	cr.mu.Unlock()
 	return idx, nil
 }
 

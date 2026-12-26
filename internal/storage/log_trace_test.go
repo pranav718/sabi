@@ -136,7 +136,7 @@ func TestColdFindLogsByTraceID(t *testing.T) {
 	// Missing colLogIndex falls back to scanning colLogTraceID.
 	delete(reader.meta.Blocks, colLogIndex)
 	reader.logIdx = nil
-	reader.logIdxLoaded = false
+	reader.logLoad.loaded = false
 	got, err = reader.FindLogsByTraceID(ctx, target)
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("indexless cold trace logs mismatch: err=%v got=%+v", err, got)

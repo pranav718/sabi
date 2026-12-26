@@ -808,3 +808,27 @@ func TestResolveLocalRootWithMissingSuffix(t *testing.T) {
 		}
 	}
 }
+
+func TestS3IgnoredRangeBoundsDiscard(t *testing.T) {
+	payload := strings.Repeat("x", maxRangeFallbackPrefix+10000)
+	store, err := NewS3Store(S3Config{Bucket: "b", HTTPClient: &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, ContentLength: -1, Body: io.NopCloser(strings.NewReader(payload))}, nil
+		}),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.GetRange(t.Context(), "obj", maxRangeFallbackPrefix+1, 1); err == nil || !strings.Contains(err.Error(), "ignored Range") {
+		t.Fatalf("unbounded fallback: %v", err)
+	}
+	if got := store.RangeStats(); got != (RangeStats{Attempts: 1, FullResponses: 1}) {
+		t.Fatalf("oversized prefix should fail without a body read or retry: %+v", got)
+	}
+	if got, err := store.GetRange(t.Context(), "obj", maxRangeFallbackPrefix, 1); err != nil || string(got) != "x" {
+		t.Fatalf("prefix at limit: %q, %v", got, err)
+	}
+	if got := store.RangeStats(); got != (RangeStats{Attempts: 2, FullResponses: 2, BodyBytes: maxRangeFallbackPrefix + 1}) {
+		t.Fatalf("unexpected fallback reads: %+v", got)
+	}
+}

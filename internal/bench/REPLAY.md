@@ -49,8 +49,13 @@ no evidence about crash recovery.
   query can reuse indexes loaded by earlier queries.
 - Cold reads use a separate 16,384-span segment with an eight-span trace
   in one granule. The first lookup loads the footer and index. The second
-  reuses both. Each reports logical range calls and returned bytes, excluding
-  HTTP framing and internal retries. The local filesystem cache may be warm.
+  reuses both. Each reports logical range calls (`requests`) and returned
+  bytes (`bytes`). S3 adds `http_attempts` and `response_body_bytes`, including
+  retries and discarded prefixes. These count what Sabi reads from HTTP
+  bodies and exclude transport read-ahead, framing, headers and TLS overhead.
+  `full_responses` counts HTTP 200 replies to Range requests when present.
+  Sabi rejects ignored ranges requiring more than 1 MiB of prefix discard.
+  The local filesystem cache may be warm.
   The simulation adds 5 ms per range request. All durations use nanoseconds.
 
 Use independent repetitions and alternate configurations before comparing

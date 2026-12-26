@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -27,6 +28,9 @@ const (
 	defaultMaxRetries = 3
 	defaultRetryDelay = 100 * time.Millisecond
 	maxRetryDelay     = 5 * time.Second
+	// Keep small full-response fallbacks compatible, but never stream an
+	// entire large segment just to reach its trailer.
+	maxRangeFallbackPrefix = 1 << 20
 )
 
 type S3Config struct {
@@ -55,6 +59,39 @@ type S3Store struct {
 	maxRetries int
 	retryDelay time.Duration
 	now        func() time.Time
+
+	rangeAttempts  atomic.Int64
+	rangeBodyBytes atomic.Int64
+	rangeFallbacks atomic.Int64
+}
+
+// RangeStats counts GetRange HTTP client attempts and response body bytes
+// consumed, including retry bodies and discarded prefixes. Transport read-ahead,
+// headers, framing, and TLS overhead are outside this measurement.
+type RangeStats struct {
+	Attempts      int64
+	BodyBytes     int64
+	FullResponses int64
+}
+
+// RangeStats returns cumulative counters for this store.
+func (s *S3Store) RangeStats() RangeStats {
+	return RangeStats{
+		Attempts:      s.rangeAttempts.Load(),
+		BodyBytes:     s.rangeBodyBytes.Load(),
+		FullResponses: s.rangeFallbacks.Load(),
+	}
+}
+
+type rangeBody struct {
+	io.ReadCloser
+	bytes *atomic.Int64
+}
+
+func (b rangeBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.bytes.Add(int64(n))
+	return n, err
 }
 
 type S3Error struct {
@@ -349,7 +386,13 @@ func (s *S3Store) GetRange(ctx context.Context, key string, offset, length int64
 	if err != nil {
 		return nil, err
 	}
-	defer drainAndClose(resp.Body)
+	// Stop at the requested end on a 200. Draining a full object can
+	// download another 8 KiB even for a single-byte range.
+	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent {
+		defer resp.Body.Close()
+	} else {
+		defer drainAndClose(resp.Body)
+	}
 
 	switch resp.StatusCode {
 	case http.StatusNotFound:
@@ -370,6 +413,13 @@ func (s *S3Store) GetRange(ctx context.Context, key string, offset, length int64
 		}
 		return data, nil
 	case http.StatusOK:
+		s.rangeFallbacks.Add(1)
+		if resp.ContentLength > 0 && offset >= resp.ContentLength {
+			return nil, nil
+		}
+		if offset > maxRangeFallbackPrefix {
+			return nil, fmt.Errorf("objstore: s3 ignored Range %s: prefix exceeds %d bytes", rangeHeader, maxRangeFallbackPrefix)
+		}
 		if offset > 0 {
 			if _, err := io.CopyN(io.Discard, resp.Body, offset); err != nil {
 				if errors.Is(err, io.EOF) {
@@ -592,7 +642,14 @@ func (s *S3Store) doWithRetry(ctx context.Context, maxRetries int, buildReq func
 		if err != nil {
 			return nil, err
 		}
+		isRange := req.Header.Get("Range") != ""
+		if isRange {
+			s.rangeAttempts.Add(1)
+		}
 		resp, err := s.httpClient.Do(req)
+		if isRange && err == nil {
+			resp.Body = rangeBody{resp.Body, &s.rangeBodyBytes}
+		}
 		if err == nil && !mayRetryStatus(resp.StatusCode) {
 			return resp, nil
 		}
