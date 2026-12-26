@@ -228,3 +228,11 @@ func TestMCPTruncatedExplanationKeepsRegression(t *testing.T) {
 		t.Fatalf("regression missing from %d operations: %v", len(out.Operations), err)
 	}
 }
+
+func TestMCPRejectsMissingHost(t *testing.T) {
+	for _, addr := range []string{"https://", "http:///", "https://#", "https://example.org#"} {
+		if _, err := newMCPServer(apiClient{addr: addr}); err == nil {
+			t.Errorf("accepted %q as %q", addr, normalizeBaseURL(addr))
+		}
+	}
+}

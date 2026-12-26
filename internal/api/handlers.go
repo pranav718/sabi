@@ -325,8 +325,8 @@ func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
 		Body:     body,
 		Limit:    limit,
 	}
-	if tidRaw := strings.TrimSpace(params.Get("trace_id")); tidRaw != "" {
-		tid, err := model.ParseTraceID(tidRaw)
+	if params.Has("trace_id") {
+		tid, err := model.ParseTraceID(strings.TrimSpace(params.Get("trace_id")))
 		if err != nil || tid.IsZero() {
 			fail(w, 400, "trace_id must be a nonzero 32-digit hexadecimal trace ID")
 			return

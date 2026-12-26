@@ -115,7 +115,7 @@ func writeExplanation(out io.Writer, exp *trace.Explanation) error {
 				span += fmt.Sprintf(" (+%d)", len(op.SpanIDs)-1)
 			}
 		}
-		fmt.Fprintf(tw, "%s%s / %s\t%s\t%s\t%s\t%s\t%s\n", indent, terminalText(clipUTF8(leaf.Service, 256)), terminalText(clipUTF8(leaf.Name, 256)),
+		fmt.Fprintf(tw, "%s%s / %s\t%s\t%s\t%s\t%s\t%s\n", indent, tableField(leaf.Service), tableField(leaf.Name),
 			calls, total, formatDurationNS(op.CoveredNS), formatDurationNS(op.UncoveredNS), span)
 	}
 	if err := tw.Flush(); err != nil {

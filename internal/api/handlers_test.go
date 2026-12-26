@@ -1036,7 +1036,7 @@ func TestMalformedQueryDoesNotDropFilters(t *testing.T) {
 	s := fixture(t)
 	for _, path := range []string{
 		"/api/search?q=service%ZZ", "/api/search?start=100&start=200",
-		"/api/logs?trace_id=%ZZ", "/api/metrics?name=%ZZ",
+		"/api/logs?trace_id=%ZZ", "/api/logs?trace_id=", "/api/metrics?name=%ZZ",
 		"/api/services?end=%ZZ", "/api/topology?start=%ZZ",
 	} {
 		t.Run(path, func(t *testing.T) { get(t, s, path, 400, nil) })
