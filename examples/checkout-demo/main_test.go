@@ -281,7 +281,104 @@ func TestCheckoutDemoEndToEnd(t *testing.T) {
 	}
 }
 
-func TestCheckoutDemoHelpersAndPartialSuccess(t *testing.T) {
+func TestCheckoutDemoRedirects(t *testing.T) {
+	for _, code := range []int{301, 302, 303, 307, 308} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/traces" {
+					http.Redirect(w, r, "/receiver", code)
+					return
+				}
+				if r.Method != http.MethodPost || r.ContentLength <= 0 {
+					t.Errorf("redirect lost the export: %s, %d bytes", r.Method, r.ContentLength)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, "{}")
+			}))
+			defer stub.Close()
+			var out bytes.Buffer
+			err := run([]string{"--mode=baseline", "--otlp-http", stub.URL}, &out)
+			if code == 307 || code == 308 {
+				if err != nil || out.Len() == 0 {
+					t.Fatalf("expected successful POST, err=%v out=%q", err, out.String())
+				}
+			} else if err == nil || out.Len() != 0 {
+				t.Fatalf("expected redirect failure, err=%v out=%q", err, out.String())
+			}
+		})
+	}
+}
+
+func TestCheckoutDemoExportResponse(t *testing.T) {
+	const jsonType = "application/json"
+	atLimit := "{}" + strings.Repeat(" ", (1<<20)-2)
+	for _, tc := range []struct {
+		name, signal string
+		status       int
+		contentType  string
+		body         string
+		wantErr      string
+	}{
+		{"success", "traces", 200, jsonType, `{}`, ""},
+		{"at limit", "traces", 200, jsonType, atLimit, ""},
+		{"warning", "traces", 200, jsonType + "; charset=utf-8", `{"partialSuccess":{"rejectedSpans":"0","errorMessage":"warning"}}`, ""},
+		{"implicit zero", "logs", 200, jsonType, `{"partialSuccess":{"errorMessage":"warning"},"futureField":1}`, ""},
+		{"zero logs", "logs", 200, jsonType, `{"partialSuccess":{"rejectedLogRecords":0}}`, ""},
+		{"unset fields", "traces", 200, jsonType, `{"partialSuccess":{"rejectedSpans":null}}`, ""},
+		{"trace rejection", "traces", 200, jsonType, `{"partialSuccess":{"rejectedSpans":"2","errorMessage":"rejected"}}`, "partial rejection (rejectedSpans=2"},
+		{"log rejection", "logs", 200, jsonType, `{"partialSuccess":{"rejectedLogRecords":1,"errorMessage":"dropped"}}`, "rejectedLogRecords=1"},
+		{"integral exponent", "traces", 200, jsonType, `{"partialSuccess":{"rejectedSpans":1.0e0}}`, "rejectedSpans=1"},
+		{"wrong status", "traces", 202, jsonType, `{}`, "HTTP 202"},
+		{"server error", "traces", 503, "text/plain", "busy", "HTTP 503: busy"},
+		{"html", "traces", 200, "text/html", "<html>hello</html>", "Content-Type"},
+		{"wrong media type", "traces", 200, "text/plain", `{}`, "Content-Type"},
+		{"empty", "traces", 200, jsonType, "", "invalid OTLP"},
+		{"null", "traces", 200, jsonType, `null`, "invalid OTLP"},
+		{"array", "traces", 200, jsonType, `[]`, "invalid OTLP"},
+		{"malformed", "traces", 200, jsonType, `{"partialSuccess":`, "invalid OTLP"},
+		{"trailing data", "traces", 200, jsonType, `{}{}`, "invalid OTLP"},
+		{"bad partial success", "traces", 200, jsonType, `{"partialSuccess":false}`, "invalid OTLP"},
+		{"bad message", "traces", 200, jsonType, `{"partialSuccess":{"errorMessage":42}}`, "invalid OTLP"},
+		{"invalid count", "traces", 200, jsonType, `{"partialSuccess":{"rejectedSpans":"many"}}`, "invalid OTLP"},
+		{"empty count", "traces", 200, jsonType, `{"partialSuccess":{"rejectedSpans":""}}`, "invalid OTLP"},
+		{"hex count", "traces", 200, jsonType, `{"partialSuccess":{"rejectedSpans":"0x0"}}`, "invalid OTLP"},
+		{"negative count", "logs", 200, jsonType, `{"partialSuccess":{"rejectedLogRecords":"-1"}}`, "invalid OTLP"},
+		{"fraction", "traces", 200, jsonType, `{"partialSuccess":{"rejectedSpans":0.5}}`, "invalid OTLP"},
+		{"overflow", "logs", 200, jsonType, `{"partialSuccess":{"rejectedLogRecords":9223372036854775808}}`, "invalid OTLP"},
+		{"duplicate count", "traces", 200, jsonType, `{"partialSuccess":{"rejectedSpans":1,"rejectedSpans":0}}`, "invalid OTLP"},
+		{"oversize valid prefix", "traces", 200, jsonType, atLimit + " ", "exceeds"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/"+tc.signal {
+					w.Header().Set("Content-Type", jsonType)
+					fmt.Fprint(w, "{}")
+					return
+				}
+				w.Header().Set("Content-Type", tc.contentType)
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.body)
+			}))
+			defer stub.Close()
+
+			mode := "baseline"
+			if tc.signal == "logs" {
+				mode = "demo"
+			}
+			var out bytes.Buffer
+			err := run([]string{"--mode", mode, "--otlp-http", stub.URL}, &out)
+			if tc.wantErr == "" {
+				if err != nil || out.Len() == 0 {
+					t.Fatalf("expected success, got err=%v out=%q", err, out.String())
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.wantErr) || out.Len() != 0 {
+				t.Fatalf("expected %q and no success output, got err=%v out=%q", tc.wantErr, err, out.String())
+			}
+		})
+	}
+}
+
+func TestCheckoutDemoHelpers(t *testing.T) {
 	gotURL, err := appendSignalSuffix("http://127.0.0.1:4318/ingest?test=yes", "/v1/traces")
 	if err != nil {
 		t.Fatalf("appendSignalSuffix: %v", err)
@@ -299,18 +396,6 @@ func TestCheckoutDemoHelpersAndPartialSuccess(t *testing.T) {
 		t.Fatalf("resolveHeaders explicit flag = %q, want Bearer flag-token", got)
 	}
 
-	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"partialSuccess":{"rejectedSpans":"2","errorMessage":"rejected"}}`))
-	}))
-	defer stub.Close()
-
-	var out bytes.Buffer
-	err = run([]string{"--mode=baseline", "--otlp-http", stub.URL}, &out)
-	if err == nil || !strings.Contains(err.Error(), "partial rejection") {
-		t.Fatalf("expected partial rejection error from OTLP 200 stub, got err=%v out=%s", err, out.String())
-	}
-
 	// Verify trace-only modes ignore an invalid OTEL_EXPORTER_OTLP_LOGS_ENDPOINT directly.
 	okStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -319,7 +404,7 @@ func TestCheckoutDemoHelpersAndPartialSuccess(t *testing.T) {
 	defer okStub.Close()
 	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", okStub.URL+"/v1/traces")
 	t.Setenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "://invalid-logs-url")
-	out.Reset()
+	var out bytes.Buffer
 	if err := run([]string{"--mode=baseline"}, &out); err != nil {
 		t.Fatalf("baseline mode failed with invalid logs endpoint: %v", err)
 	}

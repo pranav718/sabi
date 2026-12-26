@@ -18,6 +18,8 @@ import (
 	collectorlogsv1 "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	collectormetricsv1 "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	collectortracev1 "go.opentelemetry.io/proto/otlp/collector/trace/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
@@ -97,11 +99,11 @@ func (s *HTTPServer) handleTraces(w http.ResponseWriter, r *http.Request) {
 	spans := NormalizeTraces(&req)
 	if len(spans) > 0 && s.sink != nil {
 		if err := s.sink.WriteSpans(r.Context(), spans); err != nil {
-			http.Error(w, "ingest write failed", http.StatusInternalServerError)
+			writeOTLPError(w, mediaType, http.StatusInternalServerError, "ingest write failed")
 			return
 		}
 	}
-	writeOTLPResponse(w, mediaType, &collectortracev1.ExportTraceServiceResponse{})
+	writeOTLPResponse(w, mediaType, http.StatusOK, &collectortracev1.ExportTraceServiceResponse{})
 }
 
 func (s *HTTPServer) handleLogs(w http.ResponseWriter, r *http.Request) {
@@ -113,11 +115,11 @@ func (s *HTTPServer) handleLogs(w http.ResponseWriter, r *http.Request) {
 	logs := NormalizeLogs(&req)
 	if len(logs) > 0 && s.sink != nil {
 		if err := s.sink.WriteLogs(r.Context(), logs); err != nil {
-			http.Error(w, "ingest write failed", http.StatusInternalServerError)
+			writeOTLPError(w, mediaType, http.StatusInternalServerError, "ingest write failed")
 			return
 		}
 	}
-	writeOTLPResponse(w, mediaType, &collectorlogsv1.ExportLogsServiceResponse{})
+	writeOTLPResponse(w, mediaType, http.StatusOK, &collectorlogsv1.ExportLogsServiceResponse{})
 }
 
 func (s *HTTPServer) handleMetrics(w http.ResponseWriter, r *http.Request) {
@@ -126,14 +128,14 @@ func (s *HTTPServer) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	metrics := NormalizeMetrics(&req)
+	metrics, partial := NormalizeMetrics(&req)
 	if len(metrics) > 0 && s.sink != nil {
 		if err := s.sink.WriteMetrics(r.Context(), metrics); err != nil {
-			http.Error(w, "ingest write failed", http.StatusInternalServerError)
+			writeOTLPError(w, mediaType, http.StatusInternalServerError, "ingest write failed")
 			return
 		}
 	}
-	writeOTLPResponse(w, mediaType, &collectormetricsv1.ExportMetricsServiceResponse{})
+	writeOTLPResponse(w, mediaType, http.StatusOK, &collectormetricsv1.ExportMetricsServiceResponse{PartialSuccess: partial})
 }
 
 func (s *HTTPServer) decodeRequest(w http.ResponseWriter, r *http.Request, msg proto.Message) (string, bool) {
@@ -151,35 +153,35 @@ func (s *HTTPServer) decodeRequest(w http.ResponseWriter, r *http.Request, msg p
 
 	encoding := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding")))
 	if encoding != "" && encoding != "gzip" {
-		http.Error(w, "unsupported content encoding", http.StatusUnsupportedMediaType)
+		writeOTLPError(w, mediaType, http.StatusUnsupportedMediaType, "unsupported content encoding")
 		return "", false
 	}
 
 	body, err := readLimitedBody(r.Body, encoding == "gzip", s.maxBodyBytes)
 	if err != nil {
 		if errors.Is(err, errBodyTooLarge) {
-			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			writeOTLPError(w, mediaType, http.StatusRequestEntityTooLarge, "request body too large")
 			return "", false
 		}
-		http.Error(w, "invalid request body", http.StatusBadRequest)
+		writeOTLPError(w, mediaType, http.StatusBadRequest, "invalid request body")
 		return "", false
 	}
 
 	switch mediaType {
 	case contentTypeProtobuf:
 		if err := proto.Unmarshal(body, msg); err != nil {
-			http.Error(w, "invalid protobuf payload", http.StatusBadRequest)
+			writeOTLPError(w, mediaType, http.StatusBadRequest, "invalid protobuf payload")
 			return "", false
 		}
 	case contentTypeJSON:
 		normalized, err := normalizeOTLPJSONIDs(body)
 		if err != nil {
-			http.Error(w, "invalid json payload", http.StatusBadRequest)
+			writeOTLPError(w, mediaType, http.StatusBadRequest, "invalid json payload")
 			return "", false
 		}
 		opts := protojson.UnmarshalOptions{DiscardUnknown: true}
 		if err := opts.Unmarshal(normalized, msg); err != nil {
-			http.Error(w, "invalid otlp json payload", http.StatusBadRequest)
+			writeOTLPError(w, mediaType, http.StatusBadRequest, "invalid otlp json payload")
 			return "", false
 		}
 	}
@@ -259,19 +261,28 @@ func convertJSONIDFields(v any) {
 	}
 }
 
-func writeOTLPResponse(w http.ResponseWriter, mediaType string, resp proto.Message) {
-	if mediaType == contentTypeJSON {
-		w.Header().Set("Content-Type", contentTypeJSON)
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("{}"))
-		return
+func writeOTLPError(w http.ResponseWriter, mediaType string, code int, message string) {
+	rpcCode := codes.InvalidArgument
+	switch code {
+	case http.StatusInternalServerError:
+		rpcCode = codes.Internal
+	case http.StatusRequestEntityTooLarge:
+		rpcCode = codes.ResourceExhausted
 	}
-	out, err := proto.Marshal(resp)
+	writeOTLPResponse(w, mediaType, code, status.New(rpcCode, message).Proto())
+}
+
+func writeOTLPResponse(w http.ResponseWriter, mediaType string, code int, resp proto.Message) {
+	marshal := proto.Marshal
+	if mediaType == contentTypeJSON {
+		marshal = protojson.Marshal
+	}
+	out, err := marshal(resp)
 	if err != nil {
 		http.Error(w, "encode response failed", http.StatusInternalServerError)
 		return
 	}
-	w.Header().Set("Content-Type", contentTypeProtobuf)
-	w.WriteHeader(http.StatusOK)
+	w.Header().Set("Content-Type", mediaType)
+	w.WriteHeader(code)
 	_, _ = w.Write(out)
 }

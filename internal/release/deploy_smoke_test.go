@@ -18,7 +18,6 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/pranav718/sabi/internal/alerts"
 	"github.com/pranav718/sabi/internal/model"
@@ -26,7 +25,11 @@ import (
 )
 
 func TestBinaryQuickstartSmoke(t *testing.T) {
-	bin := sabiBinary(t)
+	checkQuickstart(t, sabiBinary(t))
+}
+
+func checkQuickstart(t *testing.T, bin string) {
+	t.Helper()
 	root := repoRoot(t)
 	alertsPath := filepath.Join(root, "deploy", "alerts.example.json")
 	dataDir := t.TempDir()
@@ -288,11 +291,11 @@ func TestDockerfileAndComposeValidation(t *testing.T) {
 
 func TestDockerComposeLiveSmoke(t *testing.T) {
 	if os.Getenv("SABI_DEPLOY_DOCKER_SMOKE") != "1" {
-		t.Skip("docker unavailable or SABI_DEPLOY_DOCKER_SMOKE!=1")
+		t.Skip("set SABI_DEPLOY_DOCKER_SMOKE=1 to run the Compose smoke test")
 	}
 	dockerPath, err := exec.LookPath("docker")
 	if err != nil {
-		t.Skip("docker unavailable on PATH")
+		t.Fatalf("Compose smoke test requested: %v", err)
 	}
 	root := repoRoot(t)
 	composeFile := filepath.Join(root, "deploy", "docker-compose.yml")
@@ -312,7 +315,9 @@ func TestDockerComposeLiveSmoke(t *testing.T) {
 	t.Cleanup(func() {
 		cmd := exec.Command(dockerPath, "compose", "-p", project, "-f", composeFile, "down", "-v", "--remove-orphans")
 		cmd.Dir = root
-		_ = cmd.Run()
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Errorf("remove Compose project %s: %v\n%s", project, err, out)
+		}
 	})
 
 	runCompose("up", "-d", "--build")
@@ -321,24 +326,27 @@ func TestDockerComposeLiveSmoke(t *testing.T) {
 	waitHealthz(t, client, "http://127.0.0.1:8080")
 
 	tid := model.TraceID{0xd0, 0xc0, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e}
-	payload, err := proto.Marshal(buildCheckoutTraceRequest(tid, 2, time.Now().UTC().Add(-2*time.Second)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	res, err := client.Post("http://127.0.0.1:4318/v1/traces", "application/x-protobuf", strings.NewReader(string(payload)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		t.Fatalf("compose OTLP/HTTP: got %d, want 200", res.StatusCode)
+	req := buildCheckoutTraceRequest(tid, 2, time.Now().UTC().Add(-2*time.Second))
+	if code := sendOTLPTracesHTTP(t, client, "http://127.0.0.1:4318", "", req); code != http.StatusOK {
+		t.Fatalf("compose OTLP/HTTP: got %d, want 200", code)
 	}
 
-	runCompose("restart", "sabi")
+	runCompose("up", "-d", "--no-build", "--force-recreate", "sabi")
 	waitHealthz(t, client, "http://127.0.0.1:8080")
 
 	code, body, _ := doAuthGET(t, client, "http://127.0.0.1:8080/api/traces/"+tid.String(), "")
-	if code != http.StatusOK || !strings.Contains(string(body), "POST /checkout") {
-		t.Fatalf("compose trace readback after restart: status=%d body=%s", code, body)
+	var tree struct {
+		TraceID    string `json:"trace_id"`
+		TotalSpans int    `json:"total_spans"`
+		Roots      []struct {
+			Name     string
+			Children []struct{ Name string }
+		}
+	}
+	if code != http.StatusOK || json.Unmarshal(body, &tree) != nil ||
+		tree.TraceID != tid.String() || tree.TotalSpans != 3 || len(tree.Roots) != 1 ||
+		tree.Roots[0].Name != "POST /checkout" || len(tree.Roots[0].Children) != 2 ||
+		tree.Roots[0].Children[0].Name != "SELECT item" || tree.Roots[0].Children[1].Name != "SELECT item" {
+		t.Fatalf("compose trace readback after recreation: status=%d body=%s", code, body)
 	}
 }

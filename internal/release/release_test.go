@@ -160,6 +160,9 @@ func TestReleaseScriptAllTargetsAndChecksums(t *testing.T) {
 	if strings.TrimSpace(out) != wantLine {
 		t.Fatalf("sabi version = %q, want %q", strings.TrimSpace(out), wantLine)
 	}
+	t.Run("packaged-checkout", func(t *testing.T) {
+		checkQuickstart(t, hostBin)
+	})
 }
 
 func fileSHA256(t *testing.T, path string) string {

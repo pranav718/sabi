@@ -332,7 +332,7 @@ The [benchmark notes](docs/benchmarks.md) include disk usage, query timings, and
 
 - Sabi runs on one node. It locks its data directory and has no replication or distributed queries.
 - Each OTLP request can carry up to 16 MiB. Individual strings are limited to 1 MiB, attribute lists to 1,024 entries, and each span to 4,096 events and 1,024 links.
-- Sabi stores gauges, sums, histograms, and exponential histograms. It doesn't store OTLP Summary points.
+- Sabi stores gauges, sums, histograms, and exponential histograms. It reports unsupported OTLP Summary points in `partialSuccess.rejectedDataPoints` and stores the supported points in the same batch.
 - Search returns 100 rows by default and at most 10,000. A log join covers up to 1,000 spans, 100 traces, and 1,000 logs.
 - `sabi explain` accepts up to 4,096 spans per trace. `sabi changes` scans up to 65,536 spans across both windows.
 - A slow live tail client can miss spans when its queue fills. Use `sabi query` to search stored spans.

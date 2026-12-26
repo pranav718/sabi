@@ -110,11 +110,11 @@ type metricsService struct {
 }
 
 func (s *metricsService) Export(ctx context.Context, req *collectormetricsv1.ExportMetricsServiceRequest) (*collectormetricsv1.ExportMetricsServiceResponse, error) {
-	metrics := NormalizeMetrics(req)
+	metrics, partial := NormalizeMetrics(req)
 	if len(metrics) > 0 && s.sink != nil {
 		if err := s.sink.WriteMetrics(ctx, metrics); err != nil {
 			return nil, status.Errorf(codes.Internal, "write metrics: %v", err)
 		}
 	}
-	return &collectormetricsv1.ExportMetricsServiceResponse{}, nil
+	return &collectormetricsv1.ExportMetricsServiceResponse{PartialSuccess: partial}, nil
 }

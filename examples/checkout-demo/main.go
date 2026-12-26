@@ -6,10 +6,13 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"math/big"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
@@ -186,7 +189,16 @@ func run(args []string, out io.Writer) error {
 			os.Getenv("OTEL_EXPORTER_OTLP_HEADERS"),
 		)
 	}
-	cfg.client = &http.Client{Timeout: 10 * time.Second}
+	cfg.client = &http.Client{
+		Timeout: 10 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			// A 301, 302 or 303 can turn an export into a bodyless GET.
+			if req.Method != http.MethodPost || len(via) >= 10 {
+				return http.ErrUseLastResponse
+			}
+			return nil
+		},
+	}
 	defer cfg.client.CloseIdleConnections()
 
 	ctx := context.Background()
@@ -571,36 +583,46 @@ func postJSON(ctx context.Context, client *http.Client, endpoint string, headers
 		return err
 	}
 	defer resp.Body.Close()
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	const limit = 1 << 20
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return fmt.Errorf("read response from %s: %w", endpoint, err)
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if len(respBody) > limit {
+		return fmt.Errorf("POST %s: HTTP %d response exceeds 1 MiB", endpoint, resp.StatusCode)
+	}
+	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("POST %s returned HTTP %d: %s", endpoint, resp.StatusCode, strings.TrimSpace(string(respBody)))
 	}
-	if err := checkOTLPPartialSuccess(endpoint, respBody); err != nil {
-		return err
+	contentType := resp.Header.Get("Content-Type")
+	if mediaType, _, err := mime.ParseMediaType(contentType); err != nil || mediaType != "application/json" {
+		return fmt.Errorf("POST %s: expected application/json, got Content-Type %q", endpoint, contentType)
 	}
-	return nil
+	return checkOTLPPartialSuccess(endpoint, respBody)
 }
 
 func checkOTLPPartialSuccess(endpoint string, body []byte) error {
-	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) == 0 {
-		return nil
-	}
-	var env struct {
-		PartialSuccess *struct {
-			RejectedSpans      json.RawMessage `json:"rejectedSpans"`
-			RejectedLogRecords json.RawMessage `json:"rejectedLogRecords"`
-			ErrorMessage       string          `json:"errorMessage"`
+	var env *struct {
+		PartialSuccess struct {
+			RejectedSpans      json.Number `json:"rejectedSpans"`
+			RejectedLogRecords json.Number `json:"rejectedLogRecords"`
+			ErrorMessage       string      `json:"errorMessage"`
 		} `json:"partialSuccess"`
 	}
-	if err := json.Unmarshal(trimmed, &env); err != nil || env.PartialSuccess == nil {
-		return nil
+	if err := jsonv2.Unmarshal(body, &env); err != nil {
+		return fmt.Errorf("POST %s: invalid OTLP response: %w", endpoint, err)
 	}
-	rejSpans := parseJSONInt64(env.PartialSuccess.RejectedSpans)
-	rejLogs := parseJSONInt64(env.PartialSuccess.RejectedLogRecords)
+	if env == nil {
+		return fmt.Errorf("POST %s: invalid OTLP response: expected an object", endpoint)
+	}
+	rejSpans, ok := rejectedCount(env.PartialSuccess.RejectedSpans)
+	if !ok {
+		return fmt.Errorf("POST %s: invalid OTLP rejectedSpans count", endpoint)
+	}
+	rejLogs, ok := rejectedCount(env.PartialSuccess.RejectedLogRecords)
+	if !ok {
+		return fmt.Errorf("POST %s: invalid OTLP rejectedLogRecords count", endpoint)
+	}
 	if rejSpans > 0 || rejLogs > 0 {
 		return fmt.Errorf("POST %s partial rejection (rejectedSpans=%d rejectedLogRecords=%d): %s",
 			endpoint, rejSpans, rejLogs, strings.TrimSpace(env.PartialSuccess.ErrorMessage))
@@ -608,19 +630,14 @@ func checkOTLPPartialSuccess(endpoint string, body []byte) error {
 	return nil
 }
 
-func parseJSONInt64(raw json.RawMessage) int64 {
-	s := strings.TrimSpace(string(raw))
-	if s == "" || s == "null" {
-		return 0
+func rejectedCount(n json.Number) (int64, bool) {
+	if n == "" {
+		return 0, true
 	}
-	if strings.HasPrefix(s, "\"") && strings.HasSuffix(s, "\"") {
-		if unq, err := strconv.Unquote(s); err == nil {
-			s = unq
-		}
+	// ProtoJSON permits exponent notation. Check integrality without rounding.
+	v, ok := new(big.Rat).SetString(n.String())
+	if !ok || v.Sign() < 0 || !v.IsInt() || !v.Num().IsInt64() {
+		return 0, false
 	}
-	n, err := strconv.ParseInt(s, 10, 64)
-	if err != nil {
-		return 0
-	}
-	return n
+	return v.Num().Int64(), true
 }

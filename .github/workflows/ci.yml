@@ -22,6 +22,8 @@ jobs:
         run: go vet ./...
 
       - name: Short PR test suite with race detector
+        env:
+          SABI_DEPLOY_DOCKER_SMOKE: "1"
         run: go test -race -short -count=1 ./...
 
       - name: Oversized metric attribute compaction regression

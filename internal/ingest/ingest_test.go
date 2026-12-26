@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -22,16 +23,21 @@ import (
 	resourcev1 "go.opentelemetry.io/proto/otlp/resource/v1"
 	tracev1 "go.opentelemetry.io/proto/otlp/trace/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
 
 type memSink struct {
-	mu      sync.Mutex
-	spans   []model.Span
-	logs    []model.LogRecord
-	metrics []model.MetricPoint
+	mu           sync.Mutex
+	spans        []model.Span
+	logs         []model.LogRecord
+	metrics      []model.MetricPoint
+	metricWrites int
+	metricErr    error
 }
 
 func (m *memSink) WriteSpans(_ context.Context, spans []model.Span) error {
@@ -50,9 +56,10 @@ func (m *memSink) WriteLogs(_ context.Context, logs []model.LogRecord) error {
 
 func (m *memSink) WriteMetrics(_ context.Context, metrics []model.MetricPoint) error {
 	m.mu.Lock()
+	m.metricWrites++
 	m.metrics = append(m.metrics, metrics...)
 	m.mu.Unlock()
-	return nil
+	return m.metricErr
 }
 
 func strKV(k, v string) *commonv1.KeyValue {
@@ -216,8 +223,8 @@ func TestNormalizeTraceIDHexVsBytes(t *testing.T) {
 	}
 }
 
-func TestGRPCExportTraces(t *testing.T) {
-	sink := &memSink{}
+func testGRPCConn(t *testing.T, sink Sink) *grpc.ClientConn {
+	t.Helper()
 	srv := NewGRPCServer(sink)
 	lis := bufconn.Listen(1 << 20)
 	go func() {
@@ -239,7 +246,12 @@ func TestGRPCExportTraces(t *testing.T) {
 		t.Fatalf("grpc.NewClient failed: %v", err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
 
+func TestGRPCExportTraces(t *testing.T) {
+	sink := &memSink{}
+	conn := testGRPCConn(t, sink)
 	ctx := context.Background()
 
 	traceClient := collectortracev1.NewTraceServiceClient(conn)
@@ -248,7 +260,7 @@ func TestGRPCExportTraces(t *testing.T) {
 	}
 
 	logsClient := collectorlogsv1.NewLogsServiceClient(conn)
-	_, err = logsClient.Export(ctx, &collectorlogsv1.ExportLogsServiceRequest{
+	_, err := logsClient.Export(ctx, &collectorlogsv1.ExportLogsServiceRequest{
 		ResourceLogs: []*logsv1.ResourceLogs{
 			{
 				Resource: &resourcev1.Resource{Attributes: []*commonv1.KeyValue{strKV("service.name", "payments")}},
@@ -312,6 +324,142 @@ func TestGRPCExportTraces(t *testing.T) {
 	}
 	if len(sink.metrics) != 1 || sink.metrics[0].Value != 0.73 || sink.metrics[0].ServiceName != "gateway" {
 		t.Fatalf("unexpected grpc metrics: %+v", sink.metrics)
+	}
+}
+
+func TestMetricExportSummary(t *testing.T) {
+	resource := func(metrics ...*metricsv1.Metric) *metricsv1.ResourceMetrics {
+		return &metricsv1.ResourceMetrics{ScopeMetrics: []*metricsv1.ScopeMetrics{{Metrics: metrics}}}
+	}
+	summary := func(points ...*metricsv1.SummaryDataPoint) *metricsv1.Metric {
+		return &metricsv1.Metric{Name: "latency", Data: &metricsv1.Metric_Summary{
+			Summary: &metricsv1.Summary{DataPoints: points},
+		}}
+	}
+	gauge := &metricsv1.Metric{Name: "active", Data: &metricsv1.Metric_Gauge{
+		Gauge: &metricsv1.Gauge{DataPoints: []*metricsv1.NumberDataPoint{
+			{TimeUnixNano: 1, Value: &metricsv1.NumberDataPoint_AsInt{AsInt: 42}},
+		}},
+	}}
+	summaries := resource(summary(
+		&metricsv1.SummaryDataPoint{TimeUnixNano: 1, Count: 11},
+		&metricsv1.SummaryDataPoint{TimeUnixNano: 2, Count: 27},
+	))
+	mixed := []*metricsv1.ResourceMetrics{
+		summaries,
+		resource(gauge, summary(&metricsv1.SummaryDataPoint{TimeUnixNano: 3, Count: 9})),
+	}
+
+	for _, tc := range []struct {
+		name      string
+		resources []*metricsv1.ResourceMetrics
+		writes    int
+		rejected  int64
+		sinkErr   error
+	}{
+		{name: "empty"},
+		{name: "empty summary", resources: []*metricsv1.ResourceMetrics{resource(summary())}},
+		{name: "supported", resources: []*metricsv1.ResourceMetrics{resource(gauge)}, writes: 1},
+		{name: "summary only", resources: []*metricsv1.ResourceMetrics{summaries}, rejected: 2},
+		{name: "mixed", resources: mixed, writes: 1, rejected: 3},
+		{name: "sink failure", resources: mixed, writes: 1, sinkErr: errors.New("write failed")},
+	} {
+		req := &collectormetricsv1.ExportMetricsServiceRequest{ResourceMetrics: tc.resources}
+		var want *collectormetricsv1.ExportMetricsPartialSuccess
+		if tc.rejected > 0 {
+			want = &collectormetricsv1.ExportMetricsPartialSuccess{
+				RejectedDataPoints: tc.rejected,
+				ErrorMessage:       "Summary data points are unsupported",
+			}
+		}
+		for _, transport := range []string{contentTypeJSON, contentTypeProtobuf, "grpc"} {
+			t.Run(tc.name+"/"+transport, func(t *testing.T) {
+				sink := &memSink{metricErr: tc.sinkErr}
+				resp := testMetricExport(t, sink, transport, req)
+				if got := resp.GetPartialSuccess(); !proto.Equal(got, want) {
+					t.Fatalf("partial success = %v, want %v", got, want)
+				}
+
+				sink.mu.Lock()
+				defer sink.mu.Unlock()
+				if sink.metricWrites != tc.writes || len(sink.metrics) != tc.writes {
+					t.Fatalf("got %d writes, points %v, want %d writes of one point", sink.metricWrites, sink.metrics, tc.writes)
+				}
+				if tc.writes == 1 && (sink.metrics[0].Name != "active" || sink.metrics[0].Value != 42) {
+					t.Fatalf("unexpected metric: %+v", sink.metrics[0])
+				}
+			})
+		}
+	}
+}
+
+func testMetricExport(t *testing.T, sink *memSink, transport string, req *collectormetricsv1.ExportMetricsServiceRequest) *collectormetricsv1.ExportMetricsServiceResponse {
+	t.Helper()
+	if transport == "grpc" {
+		client := collectormetricsv1.NewMetricsServiceClient(testGRPCConn(t, sink))
+		resp, err := client.Export(t.Context(), req)
+		if sink.metricErr != nil {
+			if status.Code(err) != codes.Internal || resp != nil {
+				t.Fatalf("expected Internal, got response %v, error %v", resp, err)
+			}
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	marshal, unmarshal := proto.Marshal, proto.Unmarshal
+	if transport == contentTypeJSON {
+		marshal, unmarshal = protojson.Marshal, protojson.Unmarshal
+	}
+	body, err := marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodPost, "/v1/metrics", bytes.NewReader(body))
+	r.Header.Set("Content-Type", transport)
+	rec := httptest.NewRecorder()
+	NewHTTPServer(sink, 0).Handler().ServeHTTP(rec, r)
+	if sink.metricErr != nil {
+		checkOTLPError(t, rec, transport, http.StatusInternalServerError, codes.Internal)
+		return nil
+	}
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != transport {
+		t.Fatalf("status = %d, content type = %q, body = %s", rec.Code, rec.Header().Get("Content-Type"), rec.Body)
+	}
+	var resp collectormetricsv1.ExportMetricsServiceResponse
+	if err := unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if transport == contentTypeJSON && resp.PartialSuccess == nil && rec.Body.String() != "{}" {
+		t.Fatalf("success body = %q, want {}", rec.Body)
+	}
+	return &resp
+}
+
+func checkOTLPError(t *testing.T, rec *httptest.ResponseRecorder, mediaType string, code int, want codes.Code) {
+	t.Helper()
+	if rec.Code != code || rec.Header().Get("Content-Type") != mediaType {
+		t.Fatalf("status = %d, type = %q, want %d %q", rec.Code, rec.Header().Get("Content-Type"), code, mediaType)
+	}
+	unmarshal := proto.Unmarshal
+	if mediaType == contentTypeJSON {
+		unmarshal = protojson.Unmarshal
+	}
+	got := status.New(codes.OK, "").Proto()
+	if err := unmarshal(rec.Body.Bytes(), got); err != nil || codes.Code(got.Code) != want || got.Message == "" {
+		t.Fatalf("OTLP error = %v, err = %v, want %v with a message", got, err, want)
+	}
+}
+
+func TestHTTPMalformedExports(t *testing.T) {
+	srv := NewHTTPServer(&memSink{}, 0)
+	for _, mediaType := range []string{contentTypeProtobuf, contentTypeJSON} {
+		r := httptest.NewRequest(http.MethodPost, "/v1/traces", bytes.NewReader([]byte{0xff}))
+		r.Header.Set("Content-Type", mediaType)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, r)
+		checkOTLPError(t, rec, mediaType, http.StatusBadRequest, codes.InvalidArgument)
 	}
 }
 
@@ -392,9 +540,7 @@ func TestHTTPRejectsOversizedBody(t *testing.T) {
 	rawReq.Header.Set("Content-Type", contentTypeProtobuf)
 	rawRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rawRec, rawReq)
-	if rawRec.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("oversized raw status = %d, want 413", rawRec.Code)
-	}
+	checkOTLPError(t, rawRec, contentTypeProtobuf, http.StatusRequestEntityTooLarge, codes.ResourceExhausted)
 
 	var bomb bytes.Buffer
 	gz := gzip.NewWriter(&bomb)
@@ -406,9 +552,7 @@ func TestHTTPRejectsOversizedBody(t *testing.T) {
 	gzReq.Header.Set("Content-Encoding", "gzip")
 	gzRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(gzRec, gzReq)
-	if gzRec.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("oversized gzip status = %d, want 413", gzRec.Code)
-	}
+	checkOTLPError(t, gzRec, contentTypeProtobuf, http.StatusRequestEntityTooLarge, codes.ResourceExhausted)
 }
 
 func TestHTTPWrongContentType(t *testing.T) {
@@ -609,7 +753,7 @@ func TestIngestAuditRegressions(t *testing.T) {
 
 	// 3. ExponentialHistogram metrics normalize to MetricHistogram.
 	sumVal := 42.5
-	metrics := NormalizeMetrics(&collectormetricsv1.ExportMetricsServiceRequest{
+	metrics, partial := NormalizeMetrics(&collectormetricsv1.ExportMetricsServiceRequest{
 		ResourceMetrics: []*metricsv1.ResourceMetrics{{
 			ScopeMetrics: []*metricsv1.ScopeMetrics{{
 				Metrics: []*metricsv1.Metric{{
@@ -627,7 +771,7 @@ func TestIngestAuditRegressions(t *testing.T) {
 			}},
 		}},
 	})
-	if len(metrics) != 1 || metrics[0].Type != model.MetricHistogram || metrics[0].Value != 42.5 {
-		t.Fatalf("ExponentialHistogram normalization failed: %+v", metrics)
+	if partial != nil || len(metrics) != 1 || metrics[0].Type != model.MetricHistogram || metrics[0].Value != 42.5 {
+		t.Fatalf("ExponentialHistogram normalization failed: %+v, partial=%v", metrics, partial)
 	}
 }
