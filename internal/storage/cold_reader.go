@@ -180,6 +180,21 @@ func (cr *ColdSegmentReader) loadMeta(ctx context.Context) (*SegmentMeta, error)
 	})
 }
 
+func (cr *ColdSegmentReader) getRange(ctx context.Context, offset, length int64) ([]byte, error) {
+	if slots, ok := ctx.Value(coldRangeBudgetKey{}).(chan struct{}); ok {
+		select {
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return cr.store.GetRange(ctx, cr.manifestSeg.ObjectKey, offset, length)
+}
+
 func (cr *ColdSegmentReader) readMeta(ctx context.Context) (*SegmentMeta, error) {
 	size := cr.manifestSeg.SizeBytes
 	if size <= 0 {
@@ -193,13 +208,20 @@ func (cr *ColdSegmentReader) readMeta(ctx context.Context) (*SegmentMeta, error)
 		return nil, fmt.Errorf("%w: cold segment too small (%d bytes)", ErrCorruptSegment, size)
 	}
 
-	trailer, err := cr.store.GetRange(ctx, cr.manifestSeg.ObjectKey, size-segmentTrailerSize, segmentTrailerSize)
+	// Only the trailer is authoritative. Bound the speculative read, including
+	// the trailer, to the same size as a standalone footer.
+	tailSize := int64(segmentTrailerSize)
+	if hint := int64(cr.manifestSeg.FooterLen); hint <= maxFooterSize-segmentTrailerSize && hint <= size-tailSize-int64(len(segmentHeaderMagic)) {
+		tailSize += hint
+	}
+	tail, err := cr.getRange(ctx, size-tailSize, tailSize)
 	if err != nil {
 		return nil, err
 	}
-	if len(trailer) != segmentTrailerSize {
+	if int64(len(tail)) != tailSize {
 		return nil, fmt.Errorf("%w: short cold trailer", ErrCorruptSegment)
 	}
+	trailer := tail[len(tail)-segmentTrailerSize:]
 	if string(trailer[8:16]) != segmentFooterMagic {
 		return nil, fmt.Errorf("%w: invalid cold footer magic", ErrCorruptSegment)
 	}
@@ -213,9 +235,14 @@ func (cr *ColdSegmentReader) readMeta(ctx context.Context) (*SegmentMeta, error)
 		return nil, fmt.Errorf("%w: cold footer overlaps header", ErrCorruptSegment)
 	}
 
-	footerBytes, err := cr.store.GetRange(ctx, cr.manifestSeg.ObjectKey, footerStart, int64(footerLen))
-	if err != nil {
-		return nil, err
+	footerBytes := tail[:len(tail)-segmentTrailerSize]
+	if len(footerBytes) >= int(footerLen) {
+		footerBytes = footerBytes[len(footerBytes)-int(footerLen):]
+	} else {
+		footerBytes, err = cr.getRange(ctx, footerStart, int64(footerLen))
+		if err != nil {
+			return nil, err
+		}
 	}
 	if len(footerBytes) != int(footerLen) {
 		return nil, fmt.Errorf("%w: short cold footer", ErrCorruptSegment)
@@ -250,7 +277,7 @@ func (cr *ColdSegmentReader) readBlock(ctx context.Context, meta *SegmentMeta, n
 	if !ok {
 		return nil, fmt.Errorf("%w: missing cold block %s", ErrCorruptSegment, name)
 	}
-	comp, err := cr.store.GetRange(ctx, cr.manifestSeg.ObjectKey, int64(br.Offset), int64(br.Length))
+	comp, err := cr.getRange(ctx, int64(br.Offset), int64(br.Length))
 	if err != nil {
 		return nil, err
 	}
@@ -566,7 +593,7 @@ func (cr *ColdSegmentReader) columnReader(ctx context.Context, meta *SegmentMeta
 	if err := parallelDo(ctx, maxColdReadWorkers, len(ranges), func(gctx context.Context, i int) error {
 		r := &ranges[i]
 		size := r.end - r.offset
-		data, err := cr.store.GetRange(gctx, cr.manifestSeg.ObjectKey, int64(r.offset), int64(size))
+		data, err := cr.getRange(gctx, int64(r.offset), int64(size))
 		if err != nil {
 			return err
 		}

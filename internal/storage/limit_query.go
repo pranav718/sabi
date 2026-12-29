@@ -119,21 +119,57 @@ func (cr *ColdSegmentReader) QuerySpansLimit(ctx context.Context, minTime, maxTi
 	if err := cr.checkAccess(); err != nil {
 		return nil, 0, err
 	}
-	if cr.manifestSeg.SpanCount == 0 || !outsideTimeWindow(cr.manifestSeg.SpanCount, cr.manifestSeg.MinTime, cr.manifestSeg.MaxTime, minTime, maxTime) {
-		if err := cr.verifyArchiveMeta(ctx); err != nil {
-			return nil, 0, err
+	m := cr.manifestSeg
+	if m.SpanCount == 0 {
+		return nil, 0, cr.verifyArchiveMeta(ctx)
+	}
+	if outsideTimeWindow(m.SpanCount, m.MinTime, m.MaxTime, minTime, maxTime) {
+		return nil, 0, nil
+	}
+	filterTime := minTime != 0 && minTime > m.MinTime || maxTime != 0 && maxTime < m.MaxTime
+	if limit == 0 && filterTime {
+		count, handled, err := cr.countSpansInWindow(ctx, minTime, maxTime, expr)
+		if err != nil || handled {
+			return nil, count, err
 		}
+	} else if err := cr.verifyArchiveMeta(ctx); err != nil {
+		return nil, 0, err
 	}
 	return querySegmentSpans(spanQueryTarget{
-		spanCount: cr.manifestSeg.SpanCount,
-		minTime:   cr.manifestSeg.MinTime,
-		maxTime:   cr.manifestSeg.MaxTime,
+		spanCount: m.SpanCount,
+		minTime:   m.MinTime,
+		maxTime:   m.MaxTime,
 		spanIndex: func() (*index.SegmentIndex, error) { return cr.SpanIndex(ctx) },
 		readAll:   func() ([]model.Span, error) { return cr.ReadSpans(ctx) },
 		readByRows: func(rows []uint32) ([]model.Span, error) {
 			return cr.ReadSpansByRows(ctx, rows)
 		},
 	}, minTime, maxTime, expr, limit)
+}
+
+func (cr *ColdSegmentReader) countSpansInWindow(ctx context.Context, start, end int64, expr *index.Expr) (int, bool, error) {
+	meta, err := cr.loadMeta(ctx)
+	if err != nil {
+		return 0, false, err
+	}
+	// Use the regular scan if the projection would use different time bounds.
+	m := cr.manifestSeg
+	if meta.MinTime != m.MinTime || meta.MaxTime != m.MaxTime || meta.SpanCount != m.SpanCount {
+		return 0, false, nil
+	}
+	var idx *index.SegmentIndex
+	if expr != nil {
+		idx, err = cr.SpanIndex(ctx)
+		if err != nil {
+			return 0, false, err
+		}
+	}
+	p := projectedSpans{kind: projectCount}
+	handled, err := p.segment(ctx, meta, start, end, expr, idx, cr.columnReader, true)
+	if err != nil {
+		return 0, false, err
+	}
+	return p.count, handled, nil
 }
 
 func (e *Engine) QuerySpansLimit(minTime, maxTime int64, expr *index.Expr, limit int) ([]model.Span, int, error) {

@@ -27,6 +27,7 @@ type SegmentReader struct {
 	dir               string
 	meta              SegmentMeta
 	data              []byte
+	footerLen         uint32
 	refs              atomic.Int32
 	closed            atomic.Bool
 	deleteOnRelease   atomic.Bool
@@ -108,9 +109,10 @@ func OpenSegment(dir string) (*SegmentReader, error) {
 	}
 
 	sr := &SegmentReader{
-		dir:  dir,
-		meta: meta,
-		data: mapped,
+		dir:       dir,
+		meta:      meta,
+		data:      mapped,
+		footerLen: footerLen,
 	}
 	sr.refs.Store(1)
 	return sr, nil

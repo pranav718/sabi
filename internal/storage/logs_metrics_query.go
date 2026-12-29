@@ -249,13 +249,19 @@ func (cr *ColdSegmentReader) QueryLogsLimit(ctx context.Context, q LogQuery, exp
 	if outsideTimeWindow(m.LogCount, m.MinTime, m.MaxTime, q.MinTime, q.MaxTime) {
 		return nil, 0, nil
 	}
-	idx, err := cr.LogIndex(ctx)
-	if err != nil {
-		return nil, 0, err
-	}
 	meta, err := cr.loadMeta(ctx)
 	if err != nil {
 		return nil, 0, err
+	}
+	if meta.LogCount != m.LogCount {
+		return nil, 0, fmt.Errorf("%w: manifest/footer count mismatch %d != %d", ErrCorruptSegment, m.LogCount, meta.LogCount)
+	}
+	var idx *index.SegmentIndex
+	if expr != nil || !q.TraceID.IsZero() || q.traceIDs != nil || q.MinTime != 0 || q.MaxTime != 0 {
+		idx, err = cr.LogIndex(ctx)
+		if err != nil {
+			return nil, 0, err
+		}
 	}
 	return querySegmentLogs(ctx, logReader(meta, cr.columnReader, maxColdReadWorkers), idx, q, expr, limit)
 }

@@ -51,6 +51,7 @@ type ArchiveSegment struct {
 	LogCount    uint32 `json:"log_count"`
 	MetricCount uint32 `json:"metric_count"`
 	SizeBytes   int64  `json:"size_bytes"`
+	FooterLen   uint32 `json:"footer_len,omitempty"`
 	ObjectKey   string `json:"object_key"`
 	Format      string `json:"format"`
 }
@@ -67,6 +68,7 @@ func (s ArchiveSegment) manifestSegment() ManifestSegment {
 		LogCount:    s.LogCount,
 		MetricCount: s.MetricCount,
 		SizeBytes:   s.SizeBytes,
+		FooterLen:   s.FooterLen,
 		Tier:        TierCold,
 		ObjectKey:   s.ObjectKey,
 	}
@@ -274,6 +276,23 @@ func (e *Engine) PublishArchiveCatalog(ctx context.Context) (*ArchiveCatalog, er
 	return e.publishArchiveCatalogLocked(pubCtx, e.opts.Now())
 }
 
+// Drop optional hints if they would prevent publishing a previously valid
+// catalog. Keep the returned catalog in sync with the bytes being uploaded.
+func (cat *ArchiveCatalog) marshalForUpload(limit int64) ([]byte, error) {
+	data, err := json.Marshal(cat)
+	if err != nil || int64(len(data)) <= limit {
+		return data, err
+	}
+	for i := range cat.Segments {
+		cat.Segments[i].FooterLen = 0
+	}
+	data, err = json.Marshal(cat)
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("%w: catalog exceeds %d byte limit", ErrArchiveCorrupt, limit)
+	}
+	return data, err
+}
+
 func (e *Engine) publishArchiveCatalogLocked(ctx context.Context, now time.Time) (*ArchiveCatalog, error) {
 	if e.opts.ObjStore == nil {
 		return nil, errObjStoreNotConfigured
@@ -339,6 +358,7 @@ func (e *Engine) publishArchiveCatalogLocked(ctx context.Context, now time.Time)
 			LogCount:    ms.LogCount,
 			MetricCount: ms.MetricCount,
 			SizeBytes:   ms.SizeBytes,
+			FooterLen:   ms.FooterLen,
 			ObjectKey:   ms.ObjectKey,
 			Format:      ArchiveSegmentFormat,
 		})
@@ -375,12 +395,9 @@ func (e *Engine) publishArchiveCatalogLocked(ctx context.Context, now time.Time)
 		MaxTime:       maxTime,
 		Segments:      segs,
 	}
-	catBytes, err := json.Marshal(cat)
+	catBytes, err := cat.marshalForUpload(maxCatalogUploadBytes)
 	if err != nil {
 		return nil, err
-	}
-	if int64(len(catBytes)) > maxCatalogUploadBytes {
-		return nil, fmt.Errorf("%w: catalog exceeds %d byte limit", ErrArchiveCorrupt, maxCatalogUploadBytes)
 	}
 	if e.isClosed() {
 		return nil, ErrEngineClosed
@@ -402,12 +419,9 @@ func (e *Engine) publishArchiveCatalogLocked(ctx context.Context, now time.Time)
 		if storeNextGen > gen {
 			gen = storeNextGen
 			cat.Generation = gen
-			catBytes, err = json.Marshal(cat)
+			catBytes, err = cat.marshalForUpload(maxCatalogUploadBytes)
 			if err != nil {
 				return err
-			}
-			if int64(len(catBytes)) > maxCatalogUploadBytes {
-				return fmt.Errorf("%w: catalog exceeds %d byte limit", ErrArchiveCorrupt, maxCatalogUploadBytes)
 			}
 		}
 
