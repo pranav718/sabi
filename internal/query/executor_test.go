@@ -206,6 +206,45 @@ func TestGroupedCountMatchesFullSort(t *testing.T) {
 	}
 }
 
+func TestGroupedAggregatesMatchFullSort(t *testing.T) {
+	var spans queryTestStore
+	for i := range 150 {
+		v := math.NaN()
+		if i < 50 {
+			v = []float64{math.Inf(-1), -1, 0, 1, math.Inf(1)}[i%5]
+		}
+		for j := range 1 + i%3 {
+			spans = append(spans, model.Span{
+				ServiceName: fmt.Sprintf("svc-%d", i), TraceID: model.TraceID{byte(i)},
+				EndTime: int64(i%17 + j), Attributes: []model.Attribute{model.FloatAttr("special", v)},
+			})
+		}
+	}
+	exec := NewExecutor(spans)
+	for _, agg := range []string{"avg(duration)", "sum(special)", "max(duration)", "p99(duration)", "min(missing)"} {
+		for _, field := range []string{"service", "trace_id"} {
+			raw := "| " + agg + " by " + field
+			full, err := exec.Execute(raw, ExecOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, n := range []int{1, 10, 64, 65} {
+				q := fmt.Sprintf("%s | limit %d", raw, n)
+				got, err := exec.Execute(q, ExecOptions{})
+				if err != nil || got.Matched != len(spans) || len(got.Groups) != n {
+					t.Fatalf("%s got %+v, %v", q, got, err)
+				}
+				for i, g := range got.Groups {
+					w := full.Groups[i]
+					if g.Group != w.Group || g.Count != w.Count || cmp.Compare(g.Value, w.Value) != 0 {
+						t.Fatalf("%s rank %d got %v want %v", q, i, g, w)
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestPreparedFilterParity(t *testing.T) {
 	spans := benchmarkSpans()[:150]
 	for _, q := range []string{
@@ -289,8 +328,12 @@ func TestProjectionRouting(t *testing.T) {
 	spans := queryTestStore{{EndTime: 20}, {EndTime: 50}, {StartTime: 2, EndTime: 1}}
 	fail := errors.New("projection failed")
 	for _, rows := range []queryTestStore{nil, spans} {
-		for _, q := range []string{"| count()", "| p50(duration)", "| p90(duration)", "| p95(duration)", "| p99(Duration) | limit 1"} {
-			want, err := NewExecutor(rows).Execute(q, ExecOptions{})
+		for _, q := range []string{
+			"| count()", "| p50(duration)", "| p90(duration)", "| p95(duration)", "| p99(Duration) | limit 1",
+			"| avg(duration)", "| sum(Duration)", "| min(duration)", "| max(duration)",
+			"duration>20ns | count()", "duration>20ns | p99(duration)", "duration>=20ns | avg(duration)",
+		} {
+			want, err := NewExecutor(batchStore{rows}).Execute(q, ExecOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -303,10 +346,36 @@ func TestProjectionRouting(t *testing.T) {
 			}
 		}
 	}
-	exec := NewExecutor(projectionStore{spans, fail})
-	for _, q := range []string{"| count() by service", "| p99(duration) by name", "| p99(attr.duration)", "| avg(duration)", "duration>20ms | count()", "duration>20ms | p99(duration)"} {
-		if _, err := exec.Execute(q, ExecOptions{}); err != nil {
+	for _, q := range []string{
+		"| count() by service", "| p99(duration) by name", "| p99(attr.duration)", "| avg(attr.duration)",
+		"duration>20 | count()", "duration>20ms | p99(duration) by name", "duration>20ms duration<25ms | count()",
+		"duration>9007199254740992ns | count()", "duration>-9007199254740992ns | sum(duration)",
+	} {
+		if _, err := NewExecutor(projectionStore{slices.Clone(spans), fail}).Execute(q, ExecOptions{}); err != nil {
 			t.Fatalf("%s: %v", q, err)
+		}
+	}
+}
+
+func TestDurationProjectionPrecision(t *testing.T) {
+	rows := queryTestStore{
+		{EndTime: 20}, {EndTime: 50}, {StartTime: 2, EndTime: 1},
+		{EndTime: 1<<53 - 1}, {EndTime: 1 << 53}, {EndTime: 1<<53 + 1}, {EndTime: math.MaxInt64},
+	}
+	full := NewExecutor(batchStore{rows})
+	for _, op := range []string{"=", "!=", ">", ">=", "<", "<="} {
+		for _, cutoff := range []int64{-1<<53 + 1, 0, 20, 1<<53 - 1, 1 << 53, 1<<53 + 1, math.MaxInt64} {
+			for _, agg := range []string{"count()", "sum(duration)", "avg(duration)", "min(duration)", "max(duration)", "p99(duration)"} {
+				q := fmt.Sprintf("duration%s%dns | %s", op, cutoff, agg)
+				want, err := full.Execute(q, ExecOptions{})
+				if err != nil {
+					t.Fatalf("%s: %v", q, err)
+				}
+				got, err := NewExecutor(projectionStore{slices.Clone(rows), nil}).Execute(q, ExecOptions{})
+				if err != nil || !reflect.DeepEqual(got, want) {
+					t.Fatalf("%s got %+v err %v want %+v", q, got, err, want)
+				}
+			}
 		}
 	}
 }
