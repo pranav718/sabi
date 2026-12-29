@@ -60,6 +60,7 @@ type ManifestSegment struct {
 	LogCount    uint32      `json:"log_count"`
 	MetricCount uint32      `json:"metric_count"`
 	SizeBytes   int64       `json:"size_bytes"`
+	FooterLen   uint32      `json:"footer_len,omitempty"`
 	Tier        SegmentTier `json:"tier"`
 	ObjectKey   string      `json:"object_key,omitempty"`
 }
@@ -147,6 +148,7 @@ func manifestSegmentFromReader(sr *SegmentReader, level int) ManifestSegment {
 		LogCount:    meta.LogCount,
 		MetricCount: meta.MetricCount,
 		SizeBytes:   sr.SizeBytes(),
+		FooterLen:   sr.footerLen,
 		Tier:        TierLocal,
 	}
 }

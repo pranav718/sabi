@@ -153,6 +153,7 @@ type segmentStreamWriter struct {
 	offset      uint64
 	compBuf     []byte
 	colBuf      []byte
+	attrScratch attrScratch
 
 	granule    int
 	spanIdx    *index.SpanIndexBuilder
@@ -350,7 +351,7 @@ func (sw *segmentStreamWriter) writeSpanGranule(chunk []model.Span) error {
 	if err := sw.writeBlock(granuleBlockName(colSpanKindStatus, g), sw.kindStatus[:n*2]); err != nil {
 		return err
 	}
-	if sw.colBuf, err = encodeAttrColumn(sw.colBuf[:0], sw.attrs[:n]); err != nil {
+	if sw.colBuf, err = sw.attrScratch.encode(sw.colBuf[:0], sw.attrs[:n]); err != nil {
 		return err
 	}
 	if err := sw.writeBlock(granuleBlockName(colSpanAttrs, g), sw.colBuf); err != nil {
@@ -409,6 +410,7 @@ func (sw *segmentStreamWriter) finishSpans() error {
 	sw.statusMsgs = nil
 	sw.kindStatus = nil
 	sw.attrs = nil
+	sw.attrScratch = attrScratch{}
 	if err != nil {
 		return err
 	}
@@ -701,6 +703,35 @@ func attrValueCounts(row []model.Attribute, rows [][]model.Attribute, n int) (st
 }
 
 func encodeAttrColumn(dst []byte, rows [][]model.Attribute) ([]byte, error) {
+	return new(attrScratch).encode(dst, rows)
+}
+
+type attrScratch struct {
+	keys, strs []string
+	types      []byte
+	ints       []int64
+	flts       []float64
+	bools      []byte
+}
+
+func resizeAttrs[T any](buf []T, n int) []T {
+	if cap(buf) < n {
+		return make([]T, n)
+	}
+	return buf[:n]
+}
+
+func appendEncoded[T any](dst []byte, encode func([]byte, []T) ([]byte, error), vals []T) ([]byte, error) {
+	off := len(dst)
+	out, err := encode(binary.LittleEndian.AppendUint32(dst, 0), vals)
+	if err != nil {
+		return dst, err
+	}
+	binary.LittleEndian.PutUint32(out[off:], uint32(len(out)-off-4))
+	return out, nil
+}
+
+func (s *attrScratch) encode(dst []byte, rows [][]model.Attribute) ([]byte, error) {
 	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(rows)))
 
 	var totalAttrs int
@@ -719,13 +750,15 @@ func encodeAttrColumn(dst []byte, rows [][]model.Attribute) ([]byte, error) {
 	var row []model.Attribute
 	for start := 0; start < totalAttrs; start += attrChunkSize {
 		n := min(attrChunkSize, totalAttrs-start)
-		keys := make([]string, n)
-		types := make([]byte, n)
 		ns, ni, nf := attrValueCounts(row, rows, n)
-		strs := make([]string, 0, ns)
-		ints := make([]int64, 0, ni)
-		flts := make([]float64, 0, nf)
-		bw := encoding.NewBitWriter(nil)
+		s.keys = resizeAttrs(s.keys, n)
+		s.types = resizeAttrs(s.types, n)
+		s.strs = resizeAttrs(s.strs, ns)
+		s.ints = resizeAttrs(s.ints, ni)
+		s.flts = resizeAttrs(s.flts, nf)
+		keys, types := s.keys, s.types
+		strs, ints, flts := s.strs[:0], s.ints[:0], s.flts[:0]
+		bw := encoding.NewBitWriter(s.bools[:0])
 		var boolCount uint32
 
 		for i := range n {
@@ -747,35 +780,36 @@ func encodeAttrColumn(dst []byte, rows [][]model.Attribute) ([]byte, error) {
 				bw.WriteBit(a.BoolVal)
 				boolCount++
 			default:
+				clear(keys)
+				clear(strs)
 				return dst, model.ErrInvalidAttrType
 			}
 		}
 
-		encKeys, err := encoding.EncodeDict(nil, keys)
+		var err error
+		dst, err = appendEncoded(dst, encoding.EncodeDict, keys)
+		clear(keys)
 		if err != nil {
+			clear(strs)
 			return dst, err
 		}
-		encStrs, err := encoding.EncodeDict(nil, strs)
-		if err != nil {
-			return dst, err
-		}
-		encInts, err := encoding.EncodeTimestamps(nil, ints)
-		if err != nil {
-			return dst, err
-		}
-		encFlts, err := encoding.EncodeFloats(nil, flts)
-		if err != nil {
-			return dst, err
-		}
-		encBools := bw.Finish()
-
-		dst = appendLenPrefixed(dst, encKeys)
 		dst = appendLenPrefixed(dst, types)
-		dst = appendLenPrefixed(dst, encStrs)
-		dst = appendLenPrefixed(dst, encInts)
-		dst = appendLenPrefixed(dst, encFlts)
+		dst, err = appendEncoded(dst, encoding.EncodeDict, strs)
+		clear(strs)
+		if err != nil {
+			return dst, err
+		}
+		dst, err = appendEncoded(dst, encoding.EncodeTimestamps, ints)
+		if err != nil {
+			return dst, err
+		}
+		dst, err = appendEncoded(dst, encoding.EncodeFloats, flts)
+		if err != nil {
+			return dst, err
+		}
+		s.bools = bw.Finish()
 		dst = binary.LittleEndian.AppendUint32(dst, boolCount)
-		dst = appendLenPrefixed(dst, encBools)
+		dst = appendLenPrefixed(dst, s.bools)
 	}
 	return dst, nil
 }

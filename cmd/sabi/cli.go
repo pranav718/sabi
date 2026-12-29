@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -59,6 +60,7 @@ type apiClient struct {
 	addr       string
 	token      string
 	handler    http.Handler
+	client     *http.Client
 }
 
 func addClientFlags(cmd *cobra.Command) {
@@ -99,6 +101,16 @@ func (c apiClient) httpClient() *http.Client {
 	return client
 }
 
+func (c apiClient) withScopedHTTPClient() (apiClient, func()) {
+	client := c.httpClient()
+	client.Timeout = 30 * time.Second
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		client.Transport = dt.Clone()
+	}
+	c.client = client
+	return c, client.CloseIdleConnections
+}
+
 func (c apiClient) redact(msg string) string {
 	if c.token == "" {
 		return msg
@@ -136,9 +148,12 @@ func (c apiClient) fetchAllowStatus(ctx context.Context, pathAndQuery string) (i
 		return 0, nil, errors.New("invalid --addr: expected an HTTP or HTTPS base URL with a host")
 	}
 	req.Header = c.headers()
-	client := c.httpClient()
-	client.Timeout = 30 * time.Second
-	defer client.CloseIdleConnections()
+	client := c.client
+	if client == nil {
+		client = c.httpClient()
+		client.Timeout = 30 * time.Second
+		defer client.CloseIdleConnections()
+	}
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -404,7 +419,8 @@ func runQuery(ctx context.Context, out io.Writer, client apiClient, q, metric st
 	if resp.Series != nil {
 		return writeTimeSeries(out, resp.TimeSeries)
 	}
-	tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
+	buf := bufio.NewWriter(out)
+	tw := tabwriter.NewWriter(buf, 0, 2, 2, ' ', 0)
 	if resp.Groups != nil {
 		header := fmt.Sprintf("matched=%d groups=%d", resp.Matched, len(resp.Groups))
 		if resp.Summarized {
@@ -413,7 +429,7 @@ func runQuery(ctx context.Context, out io.Writer, client apiClient, q, metric st
 		if resp.Approximate {
 			header += " approximate=true"
 		}
-		if _, err := fmt.Fprintln(out, header); err != nil {
+		if _, err := fmt.Fprintln(buf, header); err != nil {
 			return err
 		}
 		hasBounds := false
@@ -423,10 +439,14 @@ func runQuery(ctx context.Context, out io.Writer, client apiClient, q, metric st
 				break
 			}
 		}
+		var err error
 		if hasBounds {
-			fmt.Fprintln(tw, "GROUP\tCOUNT\tVALUE\tLOW\tHIGH\tMAX_REL_ERR")
+			_, err = fmt.Fprintln(tw, "GROUP\tCOUNT\tVALUE\tLOW\tHIGH\tMAX_REL_ERR")
 		} else {
-			fmt.Fprintln(tw, "GROUP\tCOUNT\tVALUE")
+			_, err = fmt.Fprintln(tw, "GROUP\tCOUNT\tVALUE")
+		}
+		if err != nil {
+			return err
 		}
 		for _, g := range resp.Groups {
 			name := tableField(g.Group)
@@ -434,26 +454,39 @@ func runQuery(ctx context.Context, out io.Writer, client apiClient, q, metric st
 				name = "*"
 			}
 			if hasBounds {
-				fmt.Fprintf(tw, "%s\t%d\t%v\t%v\t%v\t%g\n", name, g.Count, tableField(fmt.Sprint(g.Value)), tableField(fmt.Sprint(g.Low)), tableField(fmt.Sprint(g.High)), g.MaxRelError)
+				_, err = fmt.Fprintf(tw, "%s\t%d\t%v\t%v\t%v\t%g\n", name, g.Count, tableField(fmt.Sprint(g.Value)), tableField(fmt.Sprint(g.Low)), tableField(fmt.Sprint(g.High)), g.MaxRelError)
 			} else {
-				fmt.Fprintf(tw, "%s\t%d\t%v\n", name, g.Count, terminalText(fmt.Sprint(g.Value)))
+				_, err = fmt.Fprintf(tw, "%s\t%d\t%v\n", name, g.Count, terminalText(fmt.Sprint(g.Value)))
+			}
+			if err != nil {
+				return err
 			}
 		}
-		return tw.Flush()
+		if err := tw.Flush(); err != nil {
+			return err
+		}
+		return buf.Flush()
 	}
 
 	header := fmt.Sprintf("matched=%d showing=%d", resp.Matched, len(resp.Spans))
 	if resp.Summarized {
 		header += " summarized=true"
 	}
-	if _, err := fmt.Fprintln(out, header); err != nil {
+	if _, err := fmt.Fprintln(buf, header); err != nil {
 		return err
 	}
-	fmt.Fprintln(tw, "TRACE_ID\tSERVICE\tNAME\tSTATUS\tDURATION")
-	for _, s := range resp.Spans {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", tableField(s.TraceID), tableField(s.Service), tableField(s.Name), tableField(s.Status), formatDurationNS(s.Duration))
+	if _, err := fmt.Fprintln(tw, "TRACE_ID\tSERVICE\tNAME\tSTATUS\tDURATION"); err != nil {
+		return err
 	}
-	return tw.Flush()
+	for _, s := range resp.Spans {
+		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", tableField(s.TraceID), tableField(s.Service), tableField(s.Name), tableField(s.Status), formatDurationNS(s.Duration)); err != nil {
+			return err
+		}
+	}
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	return buf.Flush()
 }
 
 type cliTraceNode struct {

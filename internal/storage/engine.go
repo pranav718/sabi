@@ -670,6 +670,15 @@ func (e *Engine) FindTraceLimitContext(ctx context.Context, traceID model.TraceI
 	return view.appendTrace(ctx, out, traceID, limit, remaining)
 }
 
+// The caller transfers ownership of batch. Only keep its backing array
+// when it has no spare capacity that might retain unrelated spans.
+func appendSpanBatch(out, batch []model.Span) []model.Span {
+	if out == nil && len(batch) > 0 && len(batch) == cap(batch) {
+		return batch
+	}
+	return append(out, batch...)
+}
+
 // Single and batched lookups share the indexed local and in-memory paths.
 type localTraceView struct {
 	segments         []*SegmentReader
@@ -686,7 +695,7 @@ func (v localTraceView) appendTrace(ctx context.Context, out []model.Span, trace
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, matched...)
+		out = appendSpanBatch(out, matched)
 	}
 	for _, mem := range []*Memtable{v.flushing, v.active} {
 		if mem == nil {
@@ -727,16 +736,6 @@ func (e *Engine) QuerySpansContext(ctx context.Context, minTime, maxTime int64, 
 	defer releaseColdSegments(coldSegs)
 
 	var out []model.Span
-	addBatch := func(batch []model.Span) {
-		if len(batch) == 0 {
-			return
-		}
-		if out == nil && len(batch) == cap(batch) {
-			out = batch
-			return
-		}
-		out = append(out, batch...)
-	}
 	coldBatches := make([][]model.Span, len(coldSegs))
 	if err := parallelDo(ctx, maxColdReadWorkers, len(coldSegs), func(gctx context.Context, i int) error {
 		matched, err := coldSegs[i].QuerySpans(gctx, minTime, maxTime, expr)
@@ -749,7 +748,7 @@ func (e *Engine) QuerySpansContext(ctx context.Context, minTime, maxTime int64, 
 		return nil, err
 	}
 	for _, matched := range coldBatches {
-		addBatch(matched)
+		out = appendSpanBatch(out, matched)
 	}
 	for _, sr := range segs {
 		if err := ctx.Err(); err != nil {
@@ -759,7 +758,7 @@ func (e *Engine) QuerySpansContext(ctx context.Context, minTime, maxTime int64, 
 		if err != nil {
 			return nil, err
 		}
-		addBatch(matched)
+		out = appendSpanBatch(out, matched)
 	}
 	if minTime == 0 && maxTime == 0 && expr == nil {
 		if flushing != nil {

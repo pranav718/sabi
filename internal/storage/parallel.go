@@ -8,6 +8,8 @@ import (
 
 const maxColdReadWorkers = 16
 
+type coldRangeBudgetKey struct{}
+
 func parallelDo(ctx context.Context, workers, n int, fn func(context.Context, int) error) error {
 	if n <= 0 {
 		return nil
@@ -27,6 +29,11 @@ func parallelDo(ctx context.Context, workers, n int, fn func(context.Context, in
 		return nil
 	}
 
+	// Nested segment, granule and column workers share one budget. Acquire
+	// slots only at GetRange so a parent never waits while holding a slot.
+	if ctx.Value(coldRangeBudgetKey{}) == nil {
+		ctx = context.WithValue(ctx, coldRangeBudgetKey{}, make(chan struct{}, maxColdReadWorkers))
+	}
 	workers = min(workers, n)
 	gctx, cancel := context.WithCancel(ctx)
 	defer cancel()

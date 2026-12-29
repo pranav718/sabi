@@ -3,12 +3,14 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -162,10 +164,11 @@ func TestMCPBoundaries(t *testing.T) {
 		}
 	}))
 	defer api.Close()
-	srv, err := newMCPServer(apiClient{addr: api.URL})
+	srv, cleanup, err := newMCPServer(apiClient{addr: api.URL})
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer cleanup()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	ct, st := mcp.NewInMemoryTransports()
@@ -231,8 +234,96 @@ func TestMCPTruncatedExplanationKeepsRegression(t *testing.T) {
 
 func TestMCPRejectsMissingHost(t *testing.T) {
 	for _, addr := range []string{"https://", "http:///", "https://#", "https://example.org#"} {
-		if _, err := newMCPServer(apiClient{addr: addr}); err == nil {
+		if _, cleanup, err := newMCPServer(apiClient{addr: addr}); err == nil {
+			cleanup()
 			t.Errorf("accepted %q as %q", addr, normalizeBaseURL(addr))
 		}
+	}
+}
+
+func TestMCPConnectionReuseAndShutdown(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+
+	redirectTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("MCP followed redirect to another origin")
+	}))
+	defer redirectTarget.Close()
+
+	var newConns, calls atomic.Int64
+	closed := make(chan struct{}, 4)
+	api := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+testToken {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/traces/") {
+			http.Redirect(w, r, redirectTarget.URL, http.StatusFound)
+			return
+		}
+		calls.Add(1)
+		_, _ = w.Write([]byte(`{"matched":0,"spans":[]}`))
+	}))
+	api.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		switch state {
+		case http.StateNew:
+			newConns.Add(1)
+		case http.StateClosed:
+			select {
+			case closed <- struct{}{}:
+			default:
+			}
+		}
+	}
+	api.Start()
+	defer api.Close()
+
+	srv, cleanup, err := newMCPServer(apiClient{addr: api.URL, token: testToken})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ct, st := mcp.NewInMemoryTransports()
+	server, err := srv.Connect(ctx, st, nil)
+	if err != nil {
+		cleanup()
+		t.Fatal(err)
+	}
+	client, err := mcp.NewClient(&mcp.Implementation{Name: "reuse-test"}, nil).Connect(ctx, ct, nil)
+	if err != nil {
+		_ = server.Close()
+		cleanup()
+		t.Fatal(err)
+	}
+
+	for range 5 {
+		res, err := client.CallTool(ctx, &mcp.CallToolParams{Name: "search_spans", Arguments: mcpSearchInput{}})
+		if err != nil || res.IsError {
+			t.Fatalf("search_spans failed: res=%+v err=%v", res, err)
+		}
+	}
+	if calls.Load() != 5 || newConns.Load() != 1 {
+		t.Fatalf("expected 5 requests on 1 connection, got calls=%d conns=%d", calls.Load(), newConns.Load())
+	}
+
+	// Verify pooled MCP client still refuses redirects without forwarding auth.
+	res, err := client.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_trace",
+		Arguments: mcpTraceInput{TraceID: "01000000000000000000000000000000"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.IsError || !strings.Contains(res.Content[0].(*mcp.TextContent).Text, "HTTP 302") {
+		t.Fatalf("expected HTTP 302 tool error, got %+v", res)
+	}
+
+	_ = client.Close()
+	_ = server.Close()
+	cleanup()
+	select {
+	case <-closed:
+	case <-ctx.Done():
+		t.Fatal("cleanup did not close idle MCP HTTP connection")
 	}
 }

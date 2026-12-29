@@ -151,21 +151,22 @@ func (e *Executor) executeSpans(plan *ExecutionPlan, opts ExecOptions) (*Result,
 
 	ungrouped := agg != nil && index.NormalizeTerm(agg.GroupBy) == ""
 	countOnly := ungrouped && agg.Func == AggCount
-	if ungrouped && plan.TraceID == nil && !plan.NeedsPostFilter {
-		if c, ok := e.store.(spanCounter); ok && countOnly {
+	if ungrouped && plan.TraceID == nil {
+		if c, ok := e.store.(spanCounter); ok && countOnly && !plan.NeedsPostFilter {
 			n, err := c.CountSpans(opts.MinTime, opts.MaxTime, plan.IndexExpr)
 			if err != nil {
 				return nil, err
 			}
 			return countResult(n), nil
 		}
-		if d, ok := e.store.(spanDurationReader); ok && agg.Func >= AggP50 && agg.Func <= AggP99 && index.NormalizeTerm(agg.Field) == "duration" {
-			vals, err := d.SpanDurations(opts.MinTime, opts.MaxTime, plan.IndexExpr)
-			if err != nil {
-				return nil, err
+		if d, ok := e.store.(spanDurationReader); ok {
+			if filter, use := durationProjection(plan); use {
+				vals, err := d.SpanDurations(opts.MinTime, opts.MaxTime, plan.IndexExpr)
+				if err != nil {
+					return nil, err
+				}
+				return aggregateDurations(vals, agg.Func, filter), nil
 			}
-			b := aggBucket{count: len(vals), vals: vals}
-			return b.ungroupedResult(agg.Func), nil
 		}
 	}
 
@@ -233,6 +234,53 @@ func (e *Executor) executeSpans(plan *ExecutionPlan, opts ExecOptions) (*Result,
 		Groups:  groups,
 		Matched: matched,
 	}, nil
+}
+
+func durationProjection(plan *ExecutionPlan) (*CompareExpr, bool) {
+	agg := plan.Query.Agg
+	if agg.Func != AggCount && (agg.Func < AggSum || agg.Func > AggP99 || index.NormalizeTerm(agg.Field) != "duration") {
+		return nil, false
+	}
+	if !plan.NeedsPostFilter {
+		return nil, agg.Func != AggCount
+	}
+	f, ok := plan.Query.Filter.(*CompareExpr)
+	if !ok || index.NormalizeTerm(f.Field) != "duration" || f.Value.Kind != ValDuration {
+		return nil, false
+	}
+	// Adjacent integer nanoseconds can round to the same float64 at 2^53.
+	ns := f.Value.Duration.Nanoseconds()
+	return f, ns > -(1<<53) && ns < 1<<53
+}
+
+func aggregateDurations(vals []float64, fn AggFunc, filter *CompareExpr) *Result {
+	if filter != nil {
+		threshold := float64(filter.Value.Duration.Nanoseconds())
+		n := 0
+		for _, v := range vals {
+			if compareNumber(v, threshold, filter.Op) {
+				if fn != AggCount {
+					vals[n] = v
+				}
+				n++
+			}
+		}
+		vals = vals[:n]
+	}
+	b := aggBucket{count: len(vals), numeric: len(vals), vals: vals}
+	if len(vals) > 0 {
+		switch fn {
+		case AggSum, AggAvg:
+			for _, v := range vals {
+				b.value += v
+			}
+		case AggMin:
+			b.value = slices.Min(vals)
+		case AggMax:
+			b.value = slices.Max(vals)
+		}
+	}
+	return b.ungroupedResult(fn)
 }
 
 func (e *Executor) scanSpans(plan *ExecutionPlan, opts ExecOptions) (*Result, error) {
@@ -500,6 +548,33 @@ func groupSpans[K comparable](spans []model.Span, fn AggFunc, field string, maxG
 		}
 		b.add(&spans[i], fn, field)
 	}
+	if useTopGroups(limit, len(buckets)) {
+		type entry struct {
+			key   K
+			value float64
+			count int
+		}
+		order := func(a, b entry) int {
+			if c := cmp.Compare(b.value, a.value); c != 0 {
+				return c
+			}
+			return compare(a.key, b.key)
+		}
+		top := make([]entry, 0, limit)
+		for k, b := range buckets {
+			r := b.result(fn, "")
+			e := entry{k, r.Value, r.Count}
+			if len(top) == limit && order(e, top[limit-1]) >= 0 {
+				continue
+			}
+			top = insertTop(top, e, order)
+		}
+		out := make([]GroupResult, len(top))
+		for i, e := range top {
+			out[i] = GroupResult{Group: format(e.key), Count: e.count, Value: e.value}
+		}
+		return out, nil
+	}
 	out := make([]GroupResult, 0, len(buckets))
 	for k, b := range buckets {
 		out = append(out, b.result(fn, format(k)))
@@ -517,7 +592,7 @@ func groupCounts[K comparable](spans []model.Span, maxGroups, limit int, keyFor 
 			return nil, ErrGroupLimitExceeded
 		}
 	}
-	if limit > 0 && limit <= 64 && limit < len(counts)/2 {
+	if useTopGroups(limit, len(counts)) {
 		type entry struct {
 			key K
 			n   int
@@ -534,12 +609,7 @@ func groupCounts[K comparable](spans []model.Span, maxGroups, limit int, keyFor 
 			if len(top) == limit && order(e, top[limit-1]) >= 0 {
 				continue
 			}
-			pos, _ := slices.BinarySearchFunc(top, e, order)
-			if len(top) < limit {
-				top = append(top, entry{})
-			}
-			copy(top[pos+1:], top[pos:])
-			top[pos] = e
+			top = insertTop(top, e, order)
 		}
 		out := make([]GroupResult, len(top))
 		for i, e := range top {
@@ -553,6 +623,21 @@ func groupCounts[K comparable](spans []model.Span, maxGroups, limit int, keyFor 
 	}
 	sortGroups(out)
 	return out, nil
+}
+
+func useTopGroups(limit, groups int) bool {
+	return limit > 0 && limit <= 64 && limit < groups/2
+}
+
+// The caller has checked that e belongs in the best cap(top) entries.
+func insertTop[T any](top []T, e T, order func(T, T) int) []T {
+	pos, _ := slices.BinarySearchFunc(top, e, order)
+	if len(top) < cap(top) {
+		top = top[:len(top)+1]
+	}
+	copy(top[pos+1:], top[pos:])
+	top[pos] = e
+	return top
 }
 
 func sortGroups(out []GroupResult) {

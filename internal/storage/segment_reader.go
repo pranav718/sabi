@@ -27,11 +27,13 @@ type SegmentReader struct {
 	dir               string
 	meta              SegmentMeta
 	data              []byte
+	footerLen         uint32
 	refs              atomic.Int32
 	closed            atomic.Bool
 	deleteOnRelease   atomic.Bool
 	compactionLimited bool // protected by Engine.mu
 	traceCache        *traceGranuleCache
+	windowCheck       atomic.Pointer[windowValidation]
 
 	mu       sync.Mutex
 	unmapped bool
@@ -108,9 +110,10 @@ func OpenSegment(dir string) (*SegmentReader, error) {
 	}
 
 	sr := &SegmentReader{
-		dir:  dir,
-		meta: meta,
-		data: mapped,
+		dir:       dir,
+		meta:      meta,
+		data:      mapped,
+		footerLen: footerLen,
 	}
 	sr.refs.Store(1)
 	return sr, nil
@@ -423,7 +426,7 @@ func (sr *SegmentReader) findSpansByTraceID(ctx context.Context, traceID model.T
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, matched...)
+		out = appendSpanBatch(out, matched)
 	}
 	return out, nil
 }
@@ -461,18 +464,17 @@ func (sr *SegmentReader) traceRows(g int, id model.TraceID, cached *tracePageDat
 	return rows, nil
 }
 
-func normalizeRowLookup(rows []uint32) ([]uint32, []int) {
-	if len(rows) <= 1 {
-		return rows, nil
-	}
-	strict := true
+func strictlyIncreasingRows(rows []uint32) bool {
 	for i := 1; i < len(rows); i++ {
 		if rows[i] <= rows[i-1] {
-			strict = false
-			break
+			return false
 		}
 	}
-	if strict {
+	return true
+}
+
+func normalizeRowLookup(rows []uint32) ([]uint32, []int) {
+	if strictlyIncreasingRows(rows) {
 		return rows, nil
 	}
 

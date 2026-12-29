@@ -142,6 +142,7 @@ func (b *SpanIndexBuilder) AddGranule(spans []model.Span) {
 func (b *segmentIndexBuilder) Finish() *SegmentIndex {
 	b.idx.RowCount = b.rows
 	b.idx.Postings.SetRowCount(b.rows)
+	clear(b.fields)
 	return b.idx
 }
 
@@ -227,28 +228,41 @@ func (idx *SegmentIndex) addTokens(field, text string, row uint32) {
 	}
 	var scratch [16]string
 	for _, tok := range tokenize(text, scratch[:]) {
-		if !idx.Postings.insert(field, tok, row) {
+		if idx.Postings.insert(field, tok, row) == nil {
 			return
 		}
 	}
 }
 
+const (
+	maxCachedAttrFields    = 64
+	maxCachedAttrStringLen = 128
+)
+
 type attributeField struct {
-	name     string
-	highCard bool
+	name       string
+	highCard   bool
+	lastString string
+	lastInt    int64
+	lastType   model.AttrType
+	lastBitmap *roaring.Bitmap
 }
 
-type attributeFields map[string]attributeField
+type attributeFields map[string]*attributeField
 
 func (fields attributeFields) add(idx *SegmentIndex, attrs []model.Attribute, row uint32) {
 	for i := range attrs {
 		a := &attrs[i]
 		f, ok := fields[a.Key]
 		if !ok {
-			f.name = "attr." + NormalizeTerm(a.Key)
-			f.highCard = isHighCardinalityField(f.name)
-			if len(fields) < 64 {
+			name := "attr." + NormalizeTerm(a.Key)
+			entry := attributeField{name: name, highCard: isHighCardinalityField(name)}
+			if len(fields) < maxCachedAttrFields {
+				f = new(attributeField)
+				*f = entry
 				fields[a.Key] = f
+			} else {
+				f = &entry
 			}
 		}
 		field := f.name
@@ -257,8 +271,32 @@ func (fields attributeFields) add(idx *SegmentIndex, attrs []model.Attribute, ro
 			idx.Postings.dropped[field] = struct{}{}
 			continue
 		}
-		if _, dropped := idx.Postings.dropped[field]; !dropped {
-			idx.Postings.insert(field, NormalizeTerm(AttrValueString(*a)), row)
+		if _, dropped := idx.Postings.dropped[field]; dropped {
+			f.lastBitmap = nil
+			f.lastString = ""
+			continue
+		}
+		// A differently cased key can drop the same normalized field.
+		// Only reuse a bitmap after checking the shared drop state.
+		if f.lastBitmap != nil && a.Type == f.lastType &&
+			(a.Type == model.AttrString && a.StrVal == f.lastString ||
+				a.Type == model.AttrInt && a.IntVal == f.lastInt) {
+			f.lastBitmap.Add(row)
+			continue
+		}
+		bm := idx.Postings.insert(field, NormalizeTerm(AttrValueString(*a)), row)
+		if bm == nil {
+			f.lastBitmap = nil
+			f.lastString = ""
+		} else if a.Type == model.AttrInt {
+			f.lastBitmap = bm
+			f.lastType = model.AttrInt
+			f.lastInt = a.IntVal
+			f.lastString = ""
+		} else if a.Type == model.AttrString && len(a.StrVal) <= maxCachedAttrStringLen {
+			f.lastBitmap = bm
+			f.lastType = model.AttrString
+			f.lastString = a.StrVal
 		}
 	}
 }

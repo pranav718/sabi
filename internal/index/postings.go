@@ -95,7 +95,7 @@ func (p *PostingsIndex) AddRawTerm(field, term string, rowID uint32) {
 	p.insert(f, term, rowID)
 }
 
-func (p *PostingsIndex) insert(f, term string, rowID uint32) bool {
+func (p *PostingsIndex) insert(f, term string, rowID uint32) *roaring.Bitmap {
 	terms, ok := p.fields[f]
 	if !ok {
 		terms = make(map[string]*roaring.Bitmap)
@@ -106,13 +106,13 @@ func (p *PostingsIndex) insert(f, term string, rowID uint32) bool {
 		if len(terms) >= p.maxCardinality {
 			delete(p.fields, f)
 			p.dropped[f] = struct{}{}
-			return false
+			return nil
 		}
 		bm = roaring.New()
 		terms[term] = bm
 	}
 	bm.Add(rowID)
-	return true
+	return bm
 }
 
 func (p *PostingsIndex) IsDropped(field string) bool {
