@@ -113,8 +113,11 @@ func (h *Hub) Publish(spans []model.Span) {
 	if len(subs) == 0 {
 		return
 	}
+	// Filters borrow this pointer only during the call. Reuse the escaping
+	// value across the batch, since each queue stores a copy.
+	var span model.Span
 	for i := range spans {
-		span := spans[i]
+		span = spans[i]
 		copied := false
 		for _, s := range subs {
 			if s.match != nil && !s.match(&span) {
