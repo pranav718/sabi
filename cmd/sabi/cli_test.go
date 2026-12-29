@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -690,6 +693,94 @@ func TestCLIRejectsInvalidTraceSelection(t *testing.T) {
 	for _, args := range [][]string{{"logs", "--trace="}, {"logs", "--trace", " "}, {"trace", model.TraceID{}.String()}} {
 		if _, err := runCLICmd(t.Context(), append(args, "--addr", hs.URL)...); err == nil || strings.Contains(err.Error(), "HTTP") {
 			t.Errorf("%v: expected local validation error, got %v", args, err)
+		}
+	}
+}
+
+type writeCounter struct {
+	writes int
+	buf    bytes.Buffer
+}
+
+func (c *writeCounter) Write(p []byte) (int, error) {
+	c.writes++
+	return c.buf.Write(p)
+}
+
+type failAfterWriter struct {
+	remaining int
+	err       error
+}
+
+func (w *failAfterWriter) Write(p []byte) (int, error) {
+	n := min(w.remaining, len(p))
+	w.remaining -= n
+	if n < len(p) {
+		return n, w.err
+	}
+	return n, nil
+}
+
+func TestCLIQueryTableBufferingAndWriteErrors(t *testing.T) {
+	spans := make([]wire.SpanData, 200)
+	for i := range spans {
+		spans[i] = wire.SpanData{
+			TraceID:  fmt.Sprintf("%032x", i+1),
+			Service:  "checkout",
+			Name:     "POST /orders",
+			Status:   "ok",
+			Duration: 12_345_678,
+		}
+	}
+	spansRaw, err := json.Marshal(map[string]any{"matched": len(spans), "spans": spans})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spansClient := apiClient{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(spansRaw)
+	})}
+
+	var full writeCounter
+	if err := runQuery(t.Context(), &full, spansClient, "", "", 0, 200, false); err != nil {
+		t.Fatal(err)
+	}
+	total := full.buf.Len()
+	if total <= 8192 || full.writes >= 20 {
+		t.Fatalf("expected buffered writes for %d-byte table, got %d writes", total, full.writes)
+	}
+
+	for _, cut := range []int{0, 31, 4097, total - 1} {
+		err := runQuery(t.Context(), &failAfterWriter{remaining: cut, err: io.ErrClosedPipe}, spansClient, "", "", 0, 200, false)
+		if !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("spans cut=%d: got %v, want io.ErrClosedPipe", cut, err)
+		}
+	}
+	if err := runQuery(t.Context(), &failAfterWriter{remaining: total - 1}, spansClient, "", "", 0, 200, false); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("short write: got %v, want io.ErrShortWrite", err)
+	}
+
+	groups := make([]map[string]any, 400)
+	for i := range groups {
+		groups[i] = map[string]any{"group": fmt.Sprintf("svc-%03d", i), "count": i + 1, "value": i + 1}
+	}
+	groupsRaw, err := json.Marshal(map[string]any{"matched": len(groups), "groups": groups})
+	if err != nil {
+		t.Fatal(err)
+	}
+	groupsClient := apiClient{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(groupsRaw)
+	})}
+	var groupsFull writeCounter
+	if err := runQuery(t.Context(), &groupsFull, groupsClient, "| count() by service", "", 0, len(groups), false); err != nil {
+		t.Fatal(err)
+	}
+	if groupsFull.buf.Len() <= 4097 || groupsFull.writes >= 20 {
+		t.Fatalf("expected buffered writes for %d-byte groups table, got %d writes", groupsFull.buf.Len(), groupsFull.writes)
+	}
+	for _, cut := range []int{0, 4097, groupsFull.buf.Len() - 1} {
+		err := runQuery(t.Context(), &failAfterWriter{remaining: cut, err: io.ErrClosedPipe}, groupsClient, "| count() by service", "", 0, len(groups), false)
+		if !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("groups cut=%d: got %v, want io.ErrClosedPipe", cut, err)
 		}
 	}
 }
