@@ -1,0 +1,47 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version override for dry-run builds (e.g. v0.1.0-rc1)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build reproducible release archives
+        env:
+          VERSION: ${{ inputs.version || github.ref_name }}
+        run: ./scripts/release.sh
+
+      - name: Verify checksums
+        run: (cd dist && sha256sum -c SHA256SUMS)
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/sabi_*.tar.gz
+            dist/SHA256SUMS
+            dist/release-sizes.json
+          generate_release_notes: true

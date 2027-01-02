@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -14,27 +15,88 @@ import (
 
 	"github.com/pranav718/sabi/internal/model"
 	"github.com/pranav718/sabi/internal/trace"
+	"github.com/pranav718/sabi/internal/wire"
 	"github.com/spf13/cobra"
 )
 
 func newExplainCmd() *cobra.Command {
 	var against string
+	var service string
+	var since time.Duration
 	var jsonOut bool
 	cmd := &cobra.Command{
-		Use:   "explain <trace-id>",
-		Short: "Show where a request spent time",
-		Args:  cobra.ExactArgs(1),
+		Use:   "explain [trace-id]",
+		Short: "Show where a request spent time (defaults to the slowest recent trace)",
+		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if cmd.Flags().Changed("against") && strings.TrimSpace(against) == "" {
 				return errors.New("invalid --against trace ID: expected a nonzero 32-digit hexadecimal trace ID")
 			}
-			return runExplain(cmd.Context(), cmd.OutOrStdout(), clientFor(cmd), args[0], against, jsonOut)
+			client := clientFor(cmd)
+			var traceID string
+			if len(args) == 1 {
+				traceID = args[0]
+			} else {
+				var err error
+				traceID, err = pickSlowestTraceID(cmd.Context(), client, since, service)
+				if err != nil {
+					return err
+				}
+			}
+			return runExplain(cmd.Context(), cmd.OutOrStdout(), client, traceID, against, jsonOut)
 		},
 	}
 	addClientFlags(cmd)
 	cmd.Flags().StringVar(&against, "against", "", "Reference trace ID")
+	cmd.Flags().DurationVar(&since, "since", 15*time.Minute, "Lookback window when trace-id is omitted")
+	cmd.Flags().StringVar(&service, "service", "", "Filter by service when trace-id is omitted")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Print raw JSON response")
 	return cmd
+}
+
+func pickSlowestTraceID(ctx context.Context, client apiClient, since time.Duration, service string) (string, error) {
+	if since <= 0 {
+		return "", errors.New("--since must be positive")
+	}
+	now := time.Now()
+	params := url.Values{}
+	params.Set("start", strconv.FormatInt(now.Add(-since).UnixNano(), 10))
+	params.Set("end", strconv.FormatInt(now.UnixNano(), 10))
+	params.Set("limit", "500")
+	if svc := strings.TrimSpace(service); svc != "" {
+		params.Set("q", "service="+strconv.Quote(svc))
+	}
+	raw, err := client.fetch(ctx, "/api/search?"+params.Encode())
+	if err != nil {
+		return "", err
+	}
+	var resp struct {
+		Spans []wire.SpanData `json:"spans"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return "", err
+	}
+	var bestRoot *wire.SpanData
+	var bestAny *wire.SpanData
+	for i := range resp.Spans {
+		s := &resp.Spans[i]
+		if _, err := parseNonzeroTraceID(s.TraceID, "trace ID"); err != nil {
+			continue
+		}
+		if bestAny == nil || s.Duration > bestAny.Duration {
+			bestAny = s
+		}
+		if s.ParentSpanID == "" && (bestRoot == nil || s.Duration > bestRoot.Duration) {
+			bestRoot = s
+		}
+	}
+	if bestRoot != nil {
+		return bestRoot.TraceID, nil
+	}
+	if bestAny != nil {
+		return bestAny.TraceID, nil
+	}
+	return "", fmt.Errorf("no traces found in the last %s (pass a trace ID or widen --since)", since)
 }
 
 func parseNonzeroTraceID(raw, label string) (model.TraceID, error) {
