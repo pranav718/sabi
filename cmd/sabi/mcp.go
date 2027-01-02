@@ -44,16 +44,15 @@ func newMCPCmd() *cobra.Command {
 		},
 	}
 	addClientFlags(cmd)
+	cmd.AddCommand(newMCPInstallCmd())
 	return cmd
 }
 
 type mcpHandler struct{ client apiClient }
 
 func newMCPServer(client apiClient) (*mcp.Server, func(), error) {
-	u, err := url.Parse(normalizeBaseURL(client.addr))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
-		u.User != nil || u.ForceQuery || u.RawQuery != "" || strings.Contains(client.addr, "#") {
-		return nil, nil, errors.New("--addr must be an HTTP or HTTPS base URL without credentials, query or fragment")
+	if _, err := validateMCPAddr(client.addr); err != nil {
+		return nil, nil, err
 	}
 	client.noRedirect = true
 	client, cleanup := client.withScopedHTTPClient()

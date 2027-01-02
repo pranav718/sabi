@@ -14,30 +14,47 @@ Sabi is an OpenTelemetry backend you can run on your laptop or a single server. 
 
 ## Quickstart
 
-You'll need Git, Go 1.27.4 or later, and two terminals on macOS or Linux. The [checkout demo](examples/checkout-demo/main.go) generates traces and logs without a database.
+**1. Install Sabi** (macOS or Linux, prebuilt binary with SHA-256 verification):
 
-**Terminal 1** · Build both binaries and leave the server running.
+```sh
+curl -fsSL https://raw.githubusercontent.com/pranav718/sabi/main/install.sh | sh
+```
+
+Or build from source (requires Go 1.27.4+):
 
 ```sh
 git clone https://github.com/pranav718/sabi.git
 cd sabi
-CGO_ENABLED=0 go build -o ./bin/ \
-  ./cmd/sabi ./examples/checkout-demo
+CGO_ENABLED=0 go build -o ./bin/ ./cmd/sabi ./examples/checkout-demo
+```
+
+**2. Run the instant checkout demo** (one command, one terminal, zero setup):
+
+```sh
+sabi demo
+```
+
+`sabi demo` runs ten synthetic checkouts in an ephemeral local store and explains why `POST /checkout` jumped from `29 ms` to `128 ms` (`1->12 (+11)` calls on `db / SELECT order`). Add `--serve` to keep the demo API running on `127.0.0.1:8080` so you can run `sabi explain`, `sabi query`, or `sabi tail -i` against it.
+
+<details>
+<summary>Two-terminal walkthrough with the standalone checkout-demo generator</summary>
+
+**Terminal 1** · Start the server (writes to `.sabi/`, API on `:8080`, OTLP on `:4318` / `:4317`):
+
+```sh
 ./bin/sabi serve
 ```
 
-Sabi listens on localhost and writes to `.sabi/` in the current directory. Port `8080` serves the HTTP API. There's no web dashboard.
-
-**Terminal 2** · Open the same `sabi` directory. Add the binaries to this shell's path and send ten checkouts.
+**Terminal 2** · Send ten checkouts from the standalone [checkout demo](examples/checkout-demo/main.go):
 
 ```sh
 export PATH="$PWD/bin:$PATH"
 checkout-demo --otlp-http http://127.0.0.1:4318
 ```
 
-Each checkout produces a **trace**. A **span** records one step in that request, such as a database call.
+The demo prints commands with fresh trace IDs. Run `sabi explain` (with no trace ID to inspect the slowest recent request, or pass an explicit ID). Compare the call count and total time on the `db / SELECT order` row.
 
-The demo prints commands with fresh trace IDs. Run the first two `sabi explain` commands. Compare the call count and total time on the `db / SELECT order` row.
+</details>
 
 | Checkout | Total | DB calls | DB time |
 | --- | ---: | ---: | ---: |
@@ -101,7 +118,15 @@ In CI, capture the same test on the base and proposed revisions. Use the same `-
 
 ## Connect your app
 
-If your app uses an OpenTelemetry SDK that reads [OTLP environment variables](https://opentelemetry.io/docs/languages/sdk-configuration/otlp-exporter/), set these before starting it.
+The fastest way locally is `sabi dev`: it starts Sabi, wires the [OTLP environment variables](https://opentelemetry.io/docs/languages/sdk-configuration/otlp-exporter/) into your app automatically, and leaves the query API on `http://127.0.0.1:8080`.
+
+```sh
+sabi dev -- npm run dev
+# In another terminal, explain the slowest recent request (no trace ID needed):
+sabi explain
+```
+
+Or run `sabi serve` separately and set these variables in your app's environment:
 
 ```sh
 export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
@@ -163,7 +188,13 @@ Pass `start` and `end` in Unix nanoseconds to narrow the search. The [API routes
 
 ### MCP
 
-To let a coding agent inspect a running server, add Sabi to a client that supports MCP over standard input and output. Use the absolute path to your binary.
+Configure Sabi's read-only MCP server automatically for Claude Code, Cursor, or Codex:
+
+```sh
+sabi mcp install --client claude   # or: cursor, codex, generic
+```
+
+Or paste the snippet into any stdio MCP client using the absolute path to your binary:
 
 ```json
 {
