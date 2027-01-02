@@ -1,0 +1,28 @@
+[Unit]
+Description=Sabi Share & OTLP Ingest Tunnel Relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sabi
+Group=sabi
+StateDirectory=sabi-relay
+ExecStart=/usr/local/bin/sabi-relay \
+  --http-addr 127.0.0.1:7070 \
+  --tls-check-addr 127.0.0.1:7072 \
+  --base-domain sabi.knightkun.codes \
+  --relay-host relay.sabi.knightkun.codes \
+  --ingest-domain ingest.sabi.knightkun.codes \
+  --data-dir /var/lib/sabi-relay
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/sabi-relay
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -143,6 +143,15 @@ Send a request to your app, then run `sabi services --since 15m` to see which se
 
 If your exporter needs a separate HTTP URL for each signal, append `/v1/traces`, `/v1/logs`, or `/v1/metrics` to the base URL.
 
+**Sending from a hosted app (Vercel, Railway, staging) or sharing a trace:**
+
+```sh
+sabi serve --tunnel          # opens a bearer-protected HTTPS OTLP ingest URL to your local Sabi
+sabi share                   # redacts secrets locally and publishes a 14-day waterfall link (--dry-run to preview)
+```
+
+Both use a dedicated, self-hostable `sabi-relay` companion ([deploy/relay/README.md](deploy/relay/README.md)); all live telemetry storage stays on your machine.
+
 ## Queries
 
 `sabi query` takes a SabiQL expression. Start with a span filter. Add `|` inside the quotes to group the matches, count them over time, or find their logs.
