@@ -45,4 +45,4 @@ jobs:
         run: go vet ./...
 
       - name: Build static binaries
-        run: CGO_ENABLED=0 go build -o "$RUNNER_TEMP/" ./cmd/sabi ./cmd/bench-replay ./cmd/bench-compare
+        run: CGO_ENABLED=0 go build -o "$RUNNER_TEMP/" ./cmd/sabi ./cmd/sabi-relay ./cmd/bench-replay ./cmd/bench-compare

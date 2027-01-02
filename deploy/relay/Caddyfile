@@ -1,0 +1,31 @@
+{
+    on_demand_tls {
+        ask http://127.0.0.1:7072/internal/tls-check
+    }
+}
+
+sabi.knightkun.codes {
+    encode gzip zstd
+
+    @relay_paths path /api/share /api/share/* /t/* /healthz
+    handle @relay_paths {
+        reverse_proxy 127.0.0.1:7070
+    }
+
+    handle {
+        root * /var/www/sabi-website
+        try_files {path} {path}.html /index.html
+        file_server
+    }
+}
+
+relay.sabi.knightkun.codes {
+    reverse_proxy 127.0.0.1:7070
+}
+
+https://*.ingest.sabi.knightkun.codes {
+    tls {
+        on_demand
+    }
+    reverse_proxy 127.0.0.1:7070
+}

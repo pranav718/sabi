@@ -22,6 +22,7 @@ import (
 	"github.com/pranav718/sabi/internal/auth"
 	"github.com/pranav718/sabi/internal/ingest"
 	"github.com/pranav718/sabi/internal/objstore"
+	"github.com/pranav718/sabi/internal/relay"
 	"github.com/pranav718/sabi/internal/storage"
 	"github.com/pranav718/sabi/internal/wal"
 	"github.com/spf13/cobra"
@@ -55,6 +56,9 @@ type serveOptions struct {
 	s3Prefix                             string
 	s3PathStyle                          bool
 	alertsConfig                         string
+	tunnel                               bool
+	tunnelURL                            string
+	tunnelToken                          string
 }
 
 func newServeCmd() *cobra.Command {
@@ -99,6 +103,8 @@ func newServeCmd() *cobra.Command {
 	f.StringVar(&opts.s3Prefix, "s3-prefix", "", "Key prefix within the S3 bucket")
 	f.BoolVar(&opts.s3PathStyle, "s3-path-style", false, "Use path-style S3 URLs")
 	f.StringVar(&opts.alertsConfig, "alerts-config", "", "Path to JSON alert rules configuration file")
+	f.BoolVar(&opts.tunnel, "tunnel", false, "Open an outbound HTTPS OTLP ingest tunnel via a Sabi relay")
+	f.StringVar(&opts.tunnelURL, "tunnel-url", "", "WebSocket URL of the Sabi tunnel relay (defaults to SABI_TUNNEL_URL or "+relay.DefaultTunnelURL+")")
 	return cmd
 }
 
@@ -501,8 +507,9 @@ func serve(ctx context.Context, opts serveOptions, out io.Writer) (err error) {
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+	otlpHandler := ingest.NewHTTPServer(handler, 0).Handler()
 	otlpHTTP := &http.Server{
-		Handler:           opts.bearer.Protect(ingest.NewHTTPServer(handler, 0).Handler()),
+		Handler:           opts.bearer.Protect(otlpHandler),
 		BaseContext:       baseCtx,
 		TLSConfig:         tlsConfig.Clone(),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -520,10 +527,44 @@ func serve(ctx context.Context, opts serveOptions, out io.Writer) (err error) {
 	go func() { failures <- grpcServer.Serve(listeners[1]) }()
 	go func() { failures <- serveHTTP(otlpHTTP, listeners[2]) }()
 	writeOut("sabi api=%s otlp-grpc=%s otlp-http=%s\n", listeners[0].Addr(), listeners[1].Addr(), listeners[2].Addr())
+
+	var tunnelWg sync.WaitGroup
+	tunnelCtx, tunnelCancel := context.WithCancel(ctx)
+	defer tunnelCancel()
+	if opts.tunnel {
+		tURL := strings.TrimSpace(opts.tunnelURL)
+		if tURL == "" {
+			tURL = strings.TrimSpace(os.Getenv("SABI_TUNNEL_URL"))
+		}
+		tToken := strings.TrimSpace(opts.tunnelToken)
+		if tToken == "" {
+			tToken = strings.TrimSpace(os.Getenv("SABI_TUNNEL_TOKEN"))
+		}
+		tunnelWg.Add(1)
+		go func() {
+			defer tunnelWg.Done()
+			tErr := relay.RunTunnelClient(tunnelCtx, relay.TunnelClientConfig{
+				URL:       tURL,
+				AuthToken: tToken,
+				OnReady: func(h relay.TunnelMessage) {
+					writeOut("sabi tunnel ready:\n  export OTEL_EXPORTER_OTLP_ENDPOINT=%s\n  export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf\n  export OTEL_EXPORTER_OTLP_HEADERS=\"Authorization=Bearer %s\"\n", h.Endpoint, h.Token)
+				},
+				OnError: func(err error) {
+					writeOut("sabi tunnel error: %v\n", err)
+				},
+			}, otlpHandler)
+			if tErr != nil {
+				writeOut("sabi tunnel stopped: %v\n", tErr)
+			}
+		}()
+	}
+
 	select {
 	case <-ctx.Done():
 	case err = <-failures:
 	}
+	tunnelCancel()
+	tunnelWg.Wait()
 	handler.Close()
 	shutdownErr := shutdown(srvCancel, grpcServer, apiHTTP, otlpHTTP)
 	stopAlerts()
